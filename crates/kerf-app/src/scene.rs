@@ -180,7 +180,7 @@ pub fn silhouettes(tris: &[SilTri], cam: &Camera) -> Vec<Segment> {
     let back = cam.back();
     let eye = cam.eye();
     let ortho = cam.is_ortho();
-    let bias = if ortho { 1e-5 } else { 2e-4 };
+    let bias = if ortho { 2e-6 } else { 5e-6 };
     let mut out = Vec::new();
     for t in tris {
         let f: [f64; 3] = [0, 1, 2].map(|k| {

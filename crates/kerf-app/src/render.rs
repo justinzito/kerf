@@ -233,7 +233,14 @@ impl Renderer {
                     targets: &color_target,
                 }),
                 primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: depth(write, wgpu::CompareFunction::LessEqual),
+                // Faces are pushed back a touch, more where they're steep
+                // (polygon offset), so edges drawn on them win the depth test
+                // with only a tiny pull of their own. A big pull on the lines
+                // instead lets hidden edges poke through near corners.
+                depth_stencil: depth(write, wgpu::CompareFunction::LessEqual).map(|mut d| {
+                    d.bias = wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 };
+                    d
+                }),
                 multisample: msaa,
                 multiview_mask: None,
                 cache: None,
@@ -367,7 +374,7 @@ impl Renderer {
             view_proj: f.view_proj.to_cols_array_2d(),
             eye: f.eye,
             face: crate::theme::FACE,
-            viewport: [size[0] as f32, size[1] as f32, if persp { 2.0e-5 } else { 2.0e-6 }, f.pixels_per_point],
+            viewport: [size[0] as f32, size[1] as f32, if persp { 1.0e-6 } else { 5.0e-7 }, f.pixels_per_point],
         };
         queue.write_buffer(&pane.uniform, 0, bytemuck::bytes_of(&uniforms));
         pane.grid.write(device, queue, f.grid);
