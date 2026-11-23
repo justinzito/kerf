@@ -620,6 +620,8 @@ impl KerfApp {
         let typing = ctx.egui_wants_keyboard_input();
         let has_typed = !self.typed.is_empty();
         let takes_typing = self.takes_typing();
+        // Rotate/Revolve angles can be words: pi/2, 1.5rad, 90deg.
+        let angle_input = matches!(self.tool, Tool::Rotate | Tool::Revolve) && takes_typing;
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
         let mut actions: Vec<Box<dyn FnOnce(&mut Self)>> = Vec::new();
@@ -668,7 +670,12 @@ impl KerfApp {
             if takes_typing {
                 for e in &i.events {
                     if let egui::Event::Text(t) = e {
-                        if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | ',')) {
+                        let ok = |c: char| {
+                            c.is_ascii_digit()
+                                || matches!(c, '.' | '-' | ',')
+                                || (angle_input && (c.is_ascii_alphabetic() || matches!(c, '/' | '*' | '+' | 'π' | '°')))
+                        };
+                        if !t.is_empty() && t.chars().all(ok) {
                             let t = t.clone();
                             actions.push(Box::new(move |s| s.typed.push_str(&t)));
                         }
@@ -736,6 +743,11 @@ impl KerfApp {
                     }
                 }));
             }
+            // Letter shortcuts are off while a value is being typed (or an
+            // angle can be), so `pi/2` doesn't switch tools.
+            if has_typed || angle_input {
+                return;
+            }
             if i.consume_key(Modifiers::NONE, Key::J) {
                 actions.push(Box::new(|s| s.join_selection()));
             }
@@ -744,6 +756,10 @@ impl KerfApp {
             }
             if i.consume_key(Modifiers::NONE, Key::F) {
                 actions.push(Box::new(|s| s.fit_pending = true));
+            }
+            // L for Line also opens Polyline (Rhino habit).
+            if i.consume_key(Modifiers::NONE, Key::L) {
+                actions.push(Box::new(|s| s.set_tool(Tool::Polyline)));
             }
             for tool in Tool::ALL {
                 let key = tool.shortcut().and_then(|c| Key::from_name(&c.to_string()));

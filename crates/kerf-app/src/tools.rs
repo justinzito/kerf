@@ -91,7 +91,7 @@ impl Tool {
             Tool::Annotate => 'N',
             Tool::Primitive(_) => 'G',
             Tool::Rotate => 'O',
-            Tool::Revolve => 'L',
+            Tool::Revolve => 'W',
         })
     }
 }
