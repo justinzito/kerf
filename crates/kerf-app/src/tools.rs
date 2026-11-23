@@ -825,6 +825,27 @@ fn seg_dist(p: DVec2, a: DVec2, b: DVec2) -> f64 {
 
 /// Object under the cursor: nearest curve/edge within a few pixels, else the
 /// frontmost solid face hit by the ray.
+/// Like `pick`, but a selected object under the cursor wins over an
+/// unselected one. Pasted copies sit exactly on their originals, so without
+/// this a drag right after paste would grab an original.
+pub fn pick_preferring(
+    cam: &Camera,
+    size: DVec2,
+    px: DVec2,
+    doc: &Document,
+    cache: &mut TessCache,
+    prefer: &std::collections::BTreeSet<ObjectId>,
+) -> Option<ObjectId> {
+    if !prefer.is_empty() {
+        let mut subset = doc.clone();
+        subset.objects.retain(|o| prefer.contains(&o.id));
+        if let Some(id) = pick(cam, size, px, &subset, cache) {
+            return Some(id);
+        }
+    }
+    pick(cam, size, px, doc, cache)
+}
+
 pub fn pick(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut TessCache) -> Option<ObjectId> {
     const RADIUS: f64 = 6.0;
     let mut best: Option<(f64, ObjectId)> = None;
@@ -937,6 +958,23 @@ fn ray_tri(o: DVec3, d: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
 mod window_select_tests {
     use super::*;
     use kerf_core::command;
+
+    #[test]
+    fn selected_copy_wins_over_the_original_underneath() {
+        let mut d = Document::new();
+        for c in ["rect 0,0 10,10", "copy 1 0,0"] {
+            let cmd = command::parse(c, &d).unwrap();
+            command::apply(cmd, &mut d).unwrap();
+        }
+        let mut cache = TessCache::default();
+        let mut cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        cam.fit(DVec3::ZERO, DVec3::new(10.0, 10.0, 0.0), size);
+        let on_edge = cam.project(DVec3::new(5.0, 0.0, 0.0), size).unwrap();
+        let pasted: std::collections::BTreeSet<ObjectId> = [2].into();
+        assert_eq!(pick_preferring(&cam, size, on_edge, &d, &mut cache, &pasted), Some(2));
+        assert_eq!(pick_preferring(&cam, size, on_edge, &d, &mut cache, &Default::default()), Some(1));
+    }
 
     #[test]
     fn only_fully_enclosed_objects_are_selected() {

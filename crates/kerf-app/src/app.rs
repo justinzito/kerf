@@ -1591,11 +1591,14 @@ impl KerfApp {
                         tag(&painter, s, &format!("h {:.2}", self.draft.height));
                     } else if let Some(last) = self.draft.last_point().as_ref() {
                         let text = match self.tool {
-                            Tool::Rectangle => {
+                            // Rectangles and a box's base read as width × height.
+                            Tool::Rectangle | Tool::Primitive(Prim::Box) => {
                                 let (r, u) = self.draft.plane.unwrap_or(cam.kind).plane_axes();
                                 let d = p - *last;
                                 format!("{:.2} × {:.2}", d.dot(r).abs(), d.dot(u).abs())
                             }
+                            // Other primitives: the step here is a radius.
+                            Tool::Primitive(_) => format!("r {:.2}", last.distance(p)),
                             _ => format!("{:.2}", last.distance(p)),
                         };
                         tag(&painter, s, &text);
@@ -2133,7 +2136,7 @@ impl KerfApp {
                 }
             }
         }
-        let Some(hit) = tools::pick(cam, size, px, &self.doc, &mut self.cache) else {
+        let Some(hit) = tools::pick_preferring(cam, size, px, &self.doc, &mut self.cache, &self.selection) else {
             return (cam.is_ortho() || cmd).then(|| Drag::Box {
                 pane,
                 start: px,
