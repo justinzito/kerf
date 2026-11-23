@@ -18,6 +18,8 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub struct MeshVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
+    /// Base face color (tinted for selected/hovered solids).
+    pub color: [f32; 3],
 }
 
 #[repr(C)]
@@ -189,7 +191,7 @@ impl Renderer {
         let mesh_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<MeshVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
         };
         let mesh_pipeline = |label: &str, frag: &str, write: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -433,37 +435,42 @@ struct MeshOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
 };
 
 @vertex
-fn vs_mesh(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>) -> MeshOut {
+fn vs_mesh(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>) -> MeshOut {
     var o: MeshOut;
     o.clip = u.view_proj * vec4<f32>(pos, 1.0);
     o.world = pos;
     o.normal = normal;
+    o.color = color;
     return o;
 }
 
-fn shade(world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+fn shade(world: vec3<f32>, normal: vec3<f32>, base: vec3<f32>) -> vec3<f32> {
     var to_eye = u.eye.xyz;
     if (u.eye.w > 0.5) { to_eye = u.eye.xyz - world; }
     let v = normalize(to_eye);
-    let n = normalize(normal);
+    // Two-sided: light whichever side of the face we're looking at, so a
+    // flipped normal never shows as a dark face.
+    var n = normalize(normal);
+    if (dot(n, v) < 0.0) { n = -n; }
     // Headlight plus a soft key from above-left so faces read distinctly.
     let head = abs(dot(n, v));
     let key = max(dot(n, normalize(vec3<f32>(-0.35, -0.5, 0.8))), 0.0);
     let k = 0.62 + 0.26 * head + 0.14 * key;
-    return u.face.rgb * k;
+    return base * k;
 }
 
 @fragment
 fn fs_mesh(i: MeshOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(shade(i.world, i.normal), 1.0);
+    return vec4<f32>(shade(i.world, i.normal, i.color), 1.0);
 }
 
 @fragment
 fn fs_mesh_xray(i: MeshOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(shade(i.world, i.normal), 0.28);
+    return vec4<f32>(shade(i.world, i.normal, i.color), 0.28);
 }
 
 struct LineOut {

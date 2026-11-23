@@ -78,7 +78,8 @@ pub struct KerfApp {
     cameras: [Camera; 4],
     layout: Layout,
     active: usize,
-    mode: DisplayMode,
+    /// Display mode per pane (Top, Front, Right, Perspective by index).
+    modes: [DisplayMode; 4],
     show_grid: bool,
     snaps: Snaps,
     frame_keys: [u64; 4],
@@ -138,7 +139,7 @@ impl KerfApp {
             cameras: ViewKind::ALL.map(Camera::new),
             layout: Layout::Four,
             active: 3,
-            mode: DisplayMode::Shaded,
+            modes: [DisplayMode::Wireframe, DisplayMode::Wireframe, DisplayMode::Wireframe, DisplayMode::Shaded],
             show_grid: true,
             snaps: Snaps::default(),
             frame_keys: [0; 4],
@@ -202,6 +203,7 @@ impl KerfApp {
             Command::MoveGrip { .. } => "Edited",
             Command::Copy { .. } => "Copied",
             Command::AddObjects(_) => "Pasted",
+            Command::Extrude { .. } => "Extruded",
             _ => "Changed",
         };
         let before = self.doc.clone();
@@ -229,6 +231,7 @@ impl KerfApp {
                         ("Joined", n) => format!("Joined {} curves into {n}", deleted.len()),
                         ("Pasted", n) => format!("Pasted {n} object(s) in place. Drag to move them."),
                         ("Copied", n) => format!("Copied {n} object(s)"),
+                        ("Extruded", n) => format!("Extruded {} curve(s) into {n} solid(s)", deleted.len()),
                         ("Exploded", n) => format!("Exploded into {n} curves"),
                         (v, n) => format!("{v}: {n} curve(s) left"),
                     };
@@ -356,10 +359,16 @@ impl KerfApp {
         self.tool = tool;
         self.cancel_draft();
         if tool == Tool::Extrude {
-            // A selected closed curve skips the pick step.
-            if let Some(&id) = self.selection.iter().next() {
-                if let Ok(e) = tools::start_extrude(&self.doc, id) {
-                    self.draft.extrude = Some(e);
+            // Selected closed curves skip the pick step; curves inside them join as holes.
+            let selected: Vec<ObjectId> = self.selection.iter().copied().collect();
+            let ids = tools::extrude_set(&self.doc, &selected);
+            if !ids.is_empty() {
+                match tools::start_extrude(&self.doc, &ids) {
+                    Ok(e) => {
+                        self.selection = ids.into_iter().collect();
+                        self.draft.extrude = Some(e);
+                    }
+                    Err(msg) => self.say(msg, true),
                 }
             }
         }
@@ -373,12 +382,20 @@ impl KerfApp {
         match step {
             Step::Continue => {}
             Step::Done(cmd) => {
-                let was_extrude = matches!(cmd, Command::Extrude { .. });
-                if self.run(cmd).is_some() && was_extrude {
-                    self.selection.clear();
-                }
+                let outcome = self.run(cmd);
                 self.cancel_draft();
-                if was_extrude {
+                // Drawing tools are one-shot: hand back to Select with the new
+                // object selected (ready to drag, or E to extrude). Trim and
+                // Annotate stay on for repeated use. A failed command keeps
+                // the tool so you can try again.
+                let one_shot =
+                    matches!(self.tool, Tool::Polyline | Tool::Arc | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude);
+                if let (true, Some(outcome)) = (one_shot, outcome) {
+                    match outcome {
+                        Outcome::Created(id) => self.selection = [id].into(),
+                        Outcome::Changed { created, .. } => self.selection = created.into_iter().collect(),
+                        _ => {}
+                    }
                     self.tool = Tool::Select;
                 }
             }
@@ -678,11 +695,12 @@ impl KerfApp {
             widgets::divider(ui);
 
             let modes = [DisplayMode::Wireframe, DisplayMode::Shaded, DisplayMode::XRay];
-            let sel = modes.iter().position(|m| *m == self.mode).unwrap_or(1);
+            // Shows and sets the active pane's mode; each pane keeps its own.
+            let sel = modes.iter().position(|m| *m == self.modes[self.active]).unwrap_or(1);
             if let Some(i) =
                 widgets::segmented(ui, &[SegItem::Text("Wireframe"), SegItem::Text("Shaded"), SegItem::Text("X-ray")], sel)
             {
-                self.mode = modes[i];
+                self.modes[self.active] = modes[i];
             }
 
             // Right cluster, laid out right-to-left; the command box takes the middle.
@@ -1079,9 +1097,13 @@ impl KerfApp {
                         let step = tools::finish(Tool::Extrude, &self.draft);
                         self.handle_step(step);
                     } else if let Some(id) = tools::pick(&cam, size, px, &self.doc, &mut self.cache) {
-                        match tools::start_extrude(&self.doc, id) {
+                        // Picking one of several selected curves extrudes them all.
+                        let base: Vec<ObjectId> =
+                            if self.selection.contains(&id) { self.selection.iter().copied().collect() } else { vec![id] };
+                        let ids = tools::extrude_set(&self.doc, &base);
+                        match tools::start_extrude(&self.doc, &ids) {
                             Ok(e) => {
-                                self.selection = [id].into();
+                                self.selection = ids.into_iter().collect();
                                 self.draft.extrude = Some(e);
                             }
                             Err(msg) => self.say(msg, true),
@@ -1233,7 +1255,7 @@ impl KerfApp {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             bytemuck::cast_slice::<f32, u8>(&vp.to_cols_array()).hash(&mut h);
             size_px.hash(&mut h);
-            (self.mode as u8).hash(&mut h);
+            (self.modes[i] as u8).hash(&mut h);
             bytemuck::cast_slice::<Segment, u8>(&grid).hash(&mut h);
             bytemuck::cast_slice::<Segment, u8>(&overlay).hash(&mut h);
             h.finish().max(1)
@@ -1246,7 +1268,7 @@ impl KerfApp {
                 pixels_per_point: ppp,
                 view_proj: vp,
                 eye,
-                mode: self.mode,
+                mode: self.modes[i],
                 grid: &grid,
                 overlay: &overlay,
             };
@@ -1604,6 +1626,28 @@ impl KerfApp {
                 self.undo();
                 return if ok { Ok(vec!["undo -> ok".into()]) } else { Err("nothing to undo".into()) };
             }
+            // `select 1 2`, `select all`, `select none`: lets Claude point things out.
+            [one] if one.trim().starts_with("select") => {
+                let args: Vec<&str> = one.split_whitespace().skip(1).collect();
+                let ids: BTreeSet<ObjectId> = match args.as_slice() {
+                    ["all"] => self.doc.objects.iter().map(|o| o.id).collect(),
+                    ["none"] | [] => BTreeSet::new(),
+                    list => {
+                        let mut ids = BTreeSet::new();
+                        for a in list {
+                            let id: ObjectId = a.trim_start_matches('#').parse().map_err(|_| format!("`{a}` is not an object id"))?;
+                            if self.doc.get(id).is_none() {
+                                return Err(format!("no object {id}"));
+                            }
+                            ids.insert(id);
+                        }
+                        ids
+                    }
+                };
+                let n = ids.len();
+                self.selection = ids;
+                return Ok(vec![format!("{one} -> {n} selected")]);
+            }
             [one] if one.trim() == "redo" => {
                 let ok = !self.redo.is_empty();
                 self.redo();
@@ -1675,6 +1719,7 @@ impl KerfApp {
                     "index": i,
                     "view": c.kind.label(),
                     "visible": rect.is_some(),
+                    "display": format!("{:?}", self.modes[i]),
                     "rect_in_window_px": rect,
                     "screenshot": format!("view-{}.png", c.kind.label().to_ascii_lowercase()),
                     "camera": {

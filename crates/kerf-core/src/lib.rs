@@ -7,6 +7,7 @@ pub mod curves;
 pub mod doc;
 pub mod geom;
 pub mod kernel;
+pub mod regions;
 pub mod report;
 
 pub use command::{Command, Outcome};

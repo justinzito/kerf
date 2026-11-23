@@ -16,7 +16,7 @@
 //! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
-//! extrude 3 20          (object id, or `last`)
+//! extrude 3 20          (object id, or `last`; several ids extrude together, inner curves become holes)
 //! delete 3 4
 //! ```
 //! Points are `x,y` (z = 0, the Top construction plane) or `x,y,z`.
@@ -29,7 +29,8 @@ use glam::DVec3;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     AddCurve(Curve),
-    Extrude { id: ObjectId, distance: f64 },
+    /// Extrude closed curves together: nested ones become holes.
+    Extrude { ids: Vec<ObjectId>, distance: f64 },
     Delete(Vec<ObjectId>),
     Trim { id: ObjectId, near: DVec3 },
     Join(Vec<ObjectId>),
@@ -106,11 +107,11 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             Command::AddCurve(Curve::Bezier { nodes, closed })
         }
         "extrude" | "ext" => {
-            ensure!(args.len() == 2, "extrude needs an object and distance: extrude <id|last> 10");
-            let id = parse_id(args[0], doc)?;
-            let distance: f64 = args[1].parse().context("distance must be a number")?;
+            ensure!(args.len() >= 2, "extrude needs curves and a distance: extrude <id|last> [<id> ...] 10");
+            let distance: f64 = args[args.len() - 1].parse().context("distance must be a number")?;
             ensure!(distance.abs() > 1e-9, "distance can't be zero");
-            Command::Extrude { id, distance }
+            let ids = args[..args.len() - 1].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            Command::Extrude { ids, distance }
         }
         "trim" => {
             ensure!(args.len() == 2, "trim needs a curve and a point near the piece to remove: trim <id> x,y");
@@ -241,14 +242,29 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             ensure!(!deleted.is_empty(), "nothing to explode: those curves are already single segments");
             Ok(Outcome::Changed { created, deleted })
         }
-        Command::Extrude { id, distance } => {
-            let obj = doc.get(id).ok_or_else(|| anyhow!("no object {id}"))?;
-            let ObjectKind::Curve { curve } = &obj.kind else { bail!("object {id} is not a curve") };
-            ensure!(curve.is_closed(), "object {id} is an open curve; extrude needs a closed one");
-            let normal = extrude_normal(curve).ok_or_else(|| anyhow!("object {id} isn't planar"))?;
-            let recipe = SolidRecipe::Extrude { profile: curve.clone(), direction: normal * distance };
-            doc.remove(id);
-            Ok(Outcome::Created(doc.add("Solid", ObjectKind::Solid { recipe })))
+        Command::Extrude { ids, distance } => {
+            let mut curves = Vec::new();
+            for id in &ids {
+                let curve = curve_of(doc, *id)?;
+                ensure!(curve.is_closed(), "object {id} is an open curve; extrude needs closed ones");
+                ensure!(extrude_normal(curve).is_some(), "object {id} isn't planar");
+                curves.push(curve.clone());
+            }
+            let planes = crate::regions::regions(&curves).map_err(|e| anyhow!(e))?;
+            for id in &ids {
+                doc.remove(*id);
+            }
+            let mut created = Vec::new();
+            for (normal, regions) in planes {
+                for r in regions {
+                    let recipe = SolidRecipe::Extrude { profile: r.outer, holes: r.holes, direction: normal * distance };
+                    created.push(doc.add("Solid", ObjectKind::Solid { recipe }));
+                }
+            }
+            Ok(match created.as_slice() {
+                [one] if ids.len() == 1 => Outcome::Created(*one),
+                _ => Outcome::Changed { created, deleted: ids },
+            })
         }
         Command::Delete(ids) => {
             for id in &ids {
@@ -393,6 +409,26 @@ mod tests {
         let ObjectKind::Curve { curve: Curve::Circle { radius, .. } } = &d.get(4).unwrap().kind else { panic!() };
         assert!((*radius - 5.0).abs() < 1e-9);
         assert!(run(&mut d, "grip 4 9 0,0").is_err());
+    }
+
+    #[test]
+    fn extrude_several_with_a_hole() {
+        let mut d = Document::new();
+        run(&mut d, "rect 0,0 20,10").unwrap();
+        run(&mut d, "circle 10,5 3").unwrap();
+        run(&mut d, "circle 40,5 3").unwrap();
+        let Outcome::Changed { created, deleted } = run(&mut d, "extrude 1 2 3 4").unwrap() else { panic!() };
+        assert_eq!(deleted, vec![1, 2, 3]);
+        assert_eq!(created.len(), 2, "plate with a hole + separate cylinder");
+        let holes: usize = d
+            .objects
+            .iter()
+            .map(|o| match &o.kind {
+                ObjectKind::Solid { recipe: SolidRecipe::Extrude { holes, .. } } => holes.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(holes, 1);
     }
 
     #[test]

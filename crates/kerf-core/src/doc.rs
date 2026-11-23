@@ -34,7 +34,13 @@ pub enum ObjectKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SolidRecipe {
-    Extrude { profile: Curve, direction: DVec3 },
+    Extrude {
+        profile: Curve,
+        /// Closed curves inside the profile, cut through as holes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<Curve>,
+        direction: DVec3,
+    },
 }
 
 impl ObjectKind {
@@ -49,9 +55,11 @@ impl ObjectKind {
 impl SolidRecipe {
     pub fn translated(&self, d: DVec3) -> SolidRecipe {
         match self {
-            SolidRecipe::Extrude { profile, direction } => {
-                SolidRecipe::Extrude { profile: profile.translated(d), direction: *direction }
-            }
+            SolidRecipe::Extrude { profile, holes, direction } => SolidRecipe::Extrude {
+                profile: profile.translated(d),
+                holes: holes.iter().map(|h| h.translated(d)).collect(),
+                direction: *direction,
+            },
         }
     }
 }

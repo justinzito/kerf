@@ -85,8 +85,9 @@ impl Tool {
 /// Extrude in progress: the profile picked and the live distance.
 #[derive(Clone, Debug)]
 pub struct ExtrudeDraft {
-    pub id: ObjectId,
-    pub profile: Curve,
+    /// Curves extruded together; nested ones become holes.
+    pub ids: Vec<ObjectId>,
+    pub profiles: Vec<Curve>,
     pub normal: DVec3,
     pub origin: DVec3,
     pub distance: f64,
@@ -318,7 +319,7 @@ pub fn finish(tool: Tool, d: &Draft) -> Step {
             Step::Done(Command::AddCurve(Curve::Bezier { nodes: d.nodes.clone(), closed: false }))
         }
         Tool::Extrude => match &d.extrude {
-            Some(e) if e.distance.abs() > 1e-9 => Step::Done(Command::Extrude { id: e.id, distance: e.distance }),
+            Some(e) if e.distance.abs() > 1e-9 => Step::Done(Command::Extrude { ids: e.ids.clone(), distance: e.distance }),
             Some(_) => Step::Invalid("Distance can't be zero".into()),
             None => Step::Continue,
         },
@@ -345,16 +346,53 @@ pub fn typed_number(tool: Tool, d: &mut Draft, v: f64) -> Option<Step> {
     }
 }
 
-pub fn start_extrude(doc: &Document, id: ObjectId) -> Result<ExtrudeDraft, String> {
-    let obj = doc.get(id).ok_or("No such object")?;
-    let ObjectKind::Curve { curve } = &obj.kind else { return Err("Pick a curve, not a solid".into()) };
-    if !curve.is_closed() {
-        return Err("That curve is open; extrude needs a closed curve".into());
+/// Closed curves among `ids`, plus any closed curves lying inside them on
+/// the same plane (so a circle drawn inside a rectangle becomes its hole).
+pub fn extrude_set(doc: &Document, ids: &[ObjectId]) -> Vec<ObjectId> {
+    let closed: Vec<(ObjectId, Curve)> = doc
+        .objects
+        .iter()
+        .filter_map(|o| match &o.kind {
+            ObjectKind::Curve { curve } if curve.is_closed() => Some((o.id, curve.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut out: Vec<ObjectId> = ids.iter().copied().filter(|id| closed.iter().any(|(c, _)| c == id)).collect();
+    let others: Vec<Curve> = closed.iter().map(|(_, c)| c.clone()).collect();
+    for id in out.clone() {
+        let curve = &closed.iter().find(|(c, _)| *c == id).unwrap().1;
+        for k in kerf_core::regions::enclosed(curve, &others) {
+            if !out.contains(&closed[k].0) {
+                out.push(closed[k].0);
+            }
+        }
     }
-    let normal = extrude_normal(curve).ok_or("That curve isn't planar")?;
-    let pts = curve.sample(0.05);
+    out
+}
+
+pub fn start_extrude(doc: &Document, ids: &[ObjectId]) -> Result<ExtrudeDraft, String> {
+    if ids.is_empty() {
+        return Err("Pick a closed curve to extrude".into());
+    }
+    let mut profiles = Vec::new();
+    let mut normal = None;
+    for id in ids {
+        let obj = doc.get(*id).ok_or("No such object")?;
+        let ObjectKind::Curve { curve } = &obj.kind else { return Err("Pick curves, not solids".into()) };
+        if !curve.is_closed() {
+            return Err(format!("{} is open; extrude needs closed curves", obj.name));
+        }
+        let n = extrude_normal(curve).ok_or_else(|| format!("{} isn't planar", obj.name))?;
+        match normal {
+            None => normal = Some(n),
+            Some(m) if m.dot(n) < 1.0 - 1e-6 => return Err("Those curves face different ways; extrude them separately".into()),
+            _ => {}
+        }
+        profiles.push(curve.clone());
+    }
+    let pts: Vec<DVec3> = profiles.iter().flat_map(|c| c.sample(0.05)).collect();
     let origin = pts.iter().copied().sum::<DVec3>() / pts.len() as f64;
-    Ok(ExtrudeDraft { id, profile: curve.clone(), normal, origin, distance: 0.0 })
+    Ok(ExtrudeDraft { ids: ids.to_vec(), profiles, normal: normal.unwrap(), origin, distance: 0.0 })
 }
 
 /// Distance along the extrude axis closest to the cursor ray.
@@ -376,17 +414,18 @@ pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> 
     let plane = d.plane.unwrap_or(ViewKind::Top);
     if let Some(e) = &d.extrude {
         let off = e.normal * e.distance;
-        let base = e.profile.sample(0.02);
-        out.push(base.iter().map(|p| *p + off).collect());
-        let rails: Vec<DVec3> = match &e.profile {
-            Curve::Circle { center, normal, radius } => {
-                let (u, v) = kerf_core::geom::basis(*normal);
-                vec![*center + u * *radius, *center - u * *radius, *center + v * *radius, *center - v * *radius]
+        for profile in &e.profiles {
+            out.push(profile.sample(0.02).iter().map(|p| *p + off).collect());
+            let rails: Vec<DVec3> = match profile {
+                Curve::Circle { center, normal, radius } => {
+                    let (u, v) = kerf_core::geom::basis(*normal);
+                    vec![*center + u * *radius, *center - u * *radius, *center + v * *radius, *center - v * *radius]
+                }
+                c => c.grips(),
+            };
+            for r in rails {
+                out.push(vec![r, r + off]);
             }
-            c => c.grips(),
-        };
-        for r in rails {
-            out.push(vec![r, r + off]);
         }
         return out;
     }

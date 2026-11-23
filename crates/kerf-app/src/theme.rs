@@ -33,9 +33,17 @@ pub const AXIS_Y: [f32; 4] = rgb(0x30, 0xA4, 0x6C);
 pub const AXIS_Z: [f32; 4] = rgb(0x3E, 0x63, 0xDD);
 pub const EDGE: [f32; 4] = rgb(0x3A, 0x3A, 0x3A);
 pub const CURVE: [f32; 4] = rgb(0x1E, 0x1E, 0x1E);
-pub const SELECTED: [f32; 4] = rgb(0xB8, 0x90, 0x5A);
+/// Selected curves and edges: a brighter take on the accent so selection pops.
+pub const SELECTED: [f32; 4] = rgb(0xD4, 0x9B, 0x50);
+/// Hovered (pickable) curves and edges.
+pub const HOVERED: [f32; 4] = rgb(0xC4, 0xA0, 0x6E);
 pub const PREVIEW: [f32; 4] = rgb(0x8A, 0x6A, 0x3E);
 pub const FACE: [f32; 4] = rgb(0xE4, 0xE6, 0xEA);
+/// Faces of selected solids: a light warm beige at about FACE's brightness,
+/// so selection reads as a tint rather than a darker part.
+pub const FACE_SELECTED: [f32; 4] = rgb(0xEC, 0xE2, 0xD3);
+/// Faces of hovered solids: barely warm.
+pub const FACE_HOVERED: [f32; 4] = rgb(0xE8, 0xE5, 0xE1);
 
 pub const LABEL_X: Color32 = Color32::from_rgb(0xC1, 0x27, 0x2D);
 pub const LABEL_Y: Color32 = Color32::from_rgb(0x1D, 0x7A, 0x4D);

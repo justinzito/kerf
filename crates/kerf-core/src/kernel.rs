@@ -46,10 +46,30 @@ fn profile_wire(curve: &Curve) -> anyhow::Result<Wire> {
     Ok(Wire::from_edges(edges.iter()))
 }
 
+/// The curve wound so its normal points along `dir` (`along`) or against it.
+fn wound(curve: &Curve, dir: DVec3, along: bool) -> Curve {
+    let flip = curve.plane_normal().is_some_and(|n| (n.dot(dir) > 0.0) != along);
+    if !flip {
+        return curve.clone();
+    }
+    crate::curves::from_segments(crate::curves::segments(curve).into_iter().rev().map(|s| s.reversed()).collect())
+        .unwrap_or_else(|| curve.clone())
+}
+
 pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
     match recipe {
-        SolidRecipe::Extrude { profile, direction } => {
-            let face = Face::from_wire(&profile_wire(profile)?);
+        SolidRecipe::Extrude { profile, holes, direction } => {
+            // Outline counter-clockwise about the extrude direction, holes
+            // clockwise. Otherwise OCC orients faces inward (dark shading,
+            // inside-out STL facets) or fills the holes.
+            let outer = profile_wire(&wound(profile, *direction, true))?;
+            let face = if holes.is_empty() {
+                Face::from_wire(&outer)
+            } else {
+                let hole_wires =
+                    holes.iter().map(|h| profile_wire(&wound(h, *direction, false))).collect::<anyhow::Result<Vec<_>>>()?;
+                Face::from_wire_with_holes(&outer, &hole_wires)
+            };
             Ok(Shape::from(face.extrude(o(*direction))))
         }
     }
@@ -131,7 +151,7 @@ mod tests {
             points: vec![DVec3::ZERO, DVec3::new(10.0, 0.0, 0.0), DVec3::new(10.0, 5.0, 0.0), DVec3::new(0.0, 5.0, 0.0)],
             closed: true,
         };
-        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, direction: DVec3::new(0.0, 0.0, 3.0) }).unwrap();
+        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::new(0.0, 0.0, 3.0) }).unwrap();
         assert_eq!(t.edges.len(), 12);
         assert!(!t.indices.is_empty());
         assert_eq!(t.min, [0.0, 0.0, 0.0]);
@@ -147,7 +167,7 @@ mod tests {
         b.h_in = DVec3::new(5.0, -5.0, 0.0);
         let c = BezierNode::corner(DVec3::new(5.0, 8.0, 0.0));
         let profile = Curve::Bezier { nodes: vec![a, b, c], closed: true };
-        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, direction: DVec3::Z * 2.0 }).unwrap();
+        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * 2.0 }).unwrap();
         assert!(t.min[1] < -2.0, "bulge below the x axis should be in the solid");
         assert!((t.max[2] - 2.0).abs() < 1e-4);
     }
@@ -162,14 +182,54 @@ mod tests {
             Curve::Line { a: v(0.0, 10.0), b: v(0.0, 0.0) },
         ])
         .remove(0);
-        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, direction: DVec3::Z * 3.0 }).unwrap();
+        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * 3.0 }).unwrap();
         assert!((t.max[0] - 15.0).abs() < 1e-2, "arc bulge reaches x = 15");
+    }
+
+    /// The top cap's normals point up whichever way the profile was drawn.
+    fn top_cap_normal_z(points: Vec<DVec3>) -> f32 {
+        let profile = Curve::Polyline { points, closed: true };
+        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * 3.0 }).unwrap();
+        let mut sum = 0.0;
+        for tri in t.indices.chunks_exact(3) {
+            if tri.iter().all(|&i| (t.positions[i as usize][2] - 3.0).abs() < 1e-5) {
+                sum += tri.iter().map(|&i| t.normals[i as usize][2]).sum::<f32>();
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn caps_face_outward_for_both_windings() {
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        let ccw = vec![v(0.0, 0.0), v(10.0, 0.0), v(10.0, 5.0), v(0.0, 5.0)];
+        let cw: Vec<DVec3> = ccw.iter().rev().copied().collect();
+        assert!(top_cap_normal_z(ccw) > 0.0);
+        assert!(top_cap_normal_z(cw) > 0.0, "clockwise profile must not give an inward top cap");
+    }
+
+    #[test]
+    fn plate_with_a_hole() {
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        let profile = Curve::Polyline { points: vec![v(0.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(0.0, 10.0)], closed: true };
+        // Wound the "wrong" way on purpose: the kernel orients it.
+        let hole = Curve::Circle { center: v(10.0, 5.0), normal: DVec3::NEG_Z, radius: 3.0 };
+        let recipe = SolidRecipe::Extrude { profile, holes: vec![hole], direction: DVec3::Z * 4.0 };
+        let shape = build(&recipe).unwrap();
+        let t = tessellate(&shape, 0.01).unwrap();
+        // 12 box edges + 2 hole circles + the cylinder seam.
+        assert!(t.edges.len() >= 14, "hole edges present, got {}", t.edges.len());
+        // A ray straight down through the hole center hits nothing.
+        let hits = shape.faces_along_line(o(DVec3::new(10.0, 5.0, 10.0)), o(DVec3::NEG_Z));
+        assert!(hits.is_empty(), "hole goes all the way through");
+        let solid_hits = shape.faces_along_line(o(DVec3::new(2.0, 2.0, 10.0)), o(DVec3::NEG_Z));
+        assert!(!solid_hits.is_empty());
     }
 
     #[test]
     fn extruded_circle_is_a_cylinder() {
         let profile = Curve::Circle { center: DVec3::ZERO, normal: DVec3::Z, radius: 2.0 };
-        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, direction: DVec3::Z * 4.0 }).unwrap();
+        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * 4.0 }).unwrap();
         assert!((t.max[2] - 4.0).abs() < 1e-4);
         assert!((t.max[0] - 2.0).abs() < 1e-2);
     }

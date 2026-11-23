@@ -78,9 +78,9 @@ pub fn build(
                 };
                 let pts: Vec<[f32; 3]> = curve.sample(CURVE_TOL).into_iter().map(|p| shift(&f3(p))).collect();
                 let (color, width) = if selected {
-                    (theme::SELECTED, 1.125)
+                    (theme::SELECTED, 1.5)
                 } else if hovered {
-                    (theme::PREVIEW, 1.0)
+                    (theme::HOVERED, 1.0)
                 } else {
                     (theme::CURVE, 0.75)
                 };
@@ -89,14 +89,22 @@ pub fn build(
             ObjectKind::Solid { .. } => match cache.get(obj) {
                 Some(Ok(t)) => {
                     let base = s.vertices.len() as u32;
+                    let tint = if selected {
+                        theme::FACE_SELECTED
+                    } else if hovered {
+                        theme::FACE_HOVERED
+                    } else {
+                        theme::FACE
+                    };
+                    let face = [tint[0], tint[1], tint[2]];
                     s.vertices.extend(
-                        t.positions.iter().zip(&t.normals).map(|(p, n)| MeshVertex { pos: shift(p), normal: *n }),
+                        t.positions.iter().zip(&t.normals).map(|(p, n)| MeshVertex { pos: shift(p), normal: *n, color: face }),
                     );
                     s.indices.extend(t.indices.iter().map(|i| i + base));
                     let (color, width) = if selected {
-                        (theme::SELECTED, 1.0)
+                        (theme::SELECTED, 1.25)
                     } else if hovered {
-                        (theme::PREVIEW, 0.875)
+                        (theme::HOVERED, 0.875)
                     } else {
                         (theme::EDGE, 0.625)
                     };
