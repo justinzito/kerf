@@ -3,6 +3,7 @@
 use crate::annotate::{self, Annotation, Ink, Shape, StrokeDraft};
 use crate::camera::{Camera, ViewKind};
 use crate::live;
+use crate::prims::{Prim, Stage};
 use crate::icons::{self, Icon};
 use crate::render::{self, DisplayMode, PaneFrame, Renderer, Segment};
 use crate::scene::{self, GridSpec, Preview, TessCache};
@@ -86,6 +87,9 @@ pub struct KerfApp {
     frame_keys: [u64; 4],
 
     tool: Tool,
+    /// The primitive the toolbar button makes (its flyout changes it).
+    prim: Prim,
+    prim_menu: Option<Pos2>,
     draft: Draft,
     /// Points taken back with ⌘Z while drawing, for ⇧⌘Z.
     draft_redo: Vec<DraftItem>,
@@ -150,6 +154,8 @@ impl KerfApp {
             snaps: Snaps::default(),
             frame_keys: [0; 4],
             tool: Tool::Select,
+            prim: Prim::Box,
+            prim_menu: None,
             draft: Draft::default(),
             draft_redo: Vec::new(),
             typed: String::new(),
@@ -381,6 +387,8 @@ impl KerfApp {
     // ---- tools ---------------------------------------------------------
 
     fn set_tool(&mut self, tool: Tool) {
+        // The primitive tool always makes the toolbar's current primitive.
+        let tool = if let Tool::Primitive(_) = tool { Tool::Primitive(self.prim) } else { tool };
         self.tool = tool;
         self.cancel_draft();
         if tool == Tool::Extrude {
@@ -416,6 +424,7 @@ impl KerfApp {
             Tool::Polyline | Tool::Curve => true,
             Tool::Rectangle | Tool::Circle => !self.draft.points.is_empty(),
             Tool::Extrude => self.draft.extrude.is_some(),
+            Tool::Primitive(_) => !self.draft.points.is_empty(),
             _ => false,
         }
     }
@@ -424,7 +433,9 @@ impl KerfApp {
     /// (length toward the cursor, an exact x,y, a rectangle size, a radius);
     /// a click places it. Enter doesn't.
     fn typed_target(&self) -> Option<DVec3> {
-        if self.typed.trim().is_empty() || !matches!(self.tool, Tool::Polyline | Tool::Curve | Tool::Rectangle | Tool::Circle) {
+        if self.typed.trim().is_empty()
+            || !matches!(self.tool, Tool::Polyline | Tool::Curve | Tool::Rectangle | Tool::Circle | Tool::Primitive(_))
+        {
             return None;
         }
         tools::typed_point(self.tool, &self.draft, &self.typed, self.cursor.map(|c| c.1), self.cameras[self.active].kind).ok()
@@ -441,7 +452,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude);
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_));
                 if let (true, Some(outcome)) = (one_shot, outcome) {
                     match outcome {
                         Outcome::Created(id) => self.selection = [id].into(),
@@ -913,6 +924,7 @@ impl KerfApp {
             for t in [Tool::Polyline, Tool::Curve, Tool::Rectangle, Tool::Circle] {
                 tool_btn(self, ui, t);
             }
+            self.primitive_button(ui);
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Trim);
             if IconButton::new(Icon::Join, "Join selected curves  J").tool().show(ui).clicked() {
@@ -1147,6 +1159,19 @@ impl KerfApp {
                 ) {
                     cursor_point = Some(s.point);
                     self.cursor = Some((i, s.point, s.kind));
+                }
+                if let Tool::Primitive(p) = self.tool {
+                    if p.stage(&self.draft) == Stage::Height {
+                        let n = self.draft.plane.unwrap_or(cam.kind).plane_normal().abs();
+                        let typed = self.typed.trim().parse::<f64>().ok().filter(|v| v.abs() > 1e-9);
+                        if let Some(v) = typed {
+                            self.draft.height = v;
+                        } else if let Some(o) = p.base_center(&self.draft) {
+                            if let Some(h) = tools::axis_distance(o, n, cam.ray(px, size)) {
+                                self.draft.height = if self.snaps.grid { (h / step).round() * step } else { h };
+                            }
+                        }
+                    }
                 }
             } else {
                 let p = cam.plane_point(px, size);
@@ -1496,8 +1521,11 @@ impl KerfApp {
                             painter.text(lr.center(), Align2::CENTER_CENTER, k.label(), FontId::proportional(10.5), theme::ACCENT_TEXT);
                         }
                     }
+                    let height_step = matches!(self.tool, Tool::Primitive(p) if p.stage(&self.draft) == Stage::Height);
                     if !self.typed.is_empty() {
                         tag(&painter, s, &format!("{}▏  click to place", self.typed));
+                    } else if height_step {
+                        tag(&painter, s, &format!("h {:.2}", self.draft.height));
                     } else if let Some(last) = self.draft.last_point().as_ref() {
                         let text = match self.tool {
                             Tool::Rectangle => {
@@ -1642,6 +1670,73 @@ impl KerfApp {
             pts.extend(sg.sample(0.01).into_iter().skip(1).map(|(_, p)| p));
         }
         Some((id, near, pts))
+    }
+
+    /// Primitive button: shows the current primitive; click to use it, press
+    /// and hold (or right-click) for the others.
+    fn primitive_button(&mut self, ui: &mut egui::Ui) {
+        let on = matches!(self.tool, Tool::Primitive(_));
+        let tip = format!("{}  G\nHold or right-click for more", self.prim.name());
+        let resp = IconButton::new(self.prim.icon(), tip).tool().strong(on).show(ui);
+        // Flyout mark in the corner, like Illustrator's tool groups.
+        let r = resp.rect;
+        let mark = theme::MUTED;
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![r.right_bottom() + vec2(-4.0, -10.0), r.right_bottom() + vec2(-4.0, -4.0), r.right_bottom() + vec2(-10.0, -4.0)],
+            mark,
+            Stroke::NONE,
+        ));
+        if resp.is_pointer_button_down_on() {
+            let held = ui.input(|i| i.pointer.press_start_time().map(|t| i.time - t)).unwrap_or(0.0);
+            if held > 0.4 && self.prim_menu.is_none() {
+                self.prim_menu = Some(r.right_top() + vec2(6.0, 0.0));
+            }
+            ui.ctx().request_repaint();
+        }
+        if resp.secondary_clicked() {
+            self.prim_menu = Some(r.right_top() + vec2(6.0, 0.0));
+        }
+        if resp.clicked() && self.prim_menu.is_none() {
+            self.set_tool(Tool::Primitive(self.prim));
+        }
+    }
+
+    fn primitive_menu(&mut self, ctx: &egui::Context) {
+        let Some(pos) = self.prim_menu else { return };
+        let mut chosen = None;
+        let area = egui::Area::new(egui::Id::unique("primitive-menu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for p in Prim::ALL {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(170.0, 30.0), Sense::click());
+                    let bg = if p == self.prim {
+                        theme::ACCENT_SOFT
+                    } else if resp.hovered() {
+                        theme::HOVER
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(rect, 6, bg);
+                    let icon = Rect::from_center_size(rect.left_center() + vec2(17.0, 0.0), vec2(18.0, 18.0));
+                    icons::paint(ui.painter(), icon, p.icon(), theme::TEXT, 1.5);
+                    ui.painter().text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, p.name(), FontId::proportional(12.0), theme::TEXT);
+                    if resp.clicked() {
+                        chosen = Some(p);
+                    }
+                }
+            });
+        });
+        if let Some(p) = chosen {
+            self.prim = p;
+            self.set_tool(Tool::Primitive(p));
+            self.prim_menu = None;
+            return;
+        }
+        // Close on a click elsewhere (not the release of the press that opened it) or Esc.
+        let clicked_outside = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer();
+        if clicked_outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.prim_menu = None;
+        }
     }
 
     fn annotations_changed(&mut self) {
@@ -2120,6 +2215,7 @@ impl eframe::App for KerfApp {
             self.left_bar(ui)
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui));
+        self.primitive_menu(&ctx);
         self.live_tick(&ctx);
 
         // Hairlines between chrome and content, as in the design.

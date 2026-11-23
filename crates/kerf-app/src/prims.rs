@@ -1,0 +1,330 @@
+//! 3D primitive tools: box, cylinder, sphere, cone, truncated cone, torus.
+//! Each is drawn on the active view's plane in a few clicks; the height
+//! step reads the distance along the plane normal from the cursor ray.
+
+use crate::camera::ViewKind;
+use crate::icons::Icon;
+use crate::tools::{Draft, Step, rect};
+use glam::DVec3;
+use kerf_core::command::Command;
+use kerf_core::geom::{Curve, basis};
+use kerf_core::SolidRecipe;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prim {
+    Box,
+    Cylinder,
+    Sphere,
+    Cone,
+    TruncatedCone,
+    Torus,
+}
+
+/// What the next click sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Place a point (corner, center or radius point).
+    Point,
+    /// Pull the height along the plane normal.
+    Height,
+    /// Truncated cone: the top radius.
+    TopRadius,
+}
+
+impl Prim {
+    pub const ALL: [Prim; 6] = [Prim::Box, Prim::Cylinder, Prim::Sphere, Prim::Cone, Prim::TruncatedCone, Prim::Torus];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Prim::Box => "Box",
+            Prim::Cylinder => "Cylinder",
+            Prim::Sphere => "Sphere",
+            Prim::Cone => "Cone",
+            Prim::TruncatedCone => "Truncated cone",
+            Prim::Torus => "Torus",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Prim::Box => Icon::PrimBox,
+            Prim::Cylinder => Icon::PrimCylinder,
+            Prim::Sphere => Icon::PrimSphere,
+            Prim::Cone => Icon::PrimCone,
+            Prim::TruncatedCone => Icon::PrimTruncatedCone,
+            Prim::Torus => Icon::PrimTorus,
+        }
+    }
+
+    pub fn stage(self, d: &Draft) -> Stage {
+        let n = d.points.len();
+        match self {
+            Prim::Sphere | Prim::Torus => Stage::Point,
+            Prim::Box | Prim::Cylinder | Prim::Cone if n >= 2 => Stage::Height,
+            Prim::TruncatedCone if n >= 2 && d.height_locked.is_some() => Stage::TopRadius,
+            Prim::TruncatedCone if n >= 2 => Stage::Height,
+            _ => Stage::Point,
+        }
+    }
+
+    pub fn prompt(self, d: &Draft) -> &'static str {
+        let n = d.points.len();
+        match (self, self.stage(d)) {
+            (_, Stage::Height) => "Move to set the height (or type it), click to place",
+            (_, Stage::TopRadius) => "Pick the top radius",
+            (Prim::Box, _) => ["Pick first corner", "Pick opposite corner, or type width,height"][n.min(1)],
+            (Prim::Sphere, _) => ["Pick center", "Pick radius, or type it"][n.min(1)],
+            (Prim::Torus, _) => ["Pick center", "Pick ring radius, or type it", "Pick tube radius"][n.min(2)],
+            (Prim::TruncatedCone, _) => ["Pick base center", "Pick base radius, or type it"][n.min(1)],
+            (_, _) => ["Pick base center", "Pick radius, or type it"][n.min(1)],
+        }
+    }
+
+    /// Origin of the height axis: the base's center.
+    pub fn base_center(self, d: &Draft) -> Option<DVec3> {
+        match (self, d.points.as_slice()) {
+            (Prim::Box, [a, c, ..]) => Some((*a + *c) * 0.5),
+            (_, [c, ..]) => Some(*c),
+            _ => None,
+        }
+    }
+
+    /// The solid as it would be with `cursor` setting the current step.
+    pub fn recipe(self, d: &Draft, view: ViewKind, cursor: Option<DVec3>) -> Option<SolidRecipe> {
+        let n = view.plane_normal().abs();
+        let p = &d.points;
+        let h = d.height_locked.unwrap_or(d.height);
+        let radius = |c: DVec3, q: DVec3| flat(q - c, n).length();
+        match self {
+            Prim::Box => {
+                let profile = rect(*p.first()?, *p.get(1)?, view)?;
+                (h.abs() > 1e-9).then(|| SolidRecipe::Extrude { profile, holes: vec![], direction: n * h })
+            }
+            Prim::Cylinder => {
+                let r = radius(p[0], *p.get(1)?);
+                (h.abs() > 1e-9 && r > 1e-9).then(|| SolidRecipe::Extrude {
+                    profile: Curve::Circle { center: p[0], normal: n, radius: r },
+                    holes: vec![],
+                    direction: n * h,
+                })
+            }
+            Prim::Cone | Prim::TruncatedCone => {
+                let r = radius(p[0], *p.get(1)?);
+                let top = if self == Prim::Cone {
+                    0.0
+                } else {
+                    d.height_locked?;
+                    cursor.or_else(|| p.get(2).copied()).map(|q| radius(p[0], q))?
+                };
+                (h.abs() > 1e-9 && r > 1e-9).then_some(SolidRecipe::Cone { base: p[0], axis: n * h, base_radius: r, top_radius: top })
+            }
+            Prim::Sphere => {
+                let r = cursor.or_else(|| p.get(1).copied()).map(|q| (q - p[0]).length())?;
+                (r > 1e-9).then_some(SolidRecipe::Sphere { center: *p.first()?, radius: r })
+            }
+            Prim::Torus => {
+                let major = radius(*p.first()?, *p.get(1)?);
+                let q = cursor.or_else(|| p.get(2).copied())?;
+                let minor = (radius(p[0], q) - major).abs();
+                (minor > 1e-9 && major > minor).then_some(SolidRecipe::Torus { center: p[0], normal: n, major, minor })
+            }
+        }
+    }
+
+    /// A click (or a typed value placed with a click).
+    pub fn click(self, d: &mut Draft, p: DVec3, view: ViewKind) -> Step {
+        d.plane.get_or_insert(view);
+        let view = d.plane.unwrap();
+        match self.stage(d) {
+            Stage::Point => {
+                d.points.push(p);
+                let needed = match self {
+                    Prim::Sphere => 2,
+                    Prim::Torus => 3,
+                    _ => usize::MAX,
+                };
+                if self == Prim::Box && d.points.len() == 2 && rect(d.points[0], d.points[1], view).is_none() {
+                    d.points.pop();
+                    return Step::Invalid("Box base has zero width or depth".into());
+                }
+                if d.points.len() == needed {
+                    return match self.recipe(d, view, None) {
+                        Some(r) => Step::Done(Command::AddSolid(r)),
+                        None => {
+                            d.points.pop();
+                            Step::Invalid(match self {
+                                Prim::Torus => "Tube radius must be smaller than the ring radius".into(),
+                                _ => "Radius can't be zero".into(),
+                            })
+                        }
+                    };
+                }
+                Step::Continue
+            }
+            Stage::Height => {
+                if d.height.abs() < 1e-9 {
+                    return Step::Invalid("Height can't be zero".into());
+                }
+                if self == Prim::TruncatedCone {
+                    d.height_locked = Some(d.height);
+                    return Step::Continue;
+                }
+                match self.recipe(d, view, None) {
+                    Some(r) => Step::Done(Command::AddSolid(r)),
+                    None => Step::Invalid("That shape has no size".into()),
+                }
+            }
+            Stage::TopRadius => match self.recipe(d, view, Some(p)) {
+                Some(r) => Step::Done(Command::AddSolid(r)),
+                None => Step::Invalid("Top radius can't be negative".into()),
+            },
+        }
+    }
+}
+
+fn flat(v: DVec3, n: DVec3) -> DVec3 {
+    v - n * v.dot(n)
+}
+
+fn circle(c: DVec3, n: DVec3, r: f64) -> Vec<DVec3> {
+    let (u, v) = basis(n);
+    (0..=64).map(|i| i as f64 / 64.0 * std::f64::consts::TAU).map(|t| c + (u * t.cos() + v * t.sin()) * r).collect()
+}
+
+/// Wireframe of a recipe for the live preview (no kernel work).
+pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
+    let mut out = Vec::new();
+    match recipe {
+        SolidRecipe::Extrude { profile, direction, .. } => {
+            let base = profile.sample(0.02);
+            out.push(base.iter().map(|p| *p + *direction).collect());
+            out.push(base);
+            let rails: Vec<DVec3> = match profile {
+                Curve::Circle { center, normal, radius } => {
+                    let (u, v) = basis(*normal);
+                    [u, -u, v, -v].iter().map(|d| *center + *d * *radius).collect()
+                }
+                c => c.grips(),
+            };
+            for r in rails {
+                out.push(vec![r, r + *direction]);
+            }
+        }
+        SolidRecipe::Sphere { center, radius } => {
+            for n in [DVec3::X, DVec3::Y, DVec3::Z] {
+                out.push(circle(*center, n, *radius));
+            }
+        }
+        SolidRecipe::Cone { base, axis, base_radius, top_radius } => {
+            let n = axis.normalize();
+            out.push(circle(*base, n, *base_radius));
+            let top = *base + *axis;
+            if *top_radius > 1e-9 {
+                out.push(circle(top, n, *top_radius));
+            }
+            let (u, v) = basis(n);
+            for d in [u, -u, v, -v] {
+                out.push(vec![*base + d * *base_radius, top + d * *top_radius]);
+            }
+        }
+        SolidRecipe::Torus { center, normal, major, minor } => {
+            let n = normal.normalize();
+            out.push(circle(*center, n, major + minor));
+            out.push(circle(*center, n, major - minor));
+            out.push(circle(*center + n * *minor, n, *major));
+            out.push(circle(*center - n * *minor, n, *major));
+        }
+    }
+    out
+}
+
+/// Preview while drawing: the full solid once it has a size, otherwise
+/// the base so far (rectangle or circle).
+pub fn preview(prim: Prim, d: &Draft, view: ViewKind, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> {
+    let view = d.plane.unwrap_or(view);
+    let n = view.plane_normal().abs();
+    let p = &d.points;
+    let stage = prim.stage(d);
+    // Fill in the point the cursor is about to place.
+    let mut probe = d.clone();
+    if stage == Stage::Point {
+        if let Some(c) = cursor {
+            probe.points.push(c);
+        }
+    }
+    let solid_ready = match prim {
+        Prim::Sphere => probe.points.len() >= 2,
+        Prim::Torus => probe.points.len() >= 3,
+        _ => stage != Stage::Point,
+    };
+    if solid_ready {
+        let c = if stage == Stage::TopRadius { cursor } else { None };
+        if let Some(r) = prim.recipe(&probe, view, c) {
+            return wire(&r);
+        }
+    }
+    match (prim, probe.points.as_slice()) {
+        (Prim::Box, [a, c, ..]) => rect(*a, *c, view).map(|r| vec![r.sample(0.0)]).unwrap_or_default(),
+        (_, [c, q, ..]) => vec![circle(*c, n, flat(*q - *c, n).length()), vec![*c, *q]],
+        _ => {
+            let _ = p;
+            vec![]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(x: f64, y: f64) -> DVec3 {
+        DVec3::new(x, y, 0.0)
+    }
+
+    #[test]
+    fn box_in_three_clicks() {
+        let mut d = Draft::default();
+        assert!(matches!(Prim::Box.click(&mut d, v(0.0, 0.0), ViewKind::Top), Step::Continue));
+        assert!(matches!(Prim::Box.click(&mut d, v(10.0, 5.0), ViewKind::Top), Step::Continue));
+        assert_eq!(Prim::Box.stage(&d), Stage::Height);
+        d.height = 4.0;
+        let Step::Done(Command::AddSolid(SolidRecipe::Extrude { direction, .. })) = Prim::Box.click(&mut d, v(0.0, 0.0), ViewKind::Top)
+        else {
+            panic!()
+        };
+        assert_eq!(direction, DVec3::Z * 4.0);
+    }
+
+    #[test]
+    fn truncated_cone_locks_height_then_takes_top_radius() {
+        let mut d = Draft::default();
+        Prim::TruncatedCone.click(&mut d, v(0.0, 0.0), ViewKind::Front);
+        Prim::TruncatedCone.click(&mut d, DVec3::new(5.0, 0.0, 0.0), ViewKind::Front);
+        d.height = 8.0;
+        assert!(matches!(Prim::TruncatedCone.click(&mut d, v(0.0, 0.0), ViewKind::Front), Step::Continue));
+        assert_eq!(Prim::TruncatedCone.stage(&d), Stage::TopRadius);
+        let Step::Done(Command::AddSolid(SolidRecipe::Cone { axis, base_radius, top_radius, .. })) =
+            Prim::TruncatedCone.click(&mut d, DVec3::new(2.0, 0.0, 0.0), ViewKind::Front)
+        else {
+            panic!()
+        };
+        assert_eq!(axis, DVec3::Y * 8.0, "Front plane: height goes along Y");
+        assert_eq!((base_radius, top_radius), (5.0, 2.0));
+    }
+
+    #[test]
+    fn sphere_and_torus_finish_on_their_last_point() {
+        let mut d = Draft::default();
+        Prim::Sphere.click(&mut d, v(0.0, 0.0), ViewKind::Top);
+        assert!(matches!(Prim::Sphere.click(&mut d, v(3.0, 4.0), ViewKind::Top), Step::Done(_)));
+        let mut d = Draft::default();
+        Prim::Torus.click(&mut d, v(0.0, 0.0), ViewKind::Top);
+        Prim::Torus.click(&mut d, v(10.0, 0.0), ViewKind::Top);
+        assert!(matches!(Prim::Torus.click(&mut d, v(25.0, 0.0), ViewKind::Top), Step::Invalid(_)), "tube bigger than ring");
+        let Step::Done(Command::AddSolid(SolidRecipe::Torus { major, minor, .. })) = Prim::Torus.click(&mut d, v(12.0, 0.0), ViewKind::Top)
+        else {
+            panic!()
+        };
+        assert_eq!((major, minor), (10.0, 2.0));
+    }
+}

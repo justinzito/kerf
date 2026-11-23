@@ -72,6 +72,33 @@ pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             };
             Ok(Shape::from(face.extrude(o(*direction))))
         }
+        SolidRecipe::Sphere { center, radius } => {
+            anyhow::ensure!(*radius > 0.0, "sphere radius must be positive");
+            Ok(Shape::sphere(*radius).at(o(*center)).build())
+        }
+        SolidRecipe::Cone { base, axis, base_radius, top_radius } => {
+            let h = axis.length();
+            anyhow::ensure!(h > 1e-9, "cone height can't be zero");
+            anyhow::ensure!(*base_radius >= 0.0 && *top_radius >= 0.0, "cone radii can't be negative");
+            anyhow::ensure!(*base_radius + *top_radius > 1e-9, "cone needs a radius");
+            // OCC builds cones along +Z; rotate onto the axis, then move into place.
+            let cone = Shape::cone().bottom_radius(*base_radius).top_radius(*top_radius).height(h).build();
+            let dir = *axis / h;
+            let rot_axis = DVec3::Z.cross(dir);
+            let angle = DVec3::Z.dot(dir).clamp(-1.0, 1.0).acos();
+            let cone = if rot_axis.length() > 1e-9 {
+                cone.rotated(o(rot_axis.normalize()), angle)
+            } else if dir.z < 0.0 {
+                cone.rotated(o(DVec3::X), std::f64::consts::PI)
+            } else {
+                cone
+            };
+            Ok(cone.translated(o(*base)))
+        }
+        SolidRecipe::Torus { center, normal, major, minor } => {
+            anyhow::ensure!(*minor > 0.0 && *major > *minor, "torus needs ring radius > tube radius > 0");
+            Ok(Shape::torus().at(o(*center)).z_axis(o(normal.normalize())).radius_1(*major).radius_2(*minor).build())
+        }
     }
 }
 
@@ -224,6 +251,25 @@ mod tests {
         assert!(hits.is_empty(), "hole goes all the way through");
         let solid_hits = shape.faces_along_line(o(DVec3::new(2.0, 2.0, 10.0)), o(DVec3::NEG_Z));
         assert!(!solid_hits.is_empty());
+    }
+
+    #[test]
+    fn primitives_build_in_place() {
+        let s = tessellate_recipe(&SolidRecipe::Sphere { center: DVec3::new(10.0, 0.0, 0.0), radius: 5.0 }).unwrap();
+        assert!((s.min[0] - 5.0).abs() < 0.05 && (s.max[0] - 15.0).abs() < 0.05);
+        // Cone along +Y (drawn on the Front plane), truncated.
+        let c = SolidRecipe::Cone { base: DVec3::ZERO, axis: DVec3::new(0.0, 8.0, 0.0), base_radius: 3.0, top_radius: 1.0 };
+        let t = tessellate_recipe(&c).unwrap();
+        assert!((t.max[1] - 8.0).abs() < 1e-3 && t.min[1].abs() < 1e-3, "{:?} {:?}", t.min, t.max);
+        assert!((t.max[0] - 3.0).abs() < 0.05);
+        // Pointed cone straight down.
+        let d = SolidRecipe::Cone { base: DVec3::ZERO, axis: DVec3::new(0.0, 0.0, -6.0), base_radius: 2.0, top_radius: 0.0 };
+        let t = tessellate_recipe(&d).unwrap();
+        assert!((t.min[2] + 6.0).abs() < 1e-3 && t.max[2].abs() < 1e-3);
+        let tor = SolidRecipe::Torus { center: DVec3::ZERO, normal: DVec3::Z, major: 10.0, minor: 2.0 };
+        let t = tessellate_recipe(&tor).unwrap();
+        assert!((t.max[0] - 12.0).abs() < 0.05 && (t.max[2] - 2.0).abs() < 0.05);
+        assert!(build(&SolidRecipe::Torus { center: DVec3::ZERO, normal: DVec3::Z, major: 2.0, minor: 3.0 }).is_err());
     }
 
     #[test]

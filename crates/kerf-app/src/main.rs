@@ -5,6 +5,7 @@ mod app;
 mod camera;
 mod icons;
 mod live;
+mod prims;
 mod render;
 mod scene;
 mod theme;

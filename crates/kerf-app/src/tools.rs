@@ -2,6 +2,7 @@
 
 use crate::camera::{Camera, ViewKind};
 use crate::icons::Icon;
+use crate::prims::Prim;
 use crate::scene::TessCache;
 use glam::{DVec2, DVec3};
 use kerf_core::command::{self, Command, extrude_normal};
@@ -18,10 +19,12 @@ pub enum Tool {
     Trim,
     Extrude,
     Annotate,
+    /// A 3D primitive; which one is the toolbar's current default.
+    Primitive(Prim),
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] = [
+    pub const ALL: [Tool; 9] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -30,6 +33,7 @@ impl Tool {
         Tool::Trim,
         Tool::Extrude,
         Tool::Annotate,
+        Tool::Primitive(Prim::Box),
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -47,6 +51,7 @@ impl Tool {
             Tool::Trim => "Trim",
             Tool::Extrude => "Extrude",
             Tool::Annotate => "Annotate",
+            Tool::Primitive(p) => p.name(),
         }
     }
 
@@ -60,6 +65,7 @@ impl Tool {
             Tool::Trim => Icon::Trim,
             Tool::Extrude => Icon::Extrude,
             Tool::Annotate => Icon::Pencil,
+            Tool::Primitive(p) => p.icon(),
         }
     }
 
@@ -73,6 +79,7 @@ impl Tool {
             Tool::Trim => 'T',
             Tool::Extrude => 'E',
             Tool::Annotate => 'N',
+            Tool::Primitive(_) => 'G',
         })
     }
 }
@@ -122,6 +129,10 @@ pub struct Draft {
     /// The view whose construction plane this draft lives on.
     pub plane: Option<ViewKind>,
     pub extrude: Option<ExtrudeDraft>,
+    /// Primitive tools: the live height (from the cursor or typed), and the
+    /// height once a truncated cone has fixed it.
+    pub height: f64,
+    pub height_locked: Option<f64>,
 }
 
 impl Draft {
@@ -177,6 +188,7 @@ pub enum Step {
 pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
     let n = d.points.len();
     match tool {
+        Tool::Primitive(p) => p.prompt(d),
         Tool::Select => "Click to select, Shift adds. Drag a box to select what's fully inside (⌘-drag in Perspective). Drag objects to move.",
         Tool::Polyline => match n {
             0 => "Pick start point",
@@ -218,6 +230,9 @@ fn circle(center: DVec3, radius: f64, plane: ViewKind) -> Option<Curve> {
 
 /// Add a clicked point. Returns a command when the tool has what it needs.
 pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol: f64) -> Step {
+    if let Tool::Primitive(prim) = tool {
+        return prim.click(d, p, view);
+    }
     let plane = *d.plane.get_or_insert(view);
     match tool {
         Tool::Polyline => {
@@ -258,7 +273,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) => {}
     }
     Step::Continue
 }
@@ -372,6 +387,8 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
             let c = d.points[0];
             Ok(c + typed_direction(d, c, cursor, view) * r)
         }
+        Tool::Primitive(Prim::Box) if d.points.len() == 1 => typed_point(Tool::Rectangle, d, text, cursor, view),
+        Tool::Primitive(p) if d.points.len() == 1 && p != Prim::Box => typed_point(Tool::Circle, d, text, cursor, view),
         Tool::Rectangle if d.points.len() == 1 => {
             let wh: Vec<f64> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
             let [w, h] = wh[..] else { return Err("Type width,height (like 40,20)".into()) };
@@ -455,10 +472,15 @@ pub fn start_extrude(doc: &Document, ids: &[ObjectId]) -> Result<ExtrudeDraft, S
 
 /// Distance along the extrude axis closest to the cursor ray.
 pub fn extrude_distance(e: &ExtrudeDraft, ray: (DVec3, DVec3)) -> Option<f64> {
+    axis_distance(e.origin, e.normal, ray)
+}
+
+/// Parameter along the line `origin + t * normal` closest to a ray.
+pub fn axis_distance(origin: DVec3, normal: DVec3, ray: (DVec3, DVec3)) -> Option<f64> {
     let (o, d) = ray;
-    let w0 = e.origin - o;
-    let (a, b, c) = (e.normal.dot(e.normal), e.normal.dot(d), d.dot(d));
-    let (dd, ee) = (e.normal.dot(w0), d.dot(w0));
+    let w0 = origin - o;
+    let (a, b, c) = (normal.dot(normal), normal.dot(d), d.dot(d));
+    let (dd, ee) = (normal.dot(w0), d.dot(w0));
     let den = a * c - b * b;
     if den.abs() < 1e-9 {
         return None; // looking straight down the axis
@@ -468,6 +490,12 @@ pub fn extrude_distance(e: &ExtrudeDraft, ray: (DVec3, DVec3)) -> Option<f64> {
 
 /// Rubber-band preview polylines for the current draft.
 pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> {
+    if let Tool::Primitive(p) = tool {
+        return match d.plane {
+            Some(view) => crate::prims::preview(p, d, view, cursor),
+            None => vec![],
+        };
+    }
     let mut out = Vec::new();
     let plane = d.plane.unwrap_or(ViewKind::Top);
     if let Some(e) = &d.extrude {

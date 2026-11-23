@@ -41,6 +41,26 @@ pub enum SolidRecipe {
         holes: Vec<Curve>,
         direction: DVec3,
     },
+    Sphere {
+        center: DVec3,
+        radius: f64,
+    },
+    /// Cone or truncated cone: base circle, axis = base-to-top vector.
+    /// `top_radius` 0 is a pointed cone.
+    Cone {
+        base: DVec3,
+        axis: DVec3,
+        base_radius: f64,
+        top_radius: f64,
+    },
+    Torus {
+        center: DVec3,
+        normal: DVec3,
+        /// Center of the tube to the torus center.
+        major: f64,
+        /// Tube radius.
+        minor: f64,
+    },
 }
 
 impl ObjectKind {
@@ -60,6 +80,13 @@ impl SolidRecipe {
                 holes: holes.iter().map(|h| h.translated(d)).collect(),
                 direction: *direction,
             },
+            SolidRecipe::Sphere { center, radius } => SolidRecipe::Sphere { center: *center + d, radius: *radius },
+            SolidRecipe::Cone { base, axis, base_radius, top_radius } => {
+                SolidRecipe::Cone { base: *base + d, axis: *axis, base_radius: *base_radius, top_radius: *top_radius }
+            }
+            SolidRecipe::Torus { center, normal, major, minor } => {
+                SolidRecipe::Torus { center: *center + d, normal: *normal, major: *major, minor: *minor }
+            }
         }
     }
 }

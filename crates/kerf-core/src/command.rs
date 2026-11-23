@@ -16,6 +16,12 @@
 //! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
+//! box 0,0 10,5 3        (corners on the Top plane, then height)
+//! cylinder 0,0 4 10     (center, radius, height)
+//! sphere 0,0,5 5        (center, radius)
+//! cone 0,0 4 10         (center, base radius, height)
+//! tcone 0,0 4 2 10      (center, base radius, top radius, height)
+//! torus 0,0 10 2        (center, ring radius, tube radius)
 //! extrude 3 20          (object id, or `last`; several ids extrude together, inner curves become holes)
 //! delete 3 4
 //! ```
@@ -41,6 +47,8 @@ pub enum Command {
     MoveGrip { id: ObjectId, index: usize, to: DVec3 },
     /// Paste: add these objects as new ones.
     AddObjects(Vec<ObjectKind>),
+    /// A primitive solid.
+    AddSolid(SolidRecipe),
 }
 
 /// What a command did, for the status bar and CLI output.
@@ -54,7 +62,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -139,6 +147,45 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             let index = args[1].parse().context("control point index must be a whole number")?;
             Command::MoveGrip { id: parse_id(args[0], doc)?, index, to: parse_point(args[2])? }
         }
+        "box" | "cylinder" | "sphere" | "cone" | "tcone" | "torus" => {
+            let num = |i: usize, what: &str| -> anyhow::Result<f64> {
+                let v: f64 = args.get(i).ok_or_else(|| anyhow!("{name} needs a {what}"))?.parse().with_context(|| format!("{what} must be a number"))?;
+                ensure!(v > 0.0, "{what} must be positive");
+                Ok(v)
+            };
+            let p0 = parse_point(args.first().ok_or_else(|| anyhow!("{name} needs a point first"))?)?;
+            let recipe = match name.as_str() {
+                "box" => {
+                    ensure!(args.len() == 3, "box needs two corners and a height: box x,y x,y h");
+                    let c = parse_point(args[1])?;
+                    ensure!((p0.x - c.x).abs() > 1e-9 && (p0.y - c.y).abs() > 1e-9, "box base has zero width or depth");
+                    let profile = Curve::Polyline {
+                        points: vec![p0, DVec3::new(c.x, p0.y, p0.z), DVec3::new(c.x, c.y, p0.z), DVec3::new(p0.x, c.y, p0.z)],
+                        closed: true,
+                    };
+                    SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * num(2, "height")? }
+                }
+                "cylinder" => SolidRecipe::Extrude {
+                    profile: Curve::Circle { center: p0, normal: DVec3::Z, radius: num(1, "radius")? },
+                    holes: vec![],
+                    direction: DVec3::Z * num(2, "height")?,
+                },
+                "sphere" => SolidRecipe::Sphere { center: p0, radius: num(1, "radius")? },
+                "cone" => SolidRecipe::Cone { base: p0, axis: DVec3::Z * num(2, "height")?, base_radius: num(1, "radius")?, top_radius: 0.0 },
+                "tcone" => SolidRecipe::Cone {
+                    base: p0,
+                    axis: DVec3::Z * num(3, "height")?,
+                    base_radius: num(1, "base radius")?,
+                    top_radius: num(2, "top radius")?,
+                },
+                _ => {
+                    let (major, minor) = (num(1, "ring radius")?, num(2, "tube radius")?);
+                    ensure!(major > minor, "ring radius must be bigger than tube radius");
+                    SolidRecipe::Torus { center: p0, normal: DVec3::Z, major, minor }
+                }
+            };
+            Command::AddSolid(recipe)
+        }
         "join" => {
             ensure!(args.len() >= 2, "join needs at least two curves: join <id> <id> ...");
             Command::Join(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
@@ -213,6 +260,18 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 .map(|id| doc.get(*id).map(|o| o.kind.translated(delta)).ok_or_else(|| anyhow!("no object {id}")))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             apply(Command::AddObjects(kinds), doc)
+        }
+        Command::AddSolid(recipe) => {
+            crate::kernel::build(&recipe).map_err(|e| anyhow!("kernel couldn't build it: {e}"))?;
+            let prefix = match &recipe {
+                SolidRecipe::Extrude { profile: Curve::Circle { .. }, holes, .. } if holes.is_empty() => "Cylinder",
+                SolidRecipe::Extrude { .. } => "Box",
+                SolidRecipe::Sphere { .. } => "Sphere",
+                SolidRecipe::Cone { top_radius, .. } if *top_radius > 0.0 => "Truncated cone",
+                SolidRecipe::Cone { .. } => "Cone",
+                SolidRecipe::Torus { .. } => "Torus",
+            };
+            Ok(Outcome::Created(doc.add(prefix, ObjectKind::Solid { recipe })))
         }
         Command::AddObjects(kinds) => {
             ensure!(!kinds.is_empty(), "nothing to add");
@@ -459,6 +518,18 @@ mod tests {
         assert!(matches!(profile, Curve::PolyCurve { .. }), "outline gained an arc");
         assert_eq!(holes.len(), 1, "hole kept");
         assert!(run(&mut d, &format!("fillet {id} 30 2.5,5.6,15")).is_err(), "too big for the corner");
+    }
+
+    #[test]
+    fn primitive_commands() {
+        let mut d = Document::new();
+        for c in ["box 0,0 10,5 3", "cylinder 20,0 4 10", "sphere 0,20,5 5", "cone 20,20 4 10", "tcone 40,0 4 2 10", "torus 40,20 10 2"] {
+            assert!(matches!(run(&mut d, c).unwrap(), Outcome::Created(_)), "{c}");
+        }
+        let names: Vec<_> = d.objects.iter().map(|o| o.name.split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(names, ["Box", "Cylinder", "Sphere", "Cone", "Truncated", "Torus"]);
+        assert!(run(&mut d, "torus 0,0 2 3").is_err());
+        assert!(run(&mut d, "sphere 0,0 -1").is_err());
     }
 
     #[test]
