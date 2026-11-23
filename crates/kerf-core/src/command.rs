@@ -177,6 +177,21 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             Ok(Outcome::Changed { created, deleted: vec![id] })
         }
         Command::Corner { id, near, op } => {
+            // An extruded solid's edges along the extrude direction are its
+            // outline's corners: round/cut the outline and keep the extrude.
+            if let Some(ObjectKind::Solid { recipe: SolidRecipe::Extrude { profile, holes, direction } }) =
+                doc.get(id).map(|o| &o.kind)
+            {
+                let n = direction.normalize();
+                let base = profile.sample(0.5)[0];
+                let flat = near - n * (near - base).dot(n);
+                let profile = crate::curves::modify_corner(profile, flat, op)
+                    .map_err(|e| anyhow!("{e} (solids: only edges running along the extrude direction for now)"))?;
+                let recipe = SolidRecipe::Extrude { profile, holes: holes.clone(), direction: *direction };
+                crate::kernel::build(&recipe).map_err(|e| anyhow!("kernel couldn't rebuild the solid: {e}"))?;
+                doc.get_mut(id).unwrap().kind = ObjectKind::Solid { recipe };
+                return Ok(Outcome::Modified(vec![id]));
+            }
             let changed = crate::curves::modify_corner(curve_of(doc, id)?, near, op).map_err(|e| anyhow!(e))?;
             doc.remove(id);
             let created = vec![add_curve(doc, changed)];
@@ -429,6 +444,21 @@ mod tests {
             })
             .sum();
         assert_eq!(holes, 1);
+    }
+
+    #[test]
+    fn fillet_vertical_edge_of_extruded_plate() {
+        let mut d = Document::new();
+        run(&mut d, "rect -16,6 3,-9").unwrap();
+        run(&mut d, "circle -8,-2 4").unwrap();
+        run(&mut d, "extrude 1 2 15").unwrap();
+        let id = d.objects[0].id;
+        // Point on the top face near the corner, as an annotation gives it.
+        assert_eq!(run(&mut d, &format!("fillet {id} 3 2.5,5.6,15")).unwrap(), Outcome::Modified(vec![id]));
+        let ObjectKind::Solid { recipe: SolidRecipe::Extrude { profile, holes, .. } } = &d.objects[0].kind else { panic!() };
+        assert!(matches!(profile, Curve::PolyCurve { .. }), "outline gained an arc");
+        assert_eq!(holes.len(), 1, "hole kept");
+        assert!(run(&mut d, &format!("fillet {id} 30 2.5,5.6,15")).is_err(), "too big for the corner");
     }
 
     #[test]
