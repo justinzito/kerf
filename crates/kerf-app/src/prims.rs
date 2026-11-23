@@ -110,11 +110,12 @@ impl Prim {
             }
             Prim::Cone | Prim::TruncatedCone => {
                 let r = radius(p[0], *p.get(1)?);
-                let top = if self == Prim::Cone {
-                    0.0
-                } else {
-                    d.height_locked?;
-                    cursor.or_else(|| p.get(2).copied()).map(|q| radius(p[0], q))?
+                let top = match (self, d.height_locked) {
+                    (Prim::Cone, _) => 0.0,
+                    // Height step of a truncated cone: preview it as a pointed
+                    // cone until the next step sets the top radius.
+                    (_, None) => 0.0,
+                    (_, Some(_)) => cursor.or_else(|| p.get(2).copied()).map(|q| radius(p[0], q))?,
                 };
                 (h.abs() > 1e-9 && r > 1e-9).then_some(SolidRecipe::Cone { base: p[0], axis: n * h, base_radius: r, top_radius: top })
             }
@@ -301,6 +302,8 @@ mod tests {
         Prim::TruncatedCone.click(&mut d, v(0.0, 0.0), ViewKind::Front);
         Prim::TruncatedCone.click(&mut d, DVec3::new(5.0, 0.0, 0.0), ViewKind::Front);
         d.height = 8.0;
+        let during_height = preview(Prim::TruncatedCone, &d, ViewKind::Front, Some(DVec3::new(9.0, 0.0, 0.0)));
+        assert!(during_height.len() > 2, "height step previews the full shape, not just the base circle");
         assert!(matches!(Prim::TruncatedCone.click(&mut d, v(0.0, 0.0), ViewKind::Front), Step::Continue));
         assert_eq!(Prim::TruncatedCone.stage(&d), Stage::TopRadius);
         let Step::Done(Command::AddSolid(SolidRecipe::Cone { axis, base_radius, top_radius, .. })) =

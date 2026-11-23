@@ -1,7 +1,7 @@
 //! Turns the document into GPU-ready geometry, and builds per-pane grids.
 
 use crate::camera::Camera;
-use crate::render::{MeshVertex, SceneData, Segment, polyline};
+use crate::render::{MeshVertex, SceneData, Segment, SilTri, polyline};
 use crate::theme;
 use glam::{DVec2, DVec3};
 use kerf_core::kernel::{self, Tessellation};
@@ -112,6 +112,7 @@ pub fn build(
                         let e: Vec<[f32; 3]> = e.iter().map(shift).collect();
                         polyline(&mut s.lines, &e, color, width);
                     }
+                    silhouette_tris(t, &shift, color, width, &mut s.silhouette);
                 }
                 Some(Err(e)) => errors.push(format!("{}: {e}", obj.name)),
                 None => {}
@@ -119,6 +120,59 @@ pub fn build(
         }
     }
     (s, errors)
+}
+
+/// Triangles on curved faces (vertex normals differ). Flat faces have one
+/// normal everywhere, so they can never carry a silhouette; their outlines
+/// are B-rep edges, already drawn.
+fn silhouette_tris(t: &Tessellation, shift: &dyn Fn(&[f32; 3]) -> [f32; 3], color: [f32; 4], width: f32, out: &mut Vec<SilTri>) {
+    for tri in t.indices.chunks_exact(3) {
+        let n = [0, 1, 2].map(|k| t.normals[tri[k] as usize]);
+        let curved = n.iter().any(|v| (0..3).any(|c| (v[c] - n[0][c]).abs() > 1e-5));
+        if curved {
+            out.push(SilTri { p: [0, 1, 2].map(|k| shift(&t.positions[tri[k] as usize])), n, color, width });
+        }
+    }
+}
+
+/// The silhouette for one camera: in each curved triangle, the segment
+/// where the interpolated normal is perpendicular to the view direction.
+pub fn silhouettes(tris: &[SilTri], cam: &Camera) -> Vec<Segment> {
+    let back = cam.back();
+    let eye = cam.eye();
+    let ortho = cam.is_ortho();
+    let bias = if ortho { 1e-5 } else { 2e-4 };
+    let mut out = Vec::new();
+    for t in tris {
+        let f: [f64; 3] = [0, 1, 2].map(|k| {
+            let p = DVec3::from(t.p[k].map(f64::from));
+            let v = if ortho { back } else { (eye - p).normalize_or_zero() };
+            let d = DVec3::from(t.n[k].map(f64::from)).dot(v);
+            // Seam vertices computed at 0 and 360 degrees differ by ~1e-16;
+            // treat that as exactly edge-on so both copies agree.
+            if d.abs() < 1e-6 { 0.0 } else { d }
+        });
+        // Zero counts as "facing": a vertex exactly on the outline then
+        // belongs to the line instead of flickering with rounding.
+        let side = f.map(|x| x >= 0.0);
+        if side[0] == side[1] && side[1] == side[2] {
+            continue;
+        }
+        let mut pts = Vec::with_capacity(2);
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            if side[a] != side[b] {
+                let s = f[a] / (f[a] - f[b]);
+                let pa = DVec3::from(t.p[a].map(f64::from));
+                let pb = DVec3::from(t.p[b].map(f64::from));
+                let q = pa + (pb - pa) * s;
+                pts.push([q.x as f32, q.y as f32, q.z as f32]);
+            }
+        }
+        if let [a, b] = pts[..] {
+            out.push(Segment::new(a, b, t.color, t.width).with_bias(bias));
+        }
+    }
+    out
 }
 
 /// Bounding box of everything in the document.
@@ -276,6 +330,51 @@ pub fn grid(cam: &Camera, size: DVec2, show: bool, spec: GridSpec) -> Vec<Segmen
     line(&mut out, true, 0.0, soften(axis_color(ax_r)), 1.25);
     line(&mut out, false, 0.0, soften(axis_color(ax_u)), 1.25);
     out
+}
+
+#[cfg(test)]
+mod silhouette_tests {
+    use super::*;
+    use crate::camera::ViewKind;
+    use kerf_core::SolidRecipe;
+
+    #[test]
+    fn sphere_has_an_outline_from_the_front() {
+        let t = kernel::tessellate_recipe(&SolidRecipe::Sphere { center: DVec3::ZERO, radius: 5.0 }).unwrap();
+        let mut tris = Vec::new();
+        silhouette_tris(&t, &|p| *p, [0.0; 4], 1.0, &mut tris);
+        let cam = Camera::new(ViewKind::Front);
+        let sil = silhouettes(&tris, &cam);
+        assert!(sil.len() > 20, "a ring of outline segments, got {}", sil.len());
+        // Front view looks along Y: the outline is the circle where y ~ 0,
+        // on both the left and right halves.
+        assert!(sil.iter().all(|s| s.a[1].abs() < 0.2 && s.b[1].abs() < 0.2));
+        assert!(sil.iter().any(|s| s.a[0] < -4.0) && sil.iter().any(|s| s.a[0] > 4.0));
+    }
+
+    #[test]
+    fn cylinder_from_the_front_has_both_sides() {
+        let profile = kerf_core::Curve::Circle { center: DVec3::ZERO, normal: DVec3::Z, radius: 8.0 };
+        let t = kernel::tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * 15.0 }).unwrap();
+        let mut tris = Vec::new();
+        silhouette_tris(&t, &|p| *p, [0.0; 4], 1.0, &mut tris);
+        let sil = silhouettes(&tris, &Camera::new(ViewKind::Front));
+        let height = |x: f32| sil.iter().filter(|s| (s.a[0] - x).abs() < 0.1).map(|s| (s.b[2] - s.a[2]).abs()).sum::<f32>();
+        assert!((height(-8.0) - 15.0).abs() < 0.1, "left side {}", height(-8.0));
+        assert!((height(8.0) - 15.0).abs() < 0.1, "right side {}", height(8.0));
+    }
+
+    #[test]
+    fn box_faces_add_nothing_beyond_its_edges() {
+        let profile = kerf_core::Curve::Polyline {
+            points: vec![DVec3::ZERO, DVec3::new(4.0, 0.0, 0.0), DVec3::new(4.0, 4.0, 0.0), DVec3::new(0.0, 4.0, 0.0)],
+            closed: true,
+        };
+        let t = kernel::tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * 4.0 }).unwrap();
+        let mut tris = Vec::new();
+        silhouette_tris(&t, &|p| *p, [0.0; 4], 1.0, &mut tris);
+        assert!(tris.is_empty(), "flat faces never carry a silhouette");
+    }
 }
 
 #[cfg(test)]

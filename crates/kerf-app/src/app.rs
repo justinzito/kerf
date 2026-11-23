@@ -24,6 +24,13 @@ const SHOW_COMMAND_BAR: bool = false;
 /// Pencil 32 + shapes 92 + swatches 96 + eraser 32 + gaps.
 const ANNOTATION_BAR_WIDTH: f32 = 288.0;
 
+/// One undo step: the document as it was, or the annotations as they were.
+#[derive(Clone)]
+enum Snap {
+    Doc(Document),
+    Notes(Vec<Annotation>),
+}
+
 /// A left-drag in the Select tool.
 #[derive(Clone, Debug)]
 enum Drag {
@@ -64,13 +71,15 @@ pub struct KerfApp {
     disk_mtime: Option<SystemTime>,
     last_disk_check: Instant,
     dirty: bool,
-    undo: Vec<Document>,
-    redo: Vec<Document>,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
     revision: u64,
     cache: TessCache,
     selection: BTreeSet<ObjectId>,
     hover: Option<ObjectId>,
     scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>, u64)>,
+    /// Candidate outline edges of curved solids; each pane picks its silhouette.
+    sil_edges: Vec<crate::render::SilTri>,
     drag: Option<Drag>,
     /// Objects copied with ⌘C/⌘X (also on the system clipboard as JSON).
     clipboard: Vec<ObjectKind>,
@@ -90,6 +99,8 @@ pub struct KerfApp {
     /// The primitive the toolbar button makes (its flyout changes it).
     prim: Prim,
     prim_menu: Option<Pos2>,
+    /// The menu was opened by holding the button: releasing over an item picks it.
+    prim_menu_held: bool,
     draft: Draft,
     /// Points taken back with ⌘Z while drawing, for ⇧⌘Z.
     draft_redo: Vec<DraftItem>,
@@ -112,6 +123,8 @@ pub struct KerfApp {
     annot_ink: Ink,
     annot_stroke: Option<StrokeDraft>,
     annot_version: u64,
+    /// Annotation clicked on (Select or Annotate tool); Delete removes it.
+    annot_selected: Option<u32>,
     pane_rects: [Option<Rect>; 4],
     ppp: f32,
     live_key: u64,
@@ -142,6 +155,7 @@ impl KerfApp {
             selection: BTreeSet::new(),
             hover: None,
             scene_key: None,
+            sil_edges: Vec::new(),
             drag: None,
             clipboard: Vec::new(),
             clipboard_out: None,
@@ -156,6 +170,7 @@ impl KerfApp {
             tool: Tool::Select,
             prim: Prim::Box,
             prim_menu: None,
+            prim_menu_held: false,
             draft: Draft::default(),
             draft_redo: Vec::new(),
             typed: String::new(),
@@ -172,6 +187,7 @@ impl KerfApp {
             annot_ink: Ink::Red,
             annot_stroke: None,
             annot_version: 0,
+            annot_selected: None,
             pane_rects: [None; 4],
             ppp: 2.0,
             live_key: 0,
@@ -258,7 +274,7 @@ impl KerfApp {
                     };
                     self.say(msg, false);
                 }
-                self.undo.push(before);
+                self.undo.push(Snap::Doc(before));
                 self.redo.clear();
                 self.changed();
                 Some(outcome)
@@ -283,11 +299,20 @@ impl KerfApp {
             self.cancel_draft();
             return;
         }
-        if let Some(prev) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.doc, prev));
-            self.cancel_draft();
-            self.changed();
-            self.say("Undo", false);
+        match self.undo.pop() {
+            Some(Snap::Doc(prev)) => {
+                self.redo.push(Snap::Doc(std::mem::replace(&mut self.doc, prev)));
+                self.cancel_draft();
+                self.changed();
+                self.say("Undo", false);
+            }
+            Some(Snap::Notes(prev)) => {
+                self.redo.push(Snap::Notes(std::mem::replace(&mut self.annotations, prev)));
+                self.annot_selected = None;
+                self.annotations_changed();
+                self.say("Undo annotation", false);
+            }
+            None => {}
         }
     }
 
@@ -297,11 +322,20 @@ impl KerfApp {
             self.say("Restored point", false);
             return;
         }
-        if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.doc, next));
-            self.cancel_draft();
-            self.changed();
-            self.say("Redo", false);
+        match self.redo.pop() {
+            Some(Snap::Doc(next)) => {
+                self.undo.push(Snap::Doc(std::mem::replace(&mut self.doc, next)));
+                self.cancel_draft();
+                self.changed();
+                self.say("Redo", false);
+            }
+            Some(Snap::Notes(next)) => {
+                self.undo.push(Snap::Notes(std::mem::replace(&mut self.annotations, next)));
+                self.annot_selected = None;
+                self.annotations_changed();
+                self.say("Redo annotation", false);
+            }
+            None => {}
         }
     }
 
@@ -371,7 +405,7 @@ impl KerfApp {
             }
             match Document::load(&path) {
                 Ok(doc) => {
-                    self.undo.push(std::mem::replace(&mut self.doc, doc));
+                    self.undo.push(Snap::Doc(std::mem::replace(&mut self.doc, doc)));
                     self.redo.clear();
                     self.disk_mtime = now;
                     self.cancel_draft();
@@ -630,6 +664,8 @@ impl KerfApp {
                 actions.push(Box::new(|s| {
                     if s.drag.is_some() {
                         s.drag = None;
+                    } else if s.annot_selected.is_some() {
+                        s.annot_selected = None;
                     } else if !s.draft.is_empty() {
                         s.cancel_draft();
                     } else if s.tool != Tool::Select {
@@ -648,9 +684,11 @@ impl KerfApp {
             if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
                 actions.push(Box::new(|s| {
                     // While drawing, Delete takes back the last point.
-                    if s.tool == Tool::Annotate {
-                        if s.annotations.pop().is_some() {
-                            s.annotations_changed();
+                    if let Some(id) = s.annot_selected {
+                        s.remove_annotation(id);
+                    } else if s.tool == Tool::Annotate {
+                        if let Some(id) = s.annotations.last().map(|a| a.id) {
+                            s.remove_annotation(id);
                         }
                     } else if !s.draft.pop() {
                         s.delete_selection();
@@ -734,7 +772,7 @@ impl KerfApp {
             egui::Popup::menu(&menu_btn).show(|ui| {
                 ui.set_min_width(180.0);
                 if ui.button("New").clicked() {
-                    self.undo.push(std::mem::replace(&mut self.doc, Document::new()));
+                    self.undo.push(Snap::Doc(std::mem::replace(&mut self.doc, Document::new())));
                     self.path = None;
                     self.changed();
                     self.dirty = false;
@@ -1045,7 +1083,8 @@ impl KerfApp {
         };
         let key = (self.revision, self.selection.clone(), self.hover, preview_key);
         if self.scene_key.as_ref() != Some(&key) {
-            let (data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview);
+            let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview);
+            self.sil_edges = std::mem::take(&mut data.silhouette);
             self.renderer.set_scene(&self.render_state.device, &data);
             if let Some(e) = errors.first() {
                 self.say(e.clone(), true);
@@ -1208,7 +1247,14 @@ impl KerfApp {
         if resp.clicked_by(egui::PointerButton::Primary) {
             let px = local(resp.interact_pointer_pos().unwrap_or(rect.center()));
             match self.tool {
+                Tool::Select if self.pick_annotation(&cam, size, px).is_some() => {
+                    self.annot_selected = self.pick_annotation(&cam, size, px);
+                    if !shift {
+                        self.selection.clear();
+                    }
+                }
                 Tool::Select => {
+                    self.annot_selected = None;
                     let hit = tools::pick(&cam, size, px, &self.doc, &mut self.cache);
                     match (hit, shift) {
                         (Some(id), true) => {
@@ -1299,6 +1345,9 @@ impl KerfApp {
                     finished = self.annot_stroke.take();
                 }
             }
+            if let Some(st) = finished.as_ref().filter(|s| !s.moved) {
+                self.annot_selected = self.pick_annotation(&cam, size, st.start);
+            }
             if let Some(st) = finished.filter(|s| s.moved) {
                 let id = self.annot_next;
                 if let Some(a) = annotate::build(
@@ -1314,6 +1363,7 @@ impl KerfApp {
                     &mut self.cache,
                 ) {
                     self.annot_next += 1;
+                    self.snapshot_notes();
                     self.annotations.push(a);
                     self.annotations_changed();
                     self.say(format!("Annotation #{id} added. Ask Claude about it."), false);
@@ -1369,6 +1419,7 @@ impl KerfApp {
 
         // --- render
         let grid = scene::grid(&cam, size, self.show_grid, self.grid);
+        let silhouette = scene::silhouettes(&self.sil_edges, &cam);
         let mut overlay: Vec<Segment> = Vec::new();
         let cursor_here = self.cursor.filter(|c| c.0 == i).map(|c| c.1);
         if let Some((pi, _, _, pts)) = &self.trim_preview {
@@ -1401,6 +1452,7 @@ impl KerfApp {
             (self.modes[i] as u8).hash(&mut h);
             bytemuck::cast_slice::<Segment, u8>(&grid).hash(&mut h);
             bytemuck::cast_slice::<Segment, u8>(&overlay).hash(&mut h);
+            bytemuck::cast_slice::<Segment, u8>(&silhouette).hash(&mut h);
             h.finish().max(1)
         };
         let tex = {
@@ -1414,6 +1466,7 @@ impl KerfApp {
                 mode: self.modes[i],
                 grid: &grid,
                 overlay: &overlay,
+                silhouette: &silhouette,
             };
             if self.frame_keys[i] == key {
                 self.renderer.texture_for(i)
@@ -1552,11 +1605,18 @@ impl KerfApp {
             if pts.len() < 2 {
                 continue;
             }
-            let stroke = Stroke::new(2.0, a.ink.color());
-            if a.closed && a.shape != Shape::Free {
-                painter.add(egui::Shape::closed_line(pts.clone(), stroke));
+            let selected = self.annot_selected == Some(a.id);
+            let strokes = if selected {
+                vec![Stroke::new(8.0, a.ink.color().gamma_multiply(0.22)), Stroke::new(2.5, a.ink.color())]
             } else {
-                painter.add(egui::Shape::line(pts.clone(), stroke));
+                vec![Stroke::new(2.0, a.ink.color())]
+            };
+            for stroke in strokes {
+                if a.closed && a.shape != Shape::Free {
+                    painter.add(egui::Shape::closed_line(pts.clone(), stroke));
+                } else {
+                    painter.add(egui::Shape::line(pts.clone(), stroke));
+                }
             }
             let tag = pts[0] + vec2(-9.0, -9.0);
             painter.circle_filled(tag, 8.0, a.ink.color());
@@ -1690,11 +1750,13 @@ impl KerfApp {
             let held = ui.input(|i| i.pointer.press_start_time().map(|t| i.time - t)).unwrap_or(0.0);
             if held > 0.4 && self.prim_menu.is_none() {
                 self.prim_menu = Some(r.right_top() + vec2(6.0, 0.0));
+                self.prim_menu_held = true;
             }
             ui.ctx().request_repaint();
         }
         if resp.secondary_clicked() {
             self.prim_menu = Some(r.right_top() + vec2(6.0, 0.0));
+            self.prim_menu_held = false;
         }
         if resp.clicked() && self.prim_menu.is_none() {
             self.set_tool(Tool::Primitive(self.prim));
@@ -1704,12 +1766,22 @@ impl KerfApp {
     fn primitive_menu(&mut self, ctx: &egui::Context) {
         let Some(pos) = self.prim_menu else { return };
         let mut chosen = None;
+        let released = ctx.input(|i| i.pointer.primary_released());
+        let held = self.prim_menu_held;
         let area = egui::Area::new(egui::Id::unique("primitive-menu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for p in Prim::ALL {
                     let (rect, resp) = ui.allocate_exact_size(vec2(170.0, 30.0), Sense::click());
-                    let bg = if p == self.prim {
+                    // While the button is still held, hover follows the pointer
+                    // and letting go over an item picks it.
+                    let under = ui.rect_contains_pointer(rect);
+                    if held && released && under {
+                        chosen = Some(p);
+                    }
+                    let bg = if held && under {
+                        theme::ACCENT_FILL
+                    } else if p == self.prim {
                         theme::ACCENT_SOFT
                     } else if resp.hovered() {
                         theme::HOVER
@@ -1732,6 +1804,9 @@ impl KerfApp {
             self.prim_menu = None;
             return;
         }
+        if released {
+            self.prim_menu_held = false;
+        }
         // Close on a click elsewhere (not the release of the press that opened it) or Esc.
         let clicked_outside = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer();
         if clicked_outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -1744,8 +1819,46 @@ impl KerfApp {
         self.shot_pending = true;
     }
 
+    /// Make the current annotations an undo step before changing them.
+    fn snapshot_notes(&mut self) {
+        self.undo.push(Snap::Notes(self.annotations.clone()));
+        self.redo.clear();
+    }
+
+    fn remove_annotation(&mut self, id: u32) {
+        if self.annotations.iter().any(|a| a.id == id) {
+            self.snapshot_notes();
+            self.annotations.retain(|a| a.id != id);
+            self.annot_selected = None;
+            self.annotations_changed();
+            self.say(format!("Annotation #{id} deleted"), false);
+        }
+    }
+
+    /// The annotation drawn in this view nearest the pixel, within 8 px.
+    fn pick_annotation(&self, cam: &Camera, size: DVec2, px: DVec2) -> Option<u32> {
+        let mut best: Option<(f64, u32)> = None;
+        for a in self.annotations.iter().filter(|a| a.view == cam.kind) {
+            let mut pts: Vec<DVec2> = a.world.iter().filter_map(|p| cam.project(*p, size)).collect();
+            if a.closed && a.shape != Shape::Free && !pts.is_empty() {
+                pts.push(pts[0]);
+            }
+            for w in pts.windows(2) {
+                let ab = w[1] - w[0];
+                let t = ((px - w[0]).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+                let d = px.distance(w[0] + ab * t);
+                if d < 8.0 && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, a.id));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
     fn clear_annotations(&mut self) {
         if !self.annotations.is_empty() {
+            self.snapshot_notes();
+            self.annot_selected = None;
             self.annotations.clear();
             self.annotations_changed();
             self.say("Annotations cleared", false);
@@ -1763,7 +1876,7 @@ impl KerfApp {
         let sel = shapes.iter().position(|s| *s == self.annot_shape).unwrap_or(0);
         if let Some(k) = widgets::segmented(
             ui,
-            &[SegItem::Icon(Icon::Curve, "Free draw"), SegItem::Icon(Icon::Circle, "Circle"), SegItem::Icon(Icon::Rectangle, "Rectangle")],
+            &[SegItem::Icon(Icon::Squiggle, "Free draw"), SegItem::Icon(Icon::Circle, "Circle"), SegItem::Icon(Icon::Rectangle, "Rectangle")],
             sel,
         ) {
             self.annot_shape = shapes[k];
@@ -1913,7 +2026,7 @@ impl KerfApp {
                 }
             }
         }
-        self.undo.push(before);
+        self.undo.push(Snap::Doc(before));
         self.redo.clear();
         self.cancel_draft();
         self.changed();

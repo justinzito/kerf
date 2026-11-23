@@ -121,19 +121,40 @@ pub fn tessellate(shape: &Shape, tolerance: f64) -> anyhow::Result<Tessellation>
     Ok(t)
 }
 
-/// OCC's explorer visits a shared edge once per adjacent face. Key each
-/// polyline by its quantized endpoints and midpoint, direction-independent.
-fn unique_edges(shape: &Shape) -> Vec<Vec<[f32; 3]>> {
+type EdgeKey = ([i64; 3], [i64; 3], [i64; 3]);
+
+/// Direction-independent identity of an edge polyline: quantized ends + midpoint.
+fn edge_key(pts: &[[f32; 3]]) -> Option<EdgeKey> {
     let q = |p: [f32; 3]| p.map(|c| (c * 1e4).round() as i64);
+    let (a, b) = (q(*pts.first()?), q(*pts.last()?));
+    Some((a.min(b), a.max(b), q(pts[pts.len() / 2])))
+}
+
+/// The edges worth drawing. OCC's explorer visits a shared edge once per
+/// adjacent face, so they're deduped. Seams (where a face meets itself, like
+/// the line down a cylinder or sphere) and degenerate edges (sphere poles,
+/// cone tips) aren't part of the part's shape, so they're left out; the
+/// viewport's silhouettes outline curved faces instead.
+fn unique_edges(shape: &Shape) -> Vec<Vec<[f32; 3]>> {
+    let mut seams = std::collections::HashSet::new();
+    for face in shape.faces() {
+        let mut count: std::collections::HashMap<EdgeKey, usize> = Default::default();
+        for e in face.edges() {
+            let pts: Vec<[f32; 3]> = e.approximation_segments().map(f).collect();
+            if let Some(k) = edge_key(&pts) {
+                *count.entry(k).or_default() += 1;
+            }
+        }
+        seams.extend(count.into_iter().filter(|(_, n)| *n >= 2).map(|(k, _)| k));
+    }
     let mut seen = std::collections::HashSet::new();
     shape
         .edges()
         .map(|e| e.approximation_segments().map(f).collect::<Vec<_>>())
         .filter(|pts| {
-            let (Some(a), Some(b)) = (pts.first(), pts.last()) else { return false };
-            let (a, b) = (q(*a), q(*b));
-            let m = q(pts[pts.len() / 2]);
-            seen.insert((a.min(b), a.max(b), m))
+            let degenerate = pts.iter().all(|p| (0..3).all(|k| (p[k] - pts[0][k]).abs() < 1e-6));
+            let Some(key) = edge_key(pts) else { return false };
+            !degenerate && !seams.contains(&key) && seen.insert(key)
         })
         .collect()
 }
@@ -244,8 +265,8 @@ mod tests {
         let recipe = SolidRecipe::Extrude { profile, holes: vec![hole], direction: DVec3::Z * 4.0 };
         let shape = build(&recipe).unwrap();
         let t = tessellate(&shape, 0.01).unwrap();
-        // 12 box edges + 2 hole circles + the cylinder seam.
-        assert!(t.edges.len() >= 14, "hole edges present, got {}", t.edges.len());
+        // 12 box edges + 2 hole rims (the hole's seam isn't drawn).
+        assert_eq!(t.edges.len(), 14, "got {}", t.edges.len());
         // A ray straight down through the hole center hits nothing.
         let hits = shape.faces_along_line(o(DVec3::new(10.0, 5.0, 10.0)), o(DVec3::NEG_Z));
         assert!(hits.is_empty(), "hole goes all the way through");
@@ -270,6 +291,18 @@ mod tests {
         let t = tessellate_recipe(&tor).unwrap();
         assert!((t.max[0] - 12.0).abs() < 0.05 && (t.max[2] - 2.0).abs() < 0.05);
         assert!(build(&SolidRecipe::Torus { center: DVec3::ZERO, normal: DVec3::Z, major: 2.0, minor: 3.0 }).is_err());
+    }
+
+    #[test]
+    fn seams_and_poles_are_not_drawn() {
+        let edges = |r: SolidRecipe| tessellate_recipe(&r).unwrap().edges.len();
+        assert_eq!(edges(SolidRecipe::Sphere { center: DVec3::ZERO, radius: 5.0 }), 0, "sphere: seam + poles only");
+        let cyl = Curve::Circle { center: DVec3::ZERO, normal: DVec3::Z, radius: 4.0 };
+        assert_eq!(edges(SolidRecipe::Extrude { profile: cyl, holes: vec![], direction: DVec3::Z * 10.0 }), 2, "cylinder: two rims");
+        let cone = SolidRecipe::Cone { base: DVec3::ZERO, axis: DVec3::Z * 8.0, base_radius: 3.0, top_radius: 0.0 };
+        assert_eq!(edges(cone), 1, "cone: base rim");
+        let torus = SolidRecipe::Torus { center: DVec3::ZERO, normal: DVec3::Z, major: 10.0, minor: 2.0 };
+        assert_eq!(edges(torus), 0);
     }
 
     #[test]

@@ -28,13 +28,20 @@ pub struct Segment {
     pub a: [f32; 3],
     pub width: f32,
     pub b: [f32; 3],
-    pub _pad: f32,
+    /// Extra depth bias toward the camera (silhouettes sit exactly on the
+    /// surface at grazing angles and would otherwise hide in it).
+    pub bias: f32,
     pub color: [f32; 4],
 }
 
 impl Segment {
     pub fn new(a: [f32; 3], b: [f32; 3], color: [f32; 4], width: f32) -> Self {
-        Self { a, width, b, _pad: 0.0, color }
+        Self { a, width, b, bias: 0.0, color }
+    }
+
+    pub fn with_bias(mut self, bias: f32) -> Self {
+        self.bias = bias;
+        self
     }
 }
 
@@ -68,6 +75,19 @@ pub struct SceneData {
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
     pub lines: Vec<Segment>,
+    /// Curved-surface triangles, for per-view silhouettes.
+    pub silhouette: Vec<SilTri>,
+}
+
+/// A triangle of a curved surface with its smooth vertex normals. The
+/// silhouette runs where the normal turns edge-on to the viewer, found by
+/// interpolating inside each triangle.
+#[derive(Clone, Copy, Debug)]
+pub struct SilTri {
+    pub p: [[f32; 3]; 3],
+    pub n: [[f32; 3]; 3],
+    pub color: [f32; 4],
+    pub width: f32,
 }
 
 struct SceneBuffers {
@@ -91,6 +111,7 @@ struct Pane {
     bind_group: wgpu::BindGroup,
     target: Option<Target>,
     grid: GrowBuffer,
+    silhouette: GrowBuffer,
     overlay: GrowBuffer,
 }
 
@@ -143,6 +164,8 @@ pub struct PaneFrame<'a> {
     pub eye: [f32; 4],
     pub mode: DisplayMode,
     pub grid: &'a [Segment],
+    /// Silhouette outlines of curved solids for this view (depth-tested like edges).
+    pub silhouette: &'a [Segment],
     pub overlay: &'a [Segment],
 }
 
@@ -296,7 +319,7 @@ impl Renderer {
                 layout: &self.bind_layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
             });
-            self.panes.push(Pane { uniform, bind_group, target: None, grid: GrowBuffer::new(), overlay: GrowBuffer::new() });
+            self.panes.push(Pane { uniform, bind_group, target: None, grid: GrowBuffer::new(), silhouette: GrowBuffer::new(), overlay: GrowBuffer::new() });
         }
         let size = [f.size_px[0].max(1), f.size_px[1].max(1)];
         let pane = &mut self.panes[index];
@@ -348,6 +371,7 @@ impl Renderer {
         };
         queue.write_buffer(&pane.uniform, 0, bytemuck::bytes_of(&uniforms));
         pane.grid.write(device, queue, f.grid);
+        pane.silhouette.write(device, queue, f.silhouette);
         pane.overlay.write(device, queue, f.overlay);
 
         let target = pane.target.as_ref().unwrap();
@@ -412,6 +436,7 @@ impl Renderer {
                 DisplayMode::Wireframe => pass.set_pipeline(&self.lines_top),
             }
             draw_lines(&mut pass, self.scene.lines.as_ref(), self.scene.line_count);
+            draw_lines(&mut pass, pane.silhouette.buf.as_ref(), pane.silhouette.count);
 
             // In-progress drawing, snaps and previews always sit on top.
             pass.set_pipeline(&self.lines_top);
@@ -493,7 +518,7 @@ fn vs_line(
     @location(0) a: vec3<f32>,
     @location(1) width: f32,
     @location(2) b: vec3<f32>,
-    @location(3) pad: f32,
+    @location(3) bias: f32,
     @location(4) color: vec4<f32>,
 ) -> LineOut {
     var ends = array<f32, 6>(0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
@@ -525,7 +550,7 @@ fn vs_line(
     let offset_px = nrm * side * w + dir * along * w * 0.5;
 
     var p = select(ca, cb, end > 0.5);
-    p = vec4<f32>(p.xy + offset_px / res * 2.0 * p.w, p.z - u.viewport.z * p.w, p.w);
+    p = vec4<f32>(p.xy + offset_px / res * 2.0 * p.w, p.z - (u.viewport.z + bias) * p.w, p.w);
     o.clip = p;
     return o;
 }
