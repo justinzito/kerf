@@ -30,12 +30,14 @@ enum Drag {
     Move { pane: usize, ids: BTreeSet<ObjectId>, origin: DVec3, delta: DVec3 },
     /// Dragging a curve's control point.
     Grip { pane: usize, id: ObjectId, index: usize, start: DVec3, to: DVec3, original: kerf_core::Curve, current: kerf_core::Curve },
+    /// Window selection: a rectangle in pane pixels; selects what's fully inside.
+    Box { pane: usize, start: DVec2, end: DVec2, additive: bool, cam: Camera, size: DVec2 },
 }
 
 impl Drag {
     fn pane(&self) -> usize {
         match self {
-            Drag::Move { pane, .. } | Drag::Grip { pane, .. } => *pane,
+            Drag::Move { pane, .. } | Drag::Grip { pane, .. } | Drag::Box { pane, .. } => *pane,
         }
     }
 }
@@ -960,7 +962,8 @@ impl KerfApp {
         if self.tool == Tool::Select && resp.drag_started_by(egui::PointerButton::Primary) && self.drag.is_none() {
             if let Some(origin) = ui.input(|inp| inp.pointer.press_origin()) {
                 let cam0 = self.cameras[i].clone();
-                self.drag = self.start_drag(i, &cam0, size, local(origin), shift);
+                let cmd_held = ui.input(|inp| inp.modifiers.command);
+                self.drag = self.start_drag(i, &cam0, size, local(origin), shift, cmd_held);
             }
         }
         let delta = resp.drag_delta();
@@ -1286,6 +1289,16 @@ impl KerfApp {
                         painter.rect(r, 0, fill, Stroke::new(1.5, theme::ACCENT), StrokeKind::Middle);
                     }
                 }
+            }
+        }
+        // Window selection box.
+        if let Some(Drag::Box { pane, start, end, .. }) = &self.drag {
+            if *pane == i {
+                let r = Rect::from_two_pos(
+                    rect.min + vec2(start.x as f32, start.y as f32),
+                    rect.min + vec2(end.x as f32, end.y as f32),
+                );
+                painter.rect(r, 0, theme::ACCENT.gamma_multiply(0.08), Stroke::new(1.0, theme::ACCENT), StrokeKind::Middle);
             }
         }
         // How far a move has gone.
@@ -1701,13 +1714,14 @@ impl KerfApp {
         match &self.drag {
             Some(Drag::Move { ids, delta, .. }) => Preview { offset: Some((ids.clone(), *delta)), replace: None },
             Some(Drag::Grip { id, current, .. }) => Preview { offset: None, replace: Some((*id, current.clone())) },
-            None => Preview::default(),
+            Some(Drag::Box { .. }) | None => Preview::default(),
         }
     }
 
     /// Control point under the cursor first, then an object (selecting it
-    /// if needed). Empty space starts nothing, so Perspective can orbit.
-    fn start_drag(&mut self, pane: usize, cam: &Camera, size: DVec2, px: DVec2, shift: bool) -> Option<Drag> {
+    /// if needed). Empty space starts a selection box in flat views, or in
+    /// Perspective with ⌘ held (a plain drag there orbits).
+    fn start_drag(&mut self, pane: usize, cam: &Camera, size: DVec2, px: DVec2, shift: bool, cmd: bool) -> Option<Drag> {
         for id in self.selection.clone() {
             let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| o.kind.clone()) else { continue };
             for (index, g) in kerf_core::curves::grips(&curve).into_iter().enumerate() {
@@ -1716,7 +1730,16 @@ impl KerfApp {
                 }
             }
         }
-        let hit = tools::pick(cam, size, px, &self.doc, &mut self.cache)?;
+        let Some(hit) = tools::pick(cam, size, px, &self.doc, &mut self.cache) else {
+            return (cam.is_ortho() || cmd).then(|| Drag::Box {
+                pane,
+                start: px,
+                end: px,
+                additive: shift,
+                cam: cam.clone(),
+                size,
+            });
+        };
         if !self.selection.contains(&hit) {
             if !shift {
                 self.selection.clear();
@@ -1761,6 +1784,7 @@ impl KerfApp {
                     }
                 }
             }
+            Some(Drag::Box { end, .. }) => *end = px,
             None => {}
         }
     }
@@ -1772,6 +1796,21 @@ impl KerfApp {
             }
             Some(Drag::Grip { id, index, start, to, .. }) if to.distance(start) > 1e-9 => {
                 self.run(Command::MoveGrip { id, index, to });
+            }
+            Some(Drag::Box { start, end, additive, cam, size, .. }) => {
+                let hits = tools::objects_inside(&cam, size, start, end, &self.doc, &mut self.cache);
+                if !additive {
+                    self.selection.clear();
+                }
+                let n = hits.len();
+                self.selection.extend(hits);
+                self.say(
+                    match n {
+                        0 => "Nothing fully inside the box".to_string(),
+                        n => format!("Selected {n} object(s)"),
+                    },
+                    false,
+                );
             }
             _ => {}
         }

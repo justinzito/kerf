@@ -158,7 +158,7 @@ pub enum Step {
 pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
     let n = d.points.len();
     match tool {
-        Tool::Select => "Click to select, Shift to add. Delete removes.",
+        Tool::Select => "Click to select, Shift adds. Drag a box to select what's fully inside (⌘-drag in Perspective). Drag objects to move.",
         Tool::Polyline => match n {
             0 => "Pick start point",
             1 => "Pick next point",
@@ -690,6 +690,26 @@ pub fn pick(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut Te
     hit.map(|h| h.1)
 }
 
+/// Objects lying entirely inside the screen rectangle (window selection).
+pub fn objects_inside(cam: &Camera, size: DVec2, a: DVec2, b: DVec2, doc: &Document, cache: &mut TessCache) -> Vec<ObjectId> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let inside = |p: DVec3| cam.project(p, size).is_some_and(|s| s.cmpge(lo).all() && s.cmple(hi).all());
+    doc.objects
+        .iter()
+        .filter(|obj| {
+            let pts: Vec<DVec3> = match &obj.kind {
+                ObjectKind::Curve { curve } => curve.sample(0.05),
+                ObjectKind::Solid { .. } => match cache.get(obj) {
+                    Some(Ok(t)) => t.positions.iter().map(|p| DVec3::from(p.map(f64::from))).collect(),
+                    _ => vec![],
+                },
+            };
+            !pts.is_empty() && pts.into_iter().all(inside)
+        })
+        .map(|o| o.id)
+        .collect()
+}
+
 /// The nearest solid surface point under a pixel.
 pub fn surface_hit(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut TessCache) -> Option<(ObjectId, DVec3)> {
     let (o, d) = cam.ray(px, size);
@@ -729,6 +749,33 @@ fn ray_tri(o: DVec3, d: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
     }
     let t = e2.dot(q) * inv;
     (t > 0.0).then_some(t)
+}
+
+#[cfg(test)]
+mod window_select_tests {
+    use super::*;
+    use kerf_core::command;
+
+    #[test]
+    fn only_fully_enclosed_objects_are_selected() {
+        let mut d = Document::new();
+        for c in ["rect 0,0 10,10", "extrude last 4", "circle 30,5 3", "line 15,0 40,0"] {
+            let cmd = command::parse(c, &d).unwrap();
+            command::apply(cmd, &mut d).unwrap();
+        }
+        let mut cache = TessCache::default();
+        let mut cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        cam.fit(DVec3::new(0.0, 0.0, 0.0), DVec3::new(40.0, 10.0, 4.0), size);
+        let px = |x: f64, y: f64| cam.project(DVec3::new(x, y, 0.0), size).unwrap();
+        // Box around the solid and the circle, cutting through the line.
+        let hits = objects_inside(&cam, size, px(-1.0, 11.0), px(34.0, -1.0), &d, &mut cache);
+        assert_eq!(hits, vec![2, 3], "solid and circle fully inside; the line pokes out");
+        // Dragged the other way round: same result.
+        assert_eq!(objects_inside(&cam, size, px(34.0, -1.0), px(-1.0, 11.0), &d, &mut cache), vec![2, 3]);
+        // Box clipping the solid selects nothing.
+        assert!(objects_inside(&cam, size, px(-1.0, 11.0), px(5.0, -1.0), &d, &mut cache).is_empty());
+    }
 }
 
 #[cfg(test)]
