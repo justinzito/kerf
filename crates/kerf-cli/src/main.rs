@@ -9,7 +9,7 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use kerf_core::{Document, ObjectKind, Outcome, command, kernel};
-use serde_json::json;
+use serde_json::Value;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -36,6 +36,15 @@ enum Cmd {
     Export { file: PathBuf, out: PathBuf },
     /// Print the command grammar.
     Commands,
+    /// What the running app shows: annotations and what they point at,
+    /// cameras, the model (including unsaved edits) and screenshot paths.
+    Live {
+        /// Print the raw state.json instead of a summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask the running app for fresh screenshots of every view, then print their paths.
+    Look,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -71,17 +80,12 @@ fn main() -> anyhow::Result<()> {
             let objects: Vec<_> = doc
                 .objects
                 .iter()
-                .map(|o| match &o.kind {
-                    ObjectKind::Curve { curve } => json!({
-                        "id": o.id, "name": o.name, "kind": "curve",
-                        "closed": curve.is_closed(), "curve": curve,
-                    }),
-                    ObjectKind::Solid { recipe } => {
-                        let bbox = kernel::tessellate_recipe(recipe)
-                            .map(|t| json!({ "min": t.min, "max": t.max }))
-                            .unwrap_or_else(|e| json!({ "error": e.to_string() }));
-                        json!({ "id": o.id, "name": o.name, "kind": "solid", "bbox": bbox, "recipe": recipe })
-                    }
+                .map(|o| {
+                    let bbox = match &o.kind {
+                        ObjectKind::Solid { recipe } => kernel::tessellate_recipe(recipe).ok().map(|t| (t.min, t.max)),
+                        _ => None,
+                    };
+                    kerf_core::report::object_json(o, bbox)
                 })
                 .collect();
             println!("{}", serde_json::to_string_pretty(&objects)?);
@@ -91,6 +95,8 @@ fn main() -> anyhow::Result<()> {
             let n = kernel::export(&doc, &out)?;
             println!("exported {n} solid(s) to {}", out.display());
         }
+        Cmd::Live { json } => live(json)?,
+        Cmd::Look => look()?,
         Cmd::Commands => {
             println!(
                 "line x,y x,y\npolyline x,y x,y ... [close]\nrect x,y x,y\ncircle x,y r\narc start through end\nbezier x,y x,y>hx,hy ... [close]  (>out handle, <in handle; one mirrors)\n\
@@ -100,4 +106,98 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn live_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    home.join(".kerf").join("live")
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+fn read_json(path: &std::path::Path) -> anyhow::Result<Value> {
+    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+fn live(raw: bool) -> anyhow::Result<()> {
+    let dir = live_dir();
+    let state = read_json(&dir.join("state.json")).context("no live state; is the Kerf app running?")?;
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+        return Ok(());
+    }
+    let age = (now_ms() as f64 - state["updated_ms"].as_f64().unwrap_or(0.0)) / 1000.0;
+    let doc = &state["document"];
+    println!(
+        "Kerf live, updated {age:.0}s ago. Document: {}{}",
+        doc["path"].as_str().unwrap_or("(untitled, not saved)"),
+        if doc["dirty"].as_bool() == Some(true) { "  [UNSAVED EDITS in the app]" } else { "" }
+    );
+    if let Some(note) = doc["note"].as_str() {
+        println!("  note: {note}");
+    }
+    let sel = state["selection"].as_array().map(|a| a.len()).unwrap_or(0);
+    println!("Active view: {}. Selected objects: {sel}.", state["active_view"].as_str().unwrap_or("?"));
+
+    let anns = state["annotations"].as_array().cloned().unwrap_or_default();
+    if anns.is_empty() {
+        println!("\nNo annotations.");
+    } else {
+        println!("\nAnnotations:");
+    }
+    for a in &anns {
+        println!("  #{} {}", a["id"], a["summary"].as_str().unwrap_or(""));
+        if let Some(sp) = a["surface_point"].as_object() {
+            println!("     on the surface of {} at {}", sp["name"].as_str().unwrap_or(""), sp["point"]);
+        } else {
+            println!("     center (pinned on a plane facing the view): {}", a["center_world"]);
+        }
+        if let Some(t) = a.get("tip_world").filter(|t| !t.is_null()) {
+            println!("     stroke ends at {t}");
+        }
+        for key in ["vertices_inside", "edges_inside"] {
+            if let Some(v) = a[key].as_array().filter(|v| !v.is_empty()) {
+                println!("     {}: {}", key.replace('_', " "), v.len());
+            }
+        }
+        for key in ["nearest_vertex", "nearest_edge_at_tip"] {
+            if !a[key].is_null() {
+                println!("     {}: {}", key.replace('_', " "), a[key]);
+            }
+        }
+        let view = a["view"].as_str().unwrap_or("").to_ascii_lowercase();
+        println!("     screenshot: {} region px {}", dir.join(format!("view-{view}.png")).display(), a["screen_region_px"]);
+    }
+    if let Ok(shots) = read_json(&dir.join("shots.json")) {
+        let age = (now_ms() as f64 - shots["at_ms"].as_f64().unwrap_or(0.0)) / 1000.0;
+        println!("\nScreenshots ({age:.0}s old, `kerf look` refreshes):");
+        for f in shots["files"].as_array().into_iter().flatten() {
+            println!("  {}", dir.join(f.as_str().unwrap_or("")).display());
+        }
+    }
+    println!("\nFull detail: kerf live --json  ({})", dir.join("state.json").display());
+    Ok(())
+}
+
+fn look() -> anyhow::Result<()> {
+    let dir = live_dir();
+    std::fs::create_dir_all(&dir)?;
+    let asked = now_ms();
+    std::fs::write(dir.join("look-request"), asked.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(shots) = read_json(&dir.join("shots.json")) {
+            if shots["at_ms"].as_f64().unwrap_or(0.0) as u128 >= asked {
+                for f in shots["files"].as_array().into_iter().flatten() {
+                    println!("{}", dir.join(f.as_str().unwrap_or("")).display());
+                }
+                return Ok(());
+            }
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("look-request"));
+    anyhow::bail!("the Kerf app didn't answer; is it running?")
 }

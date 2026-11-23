@@ -18,6 +18,13 @@ Running notes live in the Obsidian vault at `/Users/jzito/dev/jz/kerf/` (`log.md
 - The GUI reloads the open file when it changes on disk (if it has no unsaved edits), so the CLI can drive a live window.
 - See the GUI: `KERF_SCREENSHOT=out.png KERF_SCREENSHOT_EXIT=1 target/debug/kerf-app p.kerf`, then read the PNG. (Terminal `screencapture` lacks Screen Recording permission.)
 
+## Annotations: when Justin points at something
+Justin marks up viewports with the Annotate tool (N) and then asks about "this", "the red circle", "#2", etc.
+1. `target/debug/kerf live` for the summary: each annotation's view, color, shape, the objects it circles or points at (with coverage), corners and edges inside it, the surface point under it, and the doc path plus whether the app has unsaved edits.
+2. `target/debug/kerf look` for fresh screenshots, then Read `~/.kerf/live/view-<view>.png` (the annotation's `screen_region_px` is in that image's pixels). `kerf live --json` has full detail: cameras, every object, annotation paths in world space.
+3. Combine the two: the screenshot shows intent, the JSON gives exact ids and coordinates. If it's ambiguous (two objects equally covered, a stroke between features), say what you think he means and confirm before editing.
+4. Edit with `kerf run <doc> ...`. If `document.dirty` is true, ask him to save (⌘S) first, or the app won't reload your change. After editing, `kerf look` again to check the result.
+
 ## Rules
 - OCC rules: never heal before booleans, cut first and chamfer last, model by extrude-then-cut.
 - OCC's edge explorer returns shared edges once per face; `kernel::unique_edges` dedupes.

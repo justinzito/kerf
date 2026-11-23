@@ -1,6 +1,8 @@
 //! Top-level app state and layout: toolbar, tool bar, panes, status bar.
 
+use crate::annotate::{self, Annotation, Ink, Shape, StrokeDraft};
 use crate::camera::{Camera, ViewKind};
+use crate::live;
 use crate::icons::{self, Icon};
 use crate::render::{self, DisplayMode, PaneFrame, Renderer, Segment};
 use crate::scene::{self, TessCache};
@@ -72,6 +74,23 @@ pub struct KerfApp {
     frames: u64,
     /// Trim tool hover: (pane, curve, point near the piece, piece to remove).
     trim_preview: Option<(usize, ObjectId, DVec3, Vec<DVec3>)>,
+
+    // Annotations (markup for Claude) and the live state they feed.
+    annotations: Vec<Annotation>,
+    annot_next: u32,
+    annot_shape: Shape,
+    annot_ink: Ink,
+    annot_stroke: Option<StrokeDraft>,
+    annot_menu: Option<Pos2>,
+    annot_version: u64,
+    pane_rects: [Option<Rect>; 4],
+    ppp: f32,
+    live_key: u64,
+    live_written: Instant,
+    look_checked: Instant,
+    shot_pending: bool,
+    shot_last: Instant,
+    shot_rev: u64,
 }
 
 impl KerfApp {
@@ -111,6 +130,21 @@ impl KerfApp {
             fit_pending: false,
             frames: 0,
             trim_preview: None,
+            annotations: Vec::new(),
+            annot_next: 1,
+            annot_shape: Shape::Free,
+            annot_ink: Ink::Red,
+            annot_stroke: None,
+            annot_menu: None,
+            annot_version: 0,
+            pane_rects: [None; 4],
+            ppp: 2.0,
+            live_key: 0,
+            live_written: Instant::now(),
+            look_checked: Instant::now(),
+            shot_pending: true,
+            shot_last: Instant::now(),
+            shot_rev: 0,
         };
         if let Some(p) = path {
             if p.exists() {
@@ -459,7 +493,11 @@ impl KerfApp {
             if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
                 actions.push(Box::new(|s| {
                     // While drawing, Delete takes back the last point.
-                    if !s.draft.pop() {
+                    if s.tool == Tool::Annotate {
+                        if s.annotations.pop().is_some() {
+                            s.annotations_changed();
+                        }
+                    } else if !s.draft.pop() {
                         s.delete_selection();
                     }
                 }));
@@ -741,6 +779,11 @@ impl KerfApp {
             widgets::hdivider(ui);
             later(ui, Icon::Fillet, "Fillet (phase 3)");
             later(ui, Icon::Chamfer, "Chamfer (phase 3)");
+            widgets::hdivider(ui);
+            tool_btn(self, ui, Tool::Annotate);
+            if IconButton::new(Icon::Eraser, "Clear annotations").enabled(!self.annotations.is_empty()).tool().show(ui).clicked() {
+                self.clear_annotations();
+            }
         });
     }
 
@@ -827,6 +870,11 @@ impl KerfApp {
         }
 
         let mut any_hover = false;
+        self.pane_rects = [None; 4];
+        self.ppp = ui.ctx().pixels_per_point();
+        for (i, r) in &rects {
+            self.pane_rects[*i] = Some(*r);
+        }
         for (i, rect) in rects {
             any_hover |= self.pane(ui, i, rect);
         }
@@ -872,7 +920,7 @@ impl KerfApp {
                 Nav::Orbit if !cam.is_ortho() => cam.orbit(d),
                 Nav::Orbit => cam.pan_pixels(d, size),
                 Nav::Zoom => cam.zoom_at((-d.y * 0.01).exp(), size * 0.5, size),
-                Nav::None if !cam.is_ortho() && self.tool != Tool::Curve => {
+                Nav::None if !cam.is_ortho() && !matches!(self.tool, Tool::Curve | Tool::Annotate) => {
                     if shift { cam.pan_pixels(d, size) } else { cam.orbit(d) }
                 }
                 Nav::None => {}
@@ -915,6 +963,7 @@ impl KerfApp {
                     }),
                     Tool::Extrude => None,
                     Tool::Trim => over.filter(|id| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { .. }))),
+                    Tool::Annotate => None,
                     _ => over,
                 };
                 if self.hover != over {
@@ -983,8 +1032,73 @@ impl KerfApp {
             }
         }
         if resp.secondary_clicked() {
-            let step = tools::finish(self.tool, &self.draft);
-            self.handle_step(step);
+            if self.tool == Tool::Annotate {
+                self.annot_menu = resp.interact_pointer_pos();
+            } else {
+                let step = tools::finish(self.tool, &self.draft);
+                self.handle_step(step);
+            }
+        }
+
+        // --- annotate: drag draws; press and hold opens the shape/color menu
+        if self.tool == Tool::Annotate && self.nav == Nav::None {
+            let (pressed, down, released, ppos, time) = ui.input(|inp| {
+                (
+                    inp.pointer.primary_pressed(),
+                    inp.pointer.primary_down(),
+                    inp.pointer.primary_released(),
+                    inp.pointer.interact_pos(),
+                    inp.time,
+                )
+            });
+            if pressed && hovered && self.annot_menu.is_none() {
+                if let Some(pp) = ppos {
+                    let p = local(pp);
+                    self.annot_stroke = Some(StrokeDraft { pane: i, start: p, pts: vec![p], t0: time, moved: false });
+                }
+            }
+            let mut finished = None;
+            if let Some(st) = self.annot_stroke.as_mut().filter(|s| s.pane == i) {
+                if down {
+                    if let Some(pp) = ppos {
+                        let p = local(pp);
+                        if !st.moved && p.distance(st.start) > 4.0 {
+                            st.moved = true;
+                        }
+                        if st.moved {
+                            if st.pts.last().is_none_or(|l| l.distance(p) > 1.5) {
+                                st.pts.push(p);
+                            }
+                        } else if time - st.t0 > 0.45 {
+                            self.annot_menu = Some(pp);
+                            self.annot_stroke = None;
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                } else if released || !down {
+                    finished = self.annot_stroke.take();
+                }
+            }
+            if let Some(st) = finished.filter(|s| s.moved) {
+                let id = self.annot_next;
+                if let Some(a) = annotate::build(
+                    id,
+                    i,
+                    &cam,
+                    size,
+                    ui.ctx().pixels_per_point(),
+                    self.annot_shape,
+                    self.annot_ink,
+                    &st,
+                    &self.doc,
+                    &mut self.cache,
+                ) {
+                    self.annot_next += 1;
+                    self.annotations.push(a);
+                    self.annotations_changed();
+                    self.say(format!("Annotation #{id} added. Ask Claude about it."), false);
+                }
+            }
         }
 
         // --- pen (Curve tool): press places an anchor, dragging pulls its handles
@@ -1167,6 +1281,36 @@ impl KerfApp {
             }
         }
 
+        // Annotations drawn in this view, pinned to the model.
+        for a in self.annotations.iter().filter(|a| a.view == cam.kind) {
+            let pts: Vec<Pos2> = a.world.iter().filter_map(|p| to_screen(*p)).collect();
+            if pts.len() < 2 {
+                continue;
+            }
+            let stroke = Stroke::new(2.0, a.ink.color());
+            if a.closed && a.shape != Shape::Free {
+                painter.add(egui::Shape::closed_line(pts.clone(), stroke));
+            } else {
+                painter.add(egui::Shape::line(pts.clone(), stroke));
+            }
+            let tag = pts[0] + vec2(-9.0, -9.0);
+            painter.circle_filled(tag, 8.0, a.ink.color());
+            painter.text(tag, Align2::CENTER_CENTER, a.id.to_string(), FontId::new(10.0, theme::semibold()), Color32::WHITE);
+        }
+        if let Some(st) = self.annot_stroke.as_ref().filter(|s| s.pane == i && s.moved) {
+            let end = *st.pts.last().unwrap();
+            let pts: Vec<Pos2> = annotate::outline(self.annot_shape, st.start, end, &st.pts)
+                .into_iter()
+                .map(|p| rect.min + vec2(p.x as f32, p.y as f32))
+                .collect();
+            let stroke = Stroke::new(2.0, self.annot_ink.color());
+            if self.annot_shape == Shape::Free {
+                painter.add(egui::Shape::line(pts, stroke));
+            } else {
+                painter.add(egui::Shape::closed_line(pts, stroke));
+            }
+        }
+
         // Axis triad in Perspective.
         if !cam.is_ortho() {
             let c = rect.left_bottom() + vec2(40.0, -38.0);
@@ -1246,6 +1390,186 @@ impl KerfApp {
             pts.extend(sg.sample(0.01).into_iter().skip(1).map(|(_, p)| p));
         }
         Some((id, near, pts))
+    }
+
+    fn annotations_changed(&mut self) {
+        self.annot_version += 1;
+        self.shot_pending = true;
+    }
+
+    fn clear_annotations(&mut self) {
+        if !self.annotations.is_empty() {
+            self.annotations.clear();
+            self.annotations_changed();
+            self.say("Annotations cleared", false);
+        }
+    }
+
+    /// Long-press / right-click menu for the Annotate tool.
+    fn annotation_menu(&mut self, ctx: &egui::Context) {
+        let Some(pos) = self.annot_menu else { return };
+        let mut close = false;
+        let area = egui::Area::new(egui::Id::unique("annotation-menu"))
+            .fixed_pos(pos + vec2(6.0, 6.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(8).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+                    ui.horizontal(|ui| {
+                        for (shape, icon, tip) in [
+                            (Shape::Free, Icon::Curve, "Free draw"),
+                            (Shape::Circle, Icon::Circle, "Circle"),
+                            (Shape::Rect, Icon::Rectangle, "Rectangle"),
+                        ] {
+                            if IconButton::new(icon, tip).strong(self.annot_shape == shape).show(ui).clicked() {
+                                self.annot_shape = shape;
+                                close = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for ink in Ink::ALL {
+                            let (r, resp) = ui.allocate_exact_size(vec2(32.0, 26.0), Sense::click());
+                            let c = r.center();
+                            if self.annot_ink == ink {
+                                ui.painter().circle_stroke(c, 10.5, Stroke::new(1.5, theme::TEXT));
+                            } else if resp.hovered() {
+                                ui.painter().circle_stroke(c, 10.5, Stroke::new(1.0, theme::BORDER_STRONG));
+                            }
+                            ui.painter().circle_filled(c, 8.0, ink.color());
+                            if resp.on_hover_text(ink.name()).clicked() {
+                                self.annot_ink = ink;
+                                close = true;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    let clear = ui.add_enabled(!self.annotations.is_empty(), egui::Button::new("Clear annotations"));
+                    if clear.clicked() {
+                        self.clear_annotations();
+                        close = true;
+                    }
+                });
+            });
+        let clicked_outside = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer();
+        if close || clicked_outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.annot_menu = None;
+        }
+    }
+
+    /// Keep `~/.kerf/live/` current for Claude, and answer `kerf look`.
+    fn live_tick(&mut self, ctx: &egui::Context) {
+        ctx.request_repaint_after(Duration::from_millis(300));
+        if self.look_checked.elapsed() > Duration::from_millis(250) {
+            self.look_checked = Instant::now();
+            if live::take_look_request() {
+                self.shot_pending = true;
+                self.live_key = 0;
+            }
+        }
+        if self.shot_rev != self.revision {
+            self.shot_rev = self.revision;
+            self.shot_pending = true;
+        }
+
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (self.revision, self.annot_version, self.dirty, self.active).hash(&mut h);
+            self.selection.iter().for_each(|id| id.hash(&mut h));
+            self.path.hash(&mut h);
+            for c in &self.cameras {
+                [c.target.x, c.target.y, c.target.z, c.scale, c.distance, c.yaw, c.pitch].map(f64::to_bits).hash(&mut h);
+            }
+            for r in self.pane_rects.iter().flatten() {
+                [r.min.x, r.min.y, r.max.x, r.max.y].map(f32::to_bits).hash(&mut h);
+            }
+            h.finish()
+        };
+        if key != self.live_key && self.live_written.elapsed() > Duration::from_millis(250) {
+            let state = self.live_state();
+            if live::write_json("state.json", &state).is_ok() {
+                self.live_key = key;
+                self.live_written = Instant::now();
+            }
+        }
+
+        let drawing = self.annot_stroke.as_ref().is_some_and(|s| s.moved);
+        if self.shot_pending && !drawing && self.annot_menu.is_none() && self.shot_last.elapsed() > Duration::from_millis(400) {
+            let views = (0..4)
+                .filter_map(|i| self.pane_rects[i].map(|r| (self.cameras[i].kind.label().to_ascii_lowercase(), r)))
+                .collect();
+            live::capture(ctx, views);
+            self.shot_pending = false;
+            self.shot_last = Instant::now();
+        }
+    }
+
+    fn live_state(&mut self) -> serde_json::Value {
+        use serde_json::json;
+        let r3 = |p: DVec3| [(p.x * 1000.0).round() / 1000.0, (p.y * 1000.0).round() / 1000.0, (p.z * 1000.0).round() / 1000.0];
+        let objects: Vec<_> = self
+            .doc
+            .objects
+            .clone()
+            .iter()
+            .map(|o| {
+                let bbox = match self.cache.get(o) {
+                    Some(Ok(t)) => Some((t.min, t.max)),
+                    _ => None,
+                };
+                kerf_core::report::object_json(o, bbox)
+            })
+            .collect();
+        let panes: Vec<_> = (0..4)
+            .map(|i| {
+                let c = &self.cameras[i];
+                let rect = self.pane_rects[i].map(|r| {
+                    let k = self.ppp;
+                    [(r.min.x * k).round(), (r.min.y * k).round(), (r.width() * k).round(), (r.height() * k).round()]
+                });
+                json!({
+                    "index": i,
+                    "view": c.kind.label(),
+                    "visible": rect.is_some(),
+                    "rect_in_window_px": rect,
+                    "screenshot": format!("view-{}.png", c.kind.label().to_ascii_lowercase()),
+                    "camera": {
+                        "ortho": c.is_ortho(),
+                        "target": r3(c.target),
+                        "looking_from": r3(c.back()),
+                        "units_per_logical_px": if c.is_ortho() { json!(c.scale) } else { json!(null) },
+                        "distance": if c.is_ortho() { json!(null) } else { json!(c.distance) },
+                        "yaw_deg": c.yaw.to_degrees(),
+                        "pitch_deg": c.pitch.to_degrees(),
+                    },
+                })
+            })
+            .collect();
+        let annotations: Vec<_> =
+            self.annotations.clone().iter().map(|a| annotate::analyze(a, &self.doc, &mut self.cache)).collect();
+        let note = if self.path.is_none() {
+            Some("Document isn't saved yet, so the CLI can't edit it. Ask Justin to save (⌘S).")
+        } else if self.dirty {
+            Some("The app has unsaved edits. Ask Justin to save (⌘S) before editing the file with the CLI, or the app won't reload your changes.")
+        } else {
+            None
+        };
+        json!({
+            "updated_ms": live::now_ms() as u64,
+            "pid": std::process::id(),
+            "document": {
+                "path": self.path.as_ref().map(|p| p.display().to_string()),
+                "dirty": self.dirty,
+                "note": note,
+                "objects": objects,
+            },
+            "units": "mm",
+            "selection": self.selection.iter().collect::<Vec<_>>(),
+            "active_view": self.cameras[self.active].kind.label(),
+            "panes": panes,
+            "annotations": annotations,
+        })
     }
 
     fn toggle_max(&mut self, i: usize) {
@@ -1333,6 +1657,8 @@ impl eframe::App for KerfApp {
             self.left_bar(ui)
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui));
+        self.annotation_menu(&ctx);
+        self.live_tick(&ctx);
 
         // Hairlines between chrome and content, as in the design.
         let r = ctx.content_rect();

@@ -1,8 +1,10 @@
 //! Kerf desktop app.
 
+mod annotate;
 mod app;
 mod camera;
 mod icons;
+mod live;
 mod render;
 mod scene;
 mod theme;

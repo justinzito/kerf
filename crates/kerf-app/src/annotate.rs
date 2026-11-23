@@ -1,0 +1,512 @@
+//! Markup drawn on a viewport so Justin can point at things and Claude can
+//! work out what he means. Strokes are captured in screen space, then pinned
+//! to the model on a plane facing the camera at the depth of what's under
+//! them, so they follow pan/zoom/orbit. `analyze` turns one annotation into
+//! a description of the objects, corners and edges it refers to.
+
+use crate::camera::{Camera, ViewKind};
+use crate::scene::TessCache;
+use crate::tools;
+use eframe::egui::Color32;
+use glam::{DVec2, DVec3};
+use kerf_core::{Document, Object, ObjectId, ObjectKind, curves};
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Free,
+    Circle,
+    Rect,
+}
+
+impl Shape {
+    pub fn name(self) -> &'static str {
+        match self {
+            Shape::Free => "freehand",
+            Shape::Circle => "circle",
+            Shape::Rect => "rectangle",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    Red,
+    Orange,
+    Green,
+    Blue,
+}
+
+impl Ink {
+    pub const ALL: [Ink; 4] = [Ink::Red, Ink::Orange, Ink::Green, Ink::Blue];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Ink::Red => "red",
+            Ink::Orange => "orange",
+            Ink::Green => "green",
+            Ink::Blue => "blue",
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        match self {
+            Ink::Red => Color32::from_rgb(0xE5, 0x48, 0x4D),
+            Ink::Orange => Color32::from_rgb(0xF7, 0x6B, 0x15),
+            Ink::Green => Color32::from_rgb(0x30, 0xA4, 0x6C),
+            Ink::Blue => Color32::from_rgb(0x3E, 0x63, 0xDD),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Annotation {
+    pub id: u32,
+    pub pane: usize,
+    pub view: ViewKind,
+    pub shape: Shape,
+    pub ink: Ink,
+    pub closed: bool,
+    /// Pane-local logical pixels at the time it was drawn.
+    pub screen: Vec<DVec2>,
+    /// The same points pinned into the model.
+    pub world: Vec<DVec3>,
+    /// Camera and pane size it was drawn with, so the analysis is stable.
+    pub camera: Camera,
+    pub size: DVec2,
+    pub pixels_per_point: f32,
+    /// What sits under the middle of the mark, if it's on a solid.
+    pub anchor_hit: Option<(ObjectId, DVec3)>,
+}
+
+/// A stroke being drawn.
+#[derive(Clone, Debug)]
+pub struct StrokeDraft {
+    pub pane: usize,
+    pub start: DVec2,
+    pub pts: Vec<DVec2>,
+    pub t0: f64,
+    pub moved: bool,
+}
+
+/// Screen outline for a shape dragged from `a` to `b`.
+pub fn outline(shape: Shape, a: DVec2, b: DVec2, free: &[DVec2]) -> Vec<DVec2> {
+    match shape {
+        Shape::Free => free.to_vec(),
+        Shape::Rect => vec![a, DVec2::new(b.x, a.y), b, DVec2::new(a.x, b.y)],
+        Shape::Circle => {
+            let c = (a + b) * 0.5;
+            let r = (b - a).abs() * 0.5;
+            (0..64)
+                .map(|i| {
+                    let t = i as f64 / 64.0 * std::f64::consts::TAU;
+                    c + DVec2::new(r.x * t.cos(), r.y * t.sin())
+                })
+                .collect()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build(
+    id: u32,
+    pane: usize,
+    cam: &Camera,
+    size: DVec2,
+    ppp: f32,
+    shape: Shape,
+    ink: Ink,
+    draft: &StrokeDraft,
+    doc: &Document,
+    cache: &mut TessCache,
+) -> Option<Annotation> {
+    let end = *draft.pts.last()?;
+    let screen = outline(shape, draft.start, end, &draft.pts);
+    if screen.len() < 2 {
+        return None;
+    }
+    let closed = match shape {
+        Shape::Free => screen.len() > 8 && screen[0].distance(*screen.last().unwrap()) < 30.0,
+        _ => true,
+    };
+    let centroid = screen.iter().copied().sum::<DVec2>() / screen.len() as f64;
+    let anchor_hit = tools::surface_hit(cam, size, centroid, doc, cache);
+    // Pin to a plane facing the camera through whatever's under the mark.
+    let anchor = anchor_hit
+        .map(|h| h.1)
+        .or_else(|| cam.plane_point(centroid, size))
+        .unwrap_or(cam.target);
+    let n = cam.back();
+    let world = screen
+        .iter()
+        .map(|px| {
+            let (o, d) = cam.ray(*px, size);
+            let den = d.dot(n);
+            if den.abs() < 1e-12 { anchor } else { o + d * ((anchor - o).dot(n) / den) }
+        })
+        .collect();
+    Some(Annotation {
+        id,
+        pane,
+        view: cam.kind,
+        shape,
+        ink,
+        closed,
+        screen,
+        world,
+        camera: cam.clone(),
+        size,
+        pixels_per_point: ppp,
+        anchor_hit,
+    })
+}
+
+fn r3(p: DVec3) -> [f64; 3] {
+    [(p.x * 1000.0).round() / 1000.0, (p.y * 1000.0).round() / 1000.0, (p.z * 1000.0).round() / 1000.0]
+}
+
+fn f64v(p: &[f32; 3]) -> DVec3 {
+    DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)
+}
+
+/// An object's outline as polylines: curves as sampled, solids as B-rep edges.
+fn object_polylines(obj: &Object, cache: &mut TessCache) -> Vec<Vec<DVec3>> {
+    match &obj.kind {
+        ObjectKind::Curve { curve } => vec![curve.sample(0.05)],
+        ObjectKind::Solid { .. } => match cache.get(obj) {
+            Some(Ok(t)) => t.edges.iter().map(|e| e.iter().map(f64v).collect()).collect(),
+            _ => vec![],
+        },
+    }
+}
+
+/// Outline points every few screen pixels, as (screen, world) pairs, so
+/// coverage and distance tests don't depend on how sparsely a curve samples.
+fn dense_screen(polys: &[Vec<DVec3>], cam: &Camera, size: DVec2) -> Vec<(DVec2, DVec3)> {
+    let mut out = Vec::new();
+    for pl in polys {
+        for w in pl.windows(2) {
+            let (Some(sa), Some(sb)) = (cam.project(w[0], size), cam.project(w[1], size)) else { continue };
+            let n = (sa.distance(sb) / 4.0).ceil().clamp(1.0, 400.0) as usize;
+            for k in 0..n {
+                let t = k as f64 / n as f64;
+                let p = w[0].lerp(w[1], t);
+                if let Some(s) = cam.project(p, size) {
+                    out.push((s, p));
+                }
+            }
+        }
+        if let Some(last) = pl.last() {
+            if let Some(s) = cam.project(*last, size) {
+                out.push((s, *last));
+            }
+        }
+    }
+    out
+}
+
+/// Corners: curve anchors/ends, solid edge endpoints (deduped).
+fn object_vertices(obj: &Object, cache: &mut TessCache) -> Vec<DVec3> {
+    let mut v: Vec<DVec3> = match &obj.kind {
+        ObjectKind::Curve { curve } => curve.grips(),
+        ObjectKind::Solid { .. } => match cache.get(obj) {
+            Some(Ok(t)) => t.edges.iter().flat_map(|e| [e.first(), e.last()]).flatten().map(f64v).collect(),
+            _ => vec![],
+        },
+    };
+    v.dedup_by(|a, b| a.distance(*b) < 1e-6);
+    let mut out: Vec<DVec3> = Vec::new();
+    for p in v {
+        if !out.iter().any(|q| q.distance(p) < 1e-6) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Edges as (start, end, midpoint, kind).
+fn object_edges(obj: &Object, cache: &mut TessCache) -> Vec<(DVec3, DVec3, DVec3, &'static str)> {
+    match &obj.kind {
+        ObjectKind::Curve { curve } => curves::segments(curve)
+            .iter()
+            .map(|s| {
+                let kind = match s {
+                    curves::Seg::Line { .. } => "line",
+                    curves::Seg::Arc { .. } => "arc",
+                    curves::Seg::Cubic { .. } => "bezier",
+                    curves::Seg::Circle { .. } => "circle",
+                };
+                (s.start(), s.end(), s.eval(0.5), kind)
+            })
+            .collect(),
+        ObjectKind::Solid { .. } => match cache.get(obj) {
+            Some(Ok(t)) => t
+                .edges
+                .iter()
+                .filter(|e| e.len() >= 2)
+                .map(|e| {
+                    let kind = if e.len() == 2 { "straight edge" } else { "curved edge" };
+                    (f64v(&e[0]), f64v(e.last().unwrap()), f64v(&e[e.len() / 2]), kind)
+                })
+                .collect(),
+            _ => vec![],
+        },
+    }
+}
+
+fn inside(poly: &[DVec2], p: DVec2) -> bool {
+    let mut c = false;
+    let n = poly.len();
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + n - 1) % n]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            c = !c;
+        }
+    }
+    c
+}
+
+fn dist_to_path(path: &[DVec2], p: DVec2) -> f64 {
+    path.windows(2)
+        .map(|w| {
+            let ab = w[1] - w[0];
+            let t = ((p - w[0]).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+            p.distance(w[0] + ab * t)
+        })
+        .fold(f64::MAX, f64::min)
+}
+
+/// What this annotation refers to, for Claude.
+pub fn analyze(a: &Annotation, doc: &Document, cache: &mut TessCache) -> Value {
+    const NEAR_PX: f64 = 24.0;
+    let cam = &a.camera;
+    let size = a.size;
+    let proj = |p: DVec3| cam.project(p, size);
+    let tip_px = *a.screen.last().unwrap();
+
+    let mut objects: Vec<(f64, Value)> = Vec::new();
+    let mut vertices = Vec::new();
+    let mut edges = Vec::new();
+    let mut nearest_vertex: Option<(f64, Value)> = None;
+    let mut nearest_edge: Option<(f64, Value)> = None;
+
+    for obj in &doc.objects {
+        let kind = if matches!(obj.kind, ObjectKind::Solid { .. }) { "solid" } else { "curve" };
+        let screen = dense_screen(&object_polylines(obj, cache), cam, size);
+        if screen.is_empty() {
+            continue;
+        }
+        if a.closed {
+            let hits = screen.iter().filter(|(s, _)| inside(&a.screen, *s)).count();
+            if hits > 0 {
+                let coverage = hits as f64 / screen.len() as f64;
+                objects.push((
+                    coverage,
+                    json!({
+                        "id": obj.id, "name": obj.name, "kind": kind,
+                        "relation": if hits == screen.len() { "fully inside" } else { "partly inside" },
+                        "coverage": (coverage * 100.0).round() / 100.0,
+                    }),
+                ));
+            }
+        } else {
+            let (d, p) = screen
+                .iter()
+                .map(|(s, w)| (dist_to_path(&a.screen, *s), *w))
+                .min_by(|x, y| x.0.total_cmp(&y.0))
+                .unwrap();
+            let tip = screen.iter().map(|(s, w)| (s.distance(tip_px), *w)).min_by(|x, y| x.0.total_cmp(&y.0)).unwrap();
+            if d <= NEAR_PX || tip.0 <= NEAR_PX * 1.5 {
+                objects.push((
+                    -d.min(tip.0),
+                    json!({
+                        "id": obj.id, "name": obj.name, "kind": kind,
+                        "relation": if tip.0 <= NEAR_PX * 1.5 { "at the end of the stroke" } else { "touched by the stroke" },
+                        "distance_px": d.min(tip.0).round(),
+                        "nearest_point": r3(if tip.0 <= d { tip.1 } else { p }),
+                    }),
+                ));
+            }
+        }
+
+        for v in object_vertices(obj, cache) {
+            let Some(s) = proj(v) else { continue };
+            if a.closed && inside(&a.screen, s) {
+                vertices.push(json!({ "object": obj.id, "point": r3(v) }));
+            } else if !a.closed {
+                let d = s.distance(tip_px).min(s.distance(a.screen[0]));
+                if d < 30.0 && nearest_vertex.as_ref().is_none_or(|n| d < n.0) {
+                    nearest_vertex = Some((d, json!({ "object": obj.id, "point": r3(v), "distance_px": d.round() })));
+                }
+            }
+        }
+        for (s0, s1, mid, ekind) in object_edges(obj, cache) {
+            let Some(ms) = proj(mid) else { continue };
+            let item = json!({ "object": obj.id, "type": ekind, "from": r3(s0), "to": r3(s1), "mid": r3(mid) });
+            if a.closed && inside(&a.screen, ms) {
+                edges.push(item);
+            } else if !a.closed {
+                let pts: Vec<DVec2> = [s0, mid, s1].iter().filter_map(|p| proj(*p)).collect();
+                let d = dist_to_path(&pts, tip_px);
+                if d < NEAR_PX && nearest_edge.as_ref().is_none_or(|n| d < n.0) {
+                    nearest_edge = Some((d, item));
+                }
+            }
+        }
+    }
+    // Circling the middle of a face has no edges inside it: sample the
+    // inside of closed marks against solid surfaces too.
+    if a.closed {
+        let (lo, hi) = a.screen.iter().fold((DVec2::splat(f64::MAX), DVec2::splat(f64::MIN)), |(l, h), p| (l.min(*p), h.max(*p)));
+        let mut counts: std::collections::BTreeMap<ObjectId, (usize, DVec3)> = Default::default();
+        let mut total = 0usize;
+        for iy in 0..7 {
+            for ix in 0..7 {
+                let p = lo + (hi - lo) * DVec2::new((ix as f64 + 0.5) / 7.0, (iy as f64 + 0.5) / 7.0);
+                if !inside(&a.screen, p) {
+                    continue;
+                }
+                total += 1;
+                if let Some((id, w)) = tools::surface_hit(cam, size, p, doc, cache) {
+                    counts.entry(id).or_insert((0, w)).0 += 1;
+                }
+            }
+        }
+        for (id, (n, w)) in counts {
+            let listed = objects.iter().any(|(_, o)| o["id"] == json!(id));
+            if !listed {
+                let name = doc.get(id).map(|o| o.name.clone()).unwrap_or_default();
+                let share = n as f64 / total.max(1) as f64;
+                objects.push((
+                    share * 0.5,
+                    json!({ "id": id, "name": name, "kind": "solid", "relation": "surface inside the mark",
+                            "share_of_mark": (share * 100.0).round() / 100.0, "sample_point": r3(w) }),
+                ));
+            }
+        }
+    }
+    objects.sort_by(|x, y| y.0.total_cmp(&x.0));
+    vertices.truncate(24);
+    edges.truncate(24);
+
+    let names: Vec<String> = objects
+        .iter()
+        .take(4)
+        .map(|(_, o)| {
+            let rel = o["relation"].as_str().unwrap_or("");
+            match o["coverage"].as_f64() {
+                Some(c) if rel == "partly inside" => format!("{} ({}% inside)", o["name"].as_str().unwrap_or(""), (c * 100.0).round()),
+                _ => format!("{} ({rel})", o["name"].as_str().unwrap_or("")),
+            }
+        })
+        .collect();
+    let verb = if a.closed { "around" } else { "pointing at" };
+    let summary = format!(
+        "{} {} in {} {}",
+        a.ink.name(),
+        a.shape.name(),
+        a.view.label(),
+        if names.is_empty() { "empty space".to_string() } else { format!("{verb} {}", names.join(", ")) }
+    );
+
+    let centroid = a.world.iter().copied().sum::<DVec3>() / a.world.len() as f64;
+    let (min, max) = a.screen.iter().fold((DVec2::splat(f64::MAX), DVec2::splat(f64::MIN)), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+    let k = a.pixels_per_point as f64;
+    let step = (a.world.len() / 40).max(1);
+    let surface = a.anchor_hit.map(|(id, p)| {
+        let name = doc.get(id).map(|o| o.name.clone()).unwrap_or_default();
+        json!({ "object": id, "name": name, "point": r3(p) })
+    });
+    let mut v = json!({
+        "id": a.id,
+        "summary": summary,
+        "view": a.view.label(),
+        "pane": a.pane,
+        "color": a.ink.name(),
+        "shape": a.shape.name(),
+        "closed": a.closed,
+        "center_world": r3(centroid),
+        "surface_point": surface,
+        "objects": objects.into_iter().map(|(_, o)| o).collect::<Vec<_>>(),
+        "screen_region_px": [(min.x * k).round(), (min.y * k).round(), (max.x * k).round(), (max.y * k).round()],
+        "path_world": a.world.iter().step_by(step).map(|p| r3(*p)).collect::<Vec<_>>(),
+    });
+    if a.closed {
+        v["vertices_inside"] = json!(vertices);
+        v["edges_inside"] = json!(edges);
+    } else {
+        v["tip_world"] = json!(r3(*a.world.last().unwrap()));
+        v["nearest_vertex"] = nearest_vertex.map(|n| n.1).unwrap_or(Value::Null);
+        v["nearest_edge_at_tip"] = nearest_edge.map(|n| n.1).unwrap_or(Value::Null);
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_core::command;
+
+    fn doc_with_box_and_line() -> Document {
+        let mut d = Document::new();
+        for c in ["rect 0,0 10,10", "extrude last 5", "line 20,0 30,0"] {
+            let cmd = command::parse(c, &d).unwrap();
+            command::apply(cmd, &mut d).unwrap();
+        }
+        d
+    }
+
+    fn draft(pts: Vec<DVec2>) -> StrokeDraft {
+        StrokeDraft { pane: 0, start: pts[0], pts, t0: 0.0, moved: true }
+    }
+
+    #[test]
+    fn circle_around_box_in_top_finds_the_solid() {
+        let doc = doc_with_box_and_line();
+        let mut cache = TessCache::default();
+        let mut cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        cam.fit(DVec3::new(0.0, 0.0, 0.0), DVec3::new(30.0, 10.0, 5.0), size);
+        // Drag a circle around the box's screen footprint.
+        let a = cam.project(DVec3::new(-4.0, 14.0, 0.0), size).unwrap();
+        let b = cam.project(DVec3::new(14.0, -4.0, 0.0), size).unwrap();
+        let ann = build(1, 0, &cam, size, 2.0, Shape::Circle, Ink::Red, &draft(vec![a, b]), &doc, &mut cache).unwrap();
+        let v = analyze(&ann, &doc, &mut cache);
+        let objs = v["objects"].as_array().unwrap();
+        assert_eq!(objs.len(), 1, "{v:#}");
+        assert_eq!(objs[0]["kind"], "solid");
+        assert!(v["summary"].as_str().unwrap().starts_with("red circle in Top around Solid"));
+        assert!(!v["vertices_inside"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn small_circle_on_a_face_finds_the_surface() {
+        let doc = doc_with_box_and_line();
+        let mut cache = TessCache::default();
+        let mut cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        cam.fit(DVec3::new(0.0, 0.0, 0.0), DVec3::new(30.0, 10.0, 5.0), size);
+        let a = cam.project(DVec3::new(4.0, 6.0, 0.0), size).unwrap();
+        let b = cam.project(DVec3::new(6.0, 4.0, 0.0), size).unwrap();
+        let ann = build(3, 0, &cam, size, 2.0, Shape::Circle, Ink::Green, &draft(vec![a, b]), &doc, &mut cache).unwrap();
+        let v = analyze(&ann, &doc, &mut cache);
+        assert_eq!(v["objects"][0]["relation"], "surface inside the mark", "{v:#}");
+        assert_eq!(v["surface_point"]["point"], json!([5.0, 5.0, 5.0]));
+    }
+
+    #[test]
+    fn stroke_ending_at_line_points_at_it() {
+        let doc = doc_with_box_and_line();
+        let mut cache = TessCache::default();
+        let mut cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        cam.fit(DVec3::new(0.0, 0.0, 0.0), DVec3::new(30.0, 10.0, 5.0), size);
+        let start = cam.project(DVec3::new(25.0, 8.0, 0.0), size).unwrap();
+        let end = cam.project(DVec3::new(25.0, 0.3, 0.0), size).unwrap();
+        let ann = build(2, 0, &cam, size, 2.0, Shape::Free, Ink::Blue, &draft(vec![start, end]), &doc, &mut cache).unwrap();
+        let v = analyze(&ann, &doc, &mut cache);
+        assert_eq!(v["objects"][0]["name"], "Line 3", "{v:#}");
+        assert_eq!(v["closed"], false);
+        assert!(v["nearest_edge_at_tip"]["type"] == "line");
+    }
+}

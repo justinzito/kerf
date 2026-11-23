@@ -7,6 +7,7 @@ pub mod curves;
 pub mod doc;
 pub mod geom;
 pub mod kernel;
+pub mod report;
 
 pub use command::{Command, Outcome};
 pub use doc::{Document, Object, ObjectId, ObjectKind, SolidRecipe};

@@ -18,15 +18,25 @@ pub enum Tool {
     Curve,
     Trim,
     Extrude,
+    Annotate,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] =
-        [Tool::Select, Tool::Polyline, Tool::Arc, Tool::Circle, Tool::Rectangle, Tool::Curve, Tool::Trim, Tool::Extrude];
+    pub const ALL: [Tool; 9] = [
+        Tool::Select,
+        Tool::Polyline,
+        Tool::Arc,
+        Tool::Circle,
+        Tool::Rectangle,
+        Tool::Curve,
+        Tool::Trim,
+        Tool::Extrude,
+        Tool::Annotate,
+    ];
 
     /// Tools that pick existing objects instead of placing new points.
     pub fn picks(self) -> bool {
-        matches!(self, Tool::Select | Tool::Extrude | Tool::Trim)
+        matches!(self, Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate)
     }
 
     pub fn name(self) -> &'static str {
@@ -39,6 +49,7 @@ impl Tool {
             Tool::Curve => "Curve",
             Tool::Trim => "Trim",
             Tool::Extrude => "Extrude",
+            Tool::Annotate => "Annotate",
         }
     }
 
@@ -52,6 +63,7 @@ impl Tool {
             Tool::Curve => Icon::Curve,
             Tool::Trim => Icon::Trim,
             Tool::Extrude => Icon::Extrude,
+            Tool::Annotate => Icon::Pencil,
         }
     }
 
@@ -65,6 +77,7 @@ impl Tool {
             Tool::Curve => 'B',
             Tool::Trim => 'T',
             Tool::Extrude => 'E',
+            Tool::Annotate => 'N',
         })
     }
 }
@@ -160,6 +173,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             _ => "Click or drag the next point. Click the start to close, Enter to finish, ⌥-drag breaks a handle",
         },
         Tool::Trim => "Hover a piece of a curve to preview, click to cut it away",
+        Tool::Annotate => "Drag to mark up the view. Hold or right-click for shapes, colors and clear",
         Tool::Extrude => {
             if d.extrude.is_some() {
                 "Drag to set distance, click or type it"
@@ -238,7 +252,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate => {}
     }
     Step::Continue
 }
@@ -673,6 +687,25 @@ pub fn pick(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut Te
         }
     }
     hit.map(|h| h.1)
+}
+
+/// The nearest solid surface point under a pixel.
+pub fn surface_hit(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut TessCache) -> Option<(ObjectId, DVec3)> {
+    let (o, d) = cam.ray(px, size);
+    let mut hit: Option<(f64, ObjectId)> = None;
+    for obj in &doc.objects {
+        if let Some(Ok(t)) = cache.get(obj) {
+            let v = |i: u32| DVec3::from(t.positions[i as usize].map(f64::from));
+            for tri in t.indices.chunks_exact(3) {
+                if let Some(dist) = ray_tri(o, d, v(tri[0]), v(tri[1]), v(tri[2])) {
+                    if hit.is_none_or(|h| dist < h.0) {
+                        hit = Some((dist, obj.id));
+                    }
+                }
+            }
+        }
+    }
+    hit.map(|(t, id)| (id, o + d * t))
 }
 
 fn ray_tri(o: DVec3, d: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
