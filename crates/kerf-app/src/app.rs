@@ -5,9 +5,9 @@ use crate::camera::{Camera, ViewKind};
 use crate::live;
 use crate::icons::{self, Icon};
 use crate::render::{self, DisplayMode, PaneFrame, Renderer, Segment};
-use crate::scene::{self, Preview, TessCache};
+use crate::scene::{self, GridSpec, Preview, TessCache};
 use crate::theme;
-use crate::tools::{self, Draft, SnapKind, Snaps, Step, Tool};
+use crate::tools::{self, Draft, DraftItem, SnapKind, Snaps, Step, Tool};
 use crate::widgets::{self, IconButton, SegItem};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, vec2};
 use glam::{DVec2, DVec3};
@@ -81,11 +81,16 @@ pub struct KerfApp {
     /// Display mode per pane (Top, Front, Right, Perspective by index).
     modes: [DisplayMode; 4],
     show_grid: bool,
+    grid: GridSpec,
     snaps: Snaps,
     frame_keys: [u64; 4],
 
     tool: Tool,
     draft: Draft,
+    /// Points taken back with ⌘Z while drawing, for ⇧⌘Z.
+    draft_redo: Vec<DraftItem>,
+    /// A length or coordinate being typed while drawing (shown at the cursor).
+    typed: String,
     cursor: Option<(usize, DVec3, Option<SnapKind>)>,
 
     command_text: String,
@@ -141,10 +146,13 @@ impl KerfApp {
             active: 3,
             modes: [DisplayMode::Wireframe, DisplayMode::Wireframe, DisplayMode::Wireframe, DisplayMode::Shaded],
             show_grid: true,
+            grid: GridSpec::default(),
             snaps: Snaps::default(),
             frame_keys: [0; 4],
             tool: Tool::Select,
             draft: Draft::default(),
+            draft_redo: Vec::new(),
+            typed: String::new(),
             cursor: None,
             command_text: String::new(),
             focus_command: false,
@@ -257,6 +265,18 @@ impl KerfApp {
     }
 
     fn undo(&mut self) {
+        // While drawing, undo takes back the last point instead.
+        if !self.draft.points.is_empty() || !self.draft.nodes.is_empty() {
+            if let Some(item) = self.draft.pop_item() {
+                self.draft_redo.push(item);
+                self.say("Removed last point", false);
+            }
+            return;
+        }
+        if self.draft.extrude.is_some() {
+            self.cancel_draft();
+            return;
+        }
         if let Some(prev) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.doc, prev));
             self.cancel_draft();
@@ -266,6 +286,11 @@ impl KerfApp {
     }
 
     fn redo(&mut self) {
+        if let Some(item) = self.draft_redo.pop() {
+            self.draft.push_item(item);
+            self.say("Restored point", false);
+            return;
+        }
         if let Some(next) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.doc, next));
             self.cancel_draft();
@@ -376,6 +401,33 @@ impl KerfApp {
 
     fn cancel_draft(&mut self) {
         self.draft = Draft::default();
+        self.draft_redo.clear();
+        self.typed.clear();
+    }
+
+    /// A point was placed by hand or by typing: the redo trail is stale.
+    fn point_placed(&mut self) {
+        self.draft_redo.clear();
+    }
+
+    /// Tools that take a typed value.
+    fn takes_typing(&self) -> bool {
+        match self.tool {
+            Tool::Polyline | Tool::Curve => true,
+            Tool::Rectangle | Tool::Circle => !self.draft.points.is_empty(),
+            Tool::Extrude => self.draft.extrude.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Where the typed value puts the next point. It constrains the preview
+    /// (length toward the cursor, an exact x,y, a rectangle size, a radius);
+    /// a click places it. Enter doesn't.
+    fn typed_target(&self) -> Option<DVec3> {
+        if self.typed.trim().is_empty() || !matches!(self.tool, Tool::Polyline | Tool::Curve | Tool::Rectangle | Tool::Circle) {
+            return None;
+        }
+        tools::typed_point(self.tool, &self.draft, &self.typed, self.cursor.map(|c| c.1), self.cameras[self.active].kind).ok()
     }
 
     fn handle_step(&mut self, step: Step) {
@@ -492,6 +544,8 @@ impl KerfApp {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let typing = ctx.egui_wants_keyboard_input();
+        let has_typed = !self.typed.is_empty();
+        let takes_typing = self.takes_typing();
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
         let mut actions: Vec<Box<dyn FnOnce(&mut Self)>> = Vec::new();
@@ -533,6 +587,32 @@ impl KerfApp {
                         actions.push(Box::new(move |s| s.paste(&text)));
                     }
                     _ => {}
+                }
+            }
+            // A value typed while drawing: digits, '.', '-', ',' go to the
+            // cursor readout; Backspace edits it, Enter applies, Esc clears.
+            if takes_typing {
+                for e in &i.events {
+                    if let egui::Event::Text(t) = e {
+                        if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | ',')) {
+                            let t = t.clone();
+                            actions.push(Box::new(move |s| s.typed.push_str(&t)));
+                        }
+                    }
+                }
+            }
+            if has_typed {
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        s.typed.pop();
+                    }));
+                }
+                // A typed value only constrains the preview; clicking places it.
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| s.say("Click to place it", false)));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.typed.clear()));
                 }
             }
             if i.consume_key(Modifiers::NONE, Key::Escape) {
@@ -681,10 +761,12 @@ impl KerfApp {
             }
             widgets::divider(ui);
 
-            if IconButton::new(Icon::Undo, "Undo  ⌘Z").enabled(!self.undo.is_empty()).show(ui).clicked() {
+            let can_undo = !self.undo.is_empty() || !self.draft.is_empty();
+            if IconButton::new(Icon::Undo, "Undo  ⌘Z").enabled(can_undo).show(ui).clicked() {
                 self.undo();
             }
-            if IconButton::new(Icon::Redo, "Redo  ⇧⌘Z").enabled(!self.redo.is_empty()).show(ui).clicked() {
+            let can_redo = !self.redo.is_empty() || !self.draft_redo.is_empty();
+            if IconButton::new(Icon::Redo, "Redo  ⇧⌘Z").enabled(can_redo).show(ui).clicked() {
                 self.redo();
             }
             widgets::divider(ui);
@@ -711,6 +793,8 @@ impl KerfApp {
                     ui.set_min_width(200.0);
                     ui.label(egui::RichText::new("Kerf 0.1").font(FontId::new(12.0, theme::semibold())));
                     ui.label(egui::RichText::new("Units are millimeters for now.").color(theme::MUTED));
+                    ui.separator();
+                    ui.checkbox(&mut self.grid.adaptive, "Adaptive grid (rescales with zoom)");
                 });
                 ui.label(egui::RichText::new("mm").color(theme::MUTED));
                 ui.add_space(4.0);
@@ -881,9 +965,23 @@ impl KerfApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     // Right-to-left, so in reverse visual order.
-                    if widgets::chip(ui, "Grid", self.snaps.grid, true) {
-                        self.snaps.grid = !self.snaps.grid;
-                    }
+                    // Shows the grid spacing; click for snap on/off and spacing.
+                    let label = format!("Grid {}", if self.grid.adaptive { "auto".to_string() } else { scene::format_mm(self.grid.minor) });
+                    let chip = widgets::chip_response(ui, &label, self.snaps.grid, true).on_hover_text("Grid spacing and snap");
+                    egui::Popup::menu(&chip).show(|ui| {
+                        ui.set_min_width(170.0);
+                        ui.checkbox(&mut self.snaps.grid, "Snap to grid");
+                        ui.separator();
+                        for v in [0.1, 0.5, 1.0, 5.0, 10.0] {
+                            let on = !self.grid.adaptive && (self.grid.minor - v).abs() < 1e-9;
+                            if ui.selectable_label(on, format!("{} lines", scene::format_mm(v))).clicked() {
+                                self.grid = GridSpec { minor: v, adaptive: false };
+                            }
+                        }
+                        if ui.selectable_label(self.grid.adaptive, "Adaptive (rescales with zoom)").clicked() {
+                            self.grid.adaptive = true;
+                        }
+                    });
                     widgets::chip(ui, "Int", false, false);
                     if widgets::chip(ui, "Cen", self.snaps.cen, self.snaps.osnap) {
                         self.snaps.cen = !self.snaps.cen;
@@ -974,11 +1072,16 @@ impl KerfApp {
 
         // --- navigation
         let (scroll, zoom, shift) = ui.input(|inp| (inp.smooth_scroll_delta, inp.zoom_delta(), inp.modifiers.shift));
+        // Two-finger scroll pans (content follows the fingers); pinch zooms
+        // at the cursor. egui reports ⌘ + scroll wheel as zoom too, so mouse
+        // users can still zoom. Right/middle drag also pans.
         if hovered {
             let px = pointer.map(local).unwrap_or(size * 0.5);
-            let factor = (scroll.y as f64 * 0.004).exp() * zoom as f64;
-            if (factor - 1.0).abs() > 1e-4 {
-                self.cameras[i].zoom_at(factor, px, size);
+            if (zoom as f64 - 1.0).abs() > 1e-4 {
+                self.cameras[i].zoom_at(zoom as f64, px, size);
+            }
+            if scroll != egui::Vec2::ZERO {
+                self.cameras[i].pan_pixels(DVec2::new(scroll.x as f64, scroll.y as f64), size);
             }
         }
         // Select tool: a drag that starts on a control point or an object edits it.
@@ -1014,7 +1117,7 @@ impl KerfApp {
 
         // --- cursor and snapping
         let cam = self.cameras[i].clone();
-        let step = scene::grid_step(&cam, size);
+        let step = scene::grid_step(&cam, size, self.grid);
         if self.drag.as_ref().is_some_and(|dr| dr.pane() == i) {
             if let (true, Some(pp)) = (resp.dragged_by(egui::PointerButton::Primary), pointer) {
                 self.update_drag(&cam, size, local(pp), step);
@@ -1029,13 +1132,14 @@ impl KerfApp {
             let drawing = !self.tool.picks();
             if drawing {
                 let extra: Vec<DVec3> = self.draft.first_point().into_iter().collect();
+                let snaps = Snaps { angle_lock: shift, ..self.snaps.clone() };
                 if let Some(s) = tools::snap(
                     &cam,
                     size,
                     px,
                     &self.doc,
                     &mut self.cache,
-                    &self.snaps,
+                    &snaps,
                     step,
                     self.draft.last_point(),
                     &extra,
@@ -1063,8 +1167,11 @@ impl KerfApp {
                 if self.tool == Tool::Trim {
                     self.trim_preview = over.and_then(|id| self.trim_at(id, &cam, size, px)).map(|(id, near, pts)| (i, id, near, pts));
                 }
+                let typed_distance = self.typed.trim().parse::<f64>().ok().filter(|v| v.abs() > 1e-9);
                 if let Some(e) = self.draft.extrude.as_mut() {
-                    if let Some(t) = tools::extrude_distance(e, cam.ray(px, size)) {
+                    if let Some(v) = typed_distance {
+                        e.distance = v;
+                    } else if let Some(t) = tools::extrude_distance(e, cam.ray(px, size)) {
                         let t = if self.snaps.grid { (t / step).round() * step } else { t };
                         e.distance = t;
                     }
@@ -1095,6 +1202,7 @@ impl KerfApp {
                 Tool::Extrude => {
                     if self.draft.extrude.is_some() {
                         let step = tools::finish(Tool::Extrude, &self.draft);
+                        self.typed.clear();
                         self.handle_step(step);
                     } else if let Some(id) = tools::pick(&cam, size, px, &self.doc, &mut self.cache) {
                         // Picking one of several selected curves extrudes them all.
@@ -1118,9 +1226,11 @@ impl KerfApp {
                     }
                 }
                 tool => {
-                    if let Some(p) = cursor_point {
+                    if let Some(p) = self.typed_target().or(cursor_point) {
                         let close_tol = cam.units_per_pixel(size) * 10.0;
                         let step = tools::add_point(tool, &mut self.draft, p, cam.kind, close_tol);
+                        self.point_placed();
+                        self.typed.clear();
                         self.handle_step(step);
                     }
                 }
@@ -1198,10 +1308,14 @@ impl KerfApp {
                 )
             });
             if pressed && hovered && self.draft.pen.is_none() {
-                if let Some(p) = cursor_point {
+                let typed = self.typed_target();
+                if let Some(p) = typed.or(cursor_point) {
+                    self.typed.clear();
                     let px = local(ppos.unwrap_or(rect.center()));
                     let near = |q: Option<DVec3>| q.and_then(|q| cam.project(q, size)).is_some_and(|s| s.distance(px) < 10.0);
-                    let action = if self.draft.nodes.len() >= 2 && near(self.draft.first_point()) {
+                    let action = if typed.is_some() {
+                        tools::PenAction::New
+                    } else if self.draft.nodes.len() >= 2 && near(self.draft.first_point()) {
                         tools::PenAction::Close
                     } else if near(self.draft.last_point()) {
                         tools::PenAction::EditLastOut
@@ -1209,6 +1323,7 @@ impl KerfApp {
                         tools::PenAction::New
                     };
                     tools::pen_press(&mut self.draft, p, cam.kind, i, px, action);
+                    self.point_placed();
                 }
             }
             if let Some(pen) = self.draft.pen.clone().filter(|p| p.pane == i) {
@@ -1216,6 +1331,8 @@ impl KerfApp {
                     let px = local(pp);
                     let anchor = self.draft.active_node().map(|n| n.p).unwrap_or_default();
                     let h = if px.distance(pen.press_px) < 3.0 { None } else { cam.plane_point_at(px, size, anchor) };
+                    // Shift locks the handle to 45° steps, like Illustrator.
+                    let h = h.map(|h| if shift { tools::lock_45(anchor, h, cam.kind, None) } else { h });
                     tools::pen_drag(&mut self.draft, h, alt);
                 }
                 if released || !down {
@@ -1226,7 +1343,7 @@ impl KerfApp {
         }
 
         // --- render
-        let grid = scene::grid(&cam, size, self.show_grid);
+        let grid = scene::grid(&cam, size, self.show_grid, self.grid);
         let mut overlay: Vec<Segment> = Vec::new();
         let cursor_here = self.cursor.filter(|c| c.0 == i).map(|c| c.1);
         if let Some((pi, _, _, pts)) = &self.trim_preview {
@@ -1235,7 +1352,8 @@ impl KerfApp {
                 render::polyline(&mut overlay, &pts, theme::AXIS_X, 1.5);
             }
         }
-        for pl in tools::preview(self.tool, &self.draft, cursor_here.or(cursor_point)) {
+        let preview_cursor = self.typed_target().or(cursor_here).or(cursor_point);
+        for pl in tools::preview(self.tool, &self.draft, preview_cursor) {
             let pts: Vec<[f32; 3]> = pl.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
             render::polyline(&mut overlay, &pts, theme::PREVIEW, 0.75);
         }
@@ -1378,17 +1496,18 @@ impl KerfApp {
                             painter.text(lr.center(), Align2::CENTER_CENTER, k.label(), FontId::proportional(10.5), theme::ACCENT_TEXT);
                         }
                     }
-                    if let Some(last) = self.draft.last_point().as_ref() {
-                        let len = match self.tool {
-                            Tool::Circle => last.distance(p),
+                    if !self.typed.is_empty() {
+                        tag(&painter, s, &format!("{}▏  click to place", self.typed));
+                    } else if let Some(last) = self.draft.last_point().as_ref() {
+                        let text = match self.tool {
                             Tool::Rectangle => {
                                 let (r, u) = self.draft.plane.unwrap_or(cam.kind).plane_axes();
                                 let d = p - *last;
-                                return tag(&painter, s, &format!("{:.2} × {:.2}", d.dot(r).abs(), d.dot(u).abs()));
+                                format!("{:.2} × {:.2}", d.dot(r).abs(), d.dot(u).abs())
                             }
-                            _ => last.distance(p),
+                            _ => format!("{:.2}", last.distance(p)),
                         };
-                        tag(&painter, s, &format!("{len:.2}"));
+                        tag(&painter, s, &text);
                     }
                 }
             }
@@ -1427,6 +1546,21 @@ impl KerfApp {
             } else {
                 painter.add(egui::Shape::closed_line(pts, stroke));
             }
+        }
+
+        // Scale bar, bottom right: a round length and how long it is on screen.
+        // In Perspective it's measured at the camera's focus point.
+        {
+            let (len, px) = scene::scale_bar(cam, size);
+            let right = rect.right_bottom() + vec2(-16.0, -14.0);
+            let left = right - vec2(px as f32, 0.0);
+            let stroke = Stroke::new(1.25, theme::MUTED);
+            painter.line_segment([left, right], stroke);
+            for x in [left, right] {
+                painter.line_segment([x - vec2(0.0, 4.0), x + vec2(0.0, 1.0)], stroke);
+            }
+            let label = if cam.is_ortho() { scene::format_mm(len) } else { format!("~{}", scene::format_mm(len)) };
+            painter.text(right - vec2(0.0, 7.0), Align2::RIGHT_BOTTOM, label, FontId::proportional(11.0), theme::MUTED);
         }
 
         // Axis triad in Perspective.
@@ -1753,6 +1887,7 @@ impl KerfApp {
                 "objects": objects,
             },
             "units": "mm",
+            "grid": { "minor_spacing": self.grid.minor, "major_every": 10, "adaptive": self.grid.adaptive, "snap": self.snaps.grid },
             "selection": self.selection.iter().collect::<Vec<_>>(),
             "active_view": self.cameras[self.active].kind.label(),
             "panes": panes,

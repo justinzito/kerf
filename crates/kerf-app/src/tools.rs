@@ -4,7 +4,7 @@ use crate::camera::{Camera, ViewKind};
 use crate::icons::Icon;
 use crate::scene::TessCache;
 use glam::{DVec2, DVec3};
-use kerf_core::command::{Command, extrude_normal};
+use kerf_core::command::{self, Command, extrude_normal};
 use kerf_core::geom::{BezierNode, Curve, arc_frame, bezier_segments, cubic};
 use kerf_core::{Document, ObjectId, ObjectKind};
 
@@ -93,6 +93,13 @@ pub struct ExtrudeDraft {
     pub distance: f64,
 }
 
+/// A placed point of a drawing in progress, for undo/redo while drawing.
+#[derive(Clone, Debug)]
+pub enum DraftItem {
+    Point(DVec3),
+    Node(BezierNode),
+}
+
 /// What a pen press is doing until the button comes up.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PenAction {
@@ -137,8 +144,24 @@ impl Draft {
 
     /// Undo the last picked point (Delete while drawing).
     pub fn pop(&mut self) -> bool {
+        self.pop_item().is_some()
+    }
+
+    /// Take back the last placed point or anchor (⌘Z while drawing).
+    pub fn pop_item(&mut self) -> Option<DraftItem> {
         self.pen = None;
-        self.nodes.pop().is_some() || self.points.pop().is_some()
+        if let Some(n) = self.nodes.pop() {
+            return Some(DraftItem::Node(n));
+        }
+        self.points.pop().map(DraftItem::Point)
+    }
+
+    /// Put back a point taken with `pop_item` (⇧⌘Z while drawing).
+    pub fn push_item(&mut self, item: DraftItem) {
+        match item {
+            DraftItem::Node(n) => self.nodes.push(n),
+            DraftItem::Point(p) => self.points.push(p),
+        }
     }
 
     /// The anchor whose handles are shown: the one being placed or edited.
@@ -162,12 +185,12 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
         Tool::Select => "Click to select, Shift adds. Drag a box to select what's fully inside (⌘-drag in Perspective). Drag objects to move.",
         Tool::Polyline => match n {
             0 => "Pick start point",
-            1 => "Pick next point",
-            _ => "Pick next point, click the start to close, Enter to finish",
+            1 => "Pick next point, or type a length (or x,y) and click",
+            _ => "Pick next point or type a length (Shift locks 45°), click the start to close, Enter to finish",
         },
         Tool::Arc => ["Pick start point", "Pick end point", "Pick a point on the arc"][n.min(2)],
         Tool::Circle => ["Pick center", "Pick radius, or type it"][n.min(1)],
-        Tool::Rectangle => ["Pick first corner", "Pick opposite corner"][n.min(1)],
+        Tool::Rectangle => ["Pick first corner", "Pick opposite corner, or type width,height and click"][n.min(1)],
         Tool::Curve => match d.nodes.len() {
             0 => "Click for a corner point, drag for a smooth point",
             1 => "Click or drag the next point",
@@ -324,6 +347,59 @@ pub fn finish(tool: Tool, d: &Draft) -> Step {
             None => Step::Continue,
         },
         _ => Step::Continue,
+    }
+}
+
+/// Direction for a typed length: toward the cursor, else along the last
+/// segment drawn, else the plane's right axis.
+pub fn typed_direction(d: &Draft, last: DVec3, cursor: Option<DVec3>, view: ViewKind) -> DVec3 {
+    if let Some(c) = cursor.filter(|c| c.distance(last) > 1e-9) {
+        return (c - last).normalize();
+    }
+    let pts: Vec<DVec3> = if d.nodes.is_empty() { d.points.clone() } else { d.nodes.iter().map(|n| n.p).collect() };
+    if let [.., a, b] = pts[..] {
+        if a.distance(b) > 1e-9 {
+            return (b - a).normalize();
+        }
+    }
+    d.plane.unwrap_or(view).plane_axes().0
+}
+
+/// The point a typed value places: a length toward the cursor or an `x,y`
+/// point (polyline, curve), or `w,h` from the first corner (rectangle,
+/// growing toward the cursor's side). Plain numbers for other tools go
+/// through `typed_number`.
+pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, view: ViewKind) -> Result<DVec3, String> {
+    let t = text.trim();
+    let view = d.plane.unwrap_or(view);
+    match tool {
+        Tool::Polyline | Tool::Curve if t.contains(',') => command::parse_point(t).map_err(|e| e.to_string()),
+        Tool::Polyline | Tool::Curve => {
+            let len: f64 = t.parse().map_err(|_| format!("`{t}` isn't a length"))?;
+            if len <= 0.0 {
+                return Err("Length must be positive".into());
+            }
+            let last = d.last_point().ok_or("Click the first point, then type a length")?;
+            Ok(last + typed_direction(d, last, cursor, view) * len)
+        }
+        Tool::Circle if d.points.len() == 1 => {
+            let r: f64 = t.parse().map_err(|_| format!("`{t}` isn't a radius"))?;
+            if r <= 0.0 {
+                return Err("Radius must be positive".into());
+            }
+            let c = d.points[0];
+            Ok(c + typed_direction(d, c, cursor, view) * r)
+        }
+        Tool::Rectangle if d.points.len() == 1 => {
+            let wh: Vec<f64> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let [w, h] = wh[..] else { return Err("Type width,height (like 40,20)".into()) };
+            let a = d.points[0];
+            let (r, u) = view.plane_axes();
+            let c = cursor.unwrap_or(a + r + u);
+            let side = |v: f64| if v < 0.0 { -1.0 } else { 1.0 };
+            Ok(a + r * w.abs() * side((c - a).dot(r)) + u * h.abs() * side((c - a).dot(u)))
+        }
+        _ => Err(format!("`{t}` doesn't fit this step")),
     }
 }
 
@@ -507,11 +583,13 @@ pub struct Snaps {
     pub cen: bool,
     pub grid: bool,
     pub ortho: bool,
+    /// Shift held: lock to 0/45/90° from the last point (set per event, not a setting).
+    pub angle_lock: bool,
 }
 
 impl Default for Snaps {
     fn default() -> Self {
-        Self { osnap: true, end: true, mid: false, cen: true, grid: true, ortho: false }
+        Self { osnap: true, end: true, mid: false, cen: true, grid: true, ortho: false, angle_lock: false }
     }
 }
 
@@ -610,6 +688,43 @@ pub struct SnapResult {
     pub kind: Option<SnapKind>,
 }
 
+/// `p` swung onto the nearest 45° direction from `origin` in the view's
+/// plane (keeping its reach along that direction). With `step` (grid snap),
+/// the end lands on the nearest grid line it crosses: a horizontal move ends
+/// on a vertical grid line and keeps the start's height, and so on. It
+/// doesn't need to hit an intersection.
+pub fn lock_45(origin: DVec3, p: DVec3, view: ViewKind, step: Option<f64>) -> DVec3 {
+    let (r, u) = view.plane_axes();
+    let d = p - origin;
+    let (dr, du) = (d.dot(r), d.dot(u));
+    if dr.abs() < 1e-12 && du.abs() < 1e-12 {
+        return origin;
+    }
+    // Exact unit vectors for the eight directions, so straight lines stay exactly straight.
+    const H: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    const DIRS: [(f64, f64); 8] = [(1.0, 0.0), (H, H), (0.0, 1.0), (-H, H), (-1.0, 0.0), (-H, -H), (0.0, -1.0), (H, -H)];
+    let k = (du.atan2(dr) / std::f64::consts::FRAC_PI_4).round().rem_euclid(8.0) as usize;
+    let (c, sn) = DIRS[k];
+    let dir = r * c + u * sn;
+    let mut len = dr * c + du * sn;
+    if let Some(s) = step.filter(|s| *s > 0.0) {
+        // Along the locked direction, each plane coordinate that changes
+        // crosses grid lines; take the crossing nearest the cursor.
+        let raw = len;
+        let mut best: Option<f64> = None;
+        for (o, k) in [(origin.dot(r), c), (origin.dot(u), sn)] {
+            if k.abs() > 1e-9 {
+                let t = (((o + k * raw) / s).round() * s - o) / k;
+                if best.is_none_or(|b| (t - raw).abs() < (b - raw).abs()) {
+                    best = Some(t);
+                }
+            }
+        }
+        len = best.unwrap_or(raw);
+    }
+    origin + dir * len
+}
+
 /// Resolve the cursor to a model point: object snaps, then ortho, then grid.
 #[allow(clippy::too_many_arguments)]
 pub fn snap(
@@ -625,6 +740,13 @@ pub fn snap(
     plane_origin: DVec3,
 ) -> Option<SnapResult> {
     const RADIUS: f64 = 10.0;
+    // Shift: direction locked to 45° steps from the last point; the length
+    // still snaps to the grid. Object snaps would fight the lock, so skip them.
+    if let (true, Some(l)) = (s.angle_lock, last) {
+        let p = cam.plane_point_at(px, size, l)?;
+        let step = s.grid.then_some(grid_step);
+        return Some(SnapResult { point: lock_45(l, p, cam.kind, step), kind: None });
+    }
     if s.osnap {
         let mut best: Option<(f64, DVec3, SnapKind)> = None;
         let mut cands = candidates(doc, cache, s);
@@ -884,6 +1006,61 @@ mod pen_tests {
         assert_eq!(nodes.len(), 3);
         assert_eq!(nodes[0].h_out, v(0.0, -4.0));
         assert_eq!(nodes[0].h_in, v(0.0, 4.0));
+    }
+
+    #[test]
+    fn shift_locks_to_45_degree_steps() {
+        let o = v(0.0, 0.0);
+        assert_eq!(lock_45(o, v(10.0, 1.0), ViewKind::Top, None), v(10.0, 0.0));
+        let d = lock_45(o, v(9.0, 11.0), ViewKind::Top, None);
+        assert!((d.x - d.y).abs() < 1e-9 && d.x > 0.0, "diagonal: {d:?}");
+        assert_eq!(lock_45(o, v(-0.5, -7.2), ViewKind::Top, Some(1.0)), v(0.0, -7.0));
+        // Off-grid start: horizontal end lands on a vertical grid line, height kept.
+        let off = v(0.3, 0.4);
+        assert!(lock_45(off, v(5.6, 0.9), ViewKind::Top, Some(1.0)).distance(v(6.0, 0.4)) < 1e-9);
+        // Diagonal from off-grid: the end sits on some grid line.
+        let dg = lock_45(off, v(3.0, 3.3), ViewKind::Top, Some(1.0));
+        assert!((dg.x - dg.x.round()).abs() < 1e-9 || (dg.y - dg.y.round()).abs() < 1e-9, "{dg:?}");
+        assert!(((dg - off).x - (dg - off).y).abs() < 1e-9, "still 45°");
+        // Front view locks in X/Z.
+        let f = lock_45(o, DVec3::new(0.2, 0.0, 6.0), ViewKind::Front, None);
+        assert!(f.distance(DVec3::new(0.0, 0.0, 6.0)) < 1e-9);
+    }
+
+    #[test]
+    fn typed_length_goes_toward_the_cursor() {
+        let mut d = Draft::default();
+        add_point(Tool::Polyline, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9);
+        let p = typed_point(Tool::Polyline, &d, "25", Some(v(3.0, 4.0)), ViewKind::Top).unwrap();
+        assert!(p.distance(v(15.0, 20.0)) < 1e-9, "25 along (3,4) is (15,20)");
+        // No cursor: keep going along the last segment.
+        add_point(Tool::Polyline, &mut d, v(10.0, 0.0), ViewKind::Top, 1e-9);
+        let p = typed_point(Tool::Polyline, &d, "5", None, ViewKind::Top).unwrap();
+        assert!(p.distance(v(15.0, 0.0)) < 1e-9);
+        assert_eq!(typed_point(Tool::Polyline, &d, "7,3", None, ViewKind::Top).unwrap(), v(7.0, 3.0));
+        assert!(typed_point(Tool::Polyline, &d, "-2", None, ViewKind::Top).is_err());
+        assert!(typed_point(Tool::Polyline, &Draft::default(), "5", None, ViewKind::Top).is_err());
+    }
+
+    #[test]
+    fn typed_rect_size_grows_toward_the_cursor() {
+        let mut d = Draft::default();
+        add_point(Tool::Rectangle, &mut d, v(10.0, 10.0), ViewKind::Top, 1e-9);
+        let p = typed_point(Tool::Rectangle, &d, "40,20", Some(v(0.0, 0.0)), ViewKind::Top).unwrap();
+        assert_eq!(p, v(-30.0, -10.0));
+        assert!(typed_point(Tool::Rectangle, &d, "40", None, ViewKind::Top).is_err());
+    }
+
+    #[test]
+    fn undo_while_drawing_pops_and_restores() {
+        let mut d = Draft::default();
+        for p in [v(0.0, 0.0), v(5.0, 0.0), v(5.0, 5.0)] {
+            add_point(Tool::Polyline, &mut d, p, ViewKind::Top, 1e-9);
+        }
+        let item = d.pop_item().unwrap();
+        assert_eq!(d.points.len(), 2);
+        d.push_item(item);
+        assert_eq!(d.points.last(), Some(&v(5.0, 5.0)));
     }
 
     #[test]

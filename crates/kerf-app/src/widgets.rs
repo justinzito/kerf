@@ -136,6 +136,10 @@ pub fn segmented(ui: &mut Ui, items: &[SegItem], selected: usize) -> Option<usiz
 
 /// Status-bar snap chip. Returns true when clicked.
 pub fn chip(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> bool {
+    chip_response(ui, label, on, enabled).clicked()
+}
+
+pub fn chip_response(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> Response {
     let font = FontId::proportional(11.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::TEXT);
     let size = vec2(galley.size().x + 14.0, 19.0);
@@ -152,7 +156,7 @@ pub fn chip(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> bool {
     };
     ui.painter().rect_filled(rect, 4, bg);
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
-    resp.clicked()
+    resp
 }
 
 /// White pill button used for pane labels and pane controls.

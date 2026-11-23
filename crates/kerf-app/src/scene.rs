@@ -145,17 +145,73 @@ pub fn bounds(doc: &Document, cache: &mut TessCache) -> Option<(DVec3, DVec3)> {
     any.then_some((min, max))
 }
 
-/// Grid spacing for a camera: a power of ten giving minor lines ≥ ~8px apart.
-pub fn grid_step(cam: &Camera, size: DVec2) -> f64 {
-    let upp = cam.units_per_pixel(size);
-    10f64.powf((upp * 8.0).log10().ceil()).max(1e-4)
+/// Grid settings. Fixed by default: lines every `minor` (1 mm) with majors
+/// every 10, and coarser tiers fading in as you zoom out, so a line always
+/// means the same distance. Adaptive rescales by 10x with zoom instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridSpec {
+    pub minor: f64,
+    pub adaptive: bool,
 }
 
-pub fn grid(cam: &Camera, size: DVec2, show: bool) -> Vec<Segment> {
+impl Default for GridSpec {
+    fn default() -> Self {
+        Self { minor: 1.0, adaptive: false }
+    }
+}
+
+/// Grid spacing snapping uses: the minor spacing when fixed, the zoom-
+/// dependent power of ten when adaptive.
+pub fn grid_step(cam: &Camera, size: DVec2, spec: GridSpec) -> f64 {
+    if spec.adaptive {
+        let upp = cam.units_per_pixel(size);
+        10f64.powf((upp * 8.0).log10().ceil()).max(1e-4)
+    } else {
+        spec.minor
+    }
+}
+
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Visible grid tiers, fine to coarse: (spacing, opacity, majorness). A tier
+/// fades out as its lines crowd below ~14px apart and is gone under 5px.
+/// Majorness (0 = light minor color, 1 = darker major color) follows the
+/// finer tier's opacity, so as 1 mm lines fade out the 10 mm lines lighten
+/// into the minor role and 100 mm lines take over as majors, without a pop.
+pub fn grid_levels(cam: &Camera, size: DVec2, spec: GridSpec) -> Vec<(f64, f32, f32)> {
+    let upp = cam.units_per_pixel(size);
+    let base = grid_step(cam, size, spec);
+    let alpha: Vec<f32> = (0..6).map(|k| smoothstep(5.0, 14.0, base * 10f64.powi(k) / upp) as f32).collect();
+    (0..6)
+        .filter(|&k| alpha[k] > 0.01)
+        .map(|k| (base * 10f64.powi(k as i32), alpha[k], if k == 0 { 0.0 } else { alpha[k - 1] }))
+        .take(3)
+        .collect()
+}
+
+/// A round length (1, 2 or 5 x 10^n mm) about 60-150 px long, for scale bars.
+pub fn scale_bar(cam: &Camera, size: DVec2) -> (f64, f64) {
+    let upp = cam.units_per_pixel(size);
+    let raw = upp * 100.0;
+    let p = 10f64.powf(raw.log10().floor());
+    let len = [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * p).min_by(|a, b| (a / raw).ln().abs().total_cmp(&(b / raw).ln().abs())).unwrap();
+    (len, len / upp)
+}
+
+pub fn format_mm(v: f64) -> String {
+    let s = if v >= 1.0 && v.fract().abs() < 1e-9 { format!("{v:.0}") } else { format!("{v:.3}").trim_end_matches('0').trim_end_matches('.').to_string() };
+    format!("{s} mm")
+}
+
+pub fn grid(cam: &Camera, size: DVec2, show: bool, spec: GridSpec) -> Vec<Segment> {
     let mut out = Vec::new();
     let (ax_r, ax_u) = cam.kind.plane_axes();
-    let step = grid_step(cam, size);
-    let major = step * 10.0;
+    let levels = grid_levels(cam, size, spec);
+    let coarsest = levels.last().map(|l| l.0).unwrap_or(spec.minor * 10.0);
+    let finest = levels.first().map(|l| l.0).unwrap_or(spec.minor);
 
     // Visible extent along each plane axis.
     let (lo_r, hi_r, lo_u, hi_u) = if cam.is_ortho() {
@@ -164,10 +220,10 @@ pub fn grid(cam: &Camera, size: DVec2, show: bool) -> Vec<Segment> {
         let c = cam.target;
         (c.dot(ax_r) - hw, c.dot(ax_r) + hw, c.dot(ax_u) - hh, c.dot(ax_u) + hh)
     } else {
-        // Finite ground grid around the target, sized to the view distance.
-        let half = (major * 5.0).max(step * 50.0);
+        // Finite ground grid around the target, sized to the view.
+        let half = (finest * 60.0).max(coarsest * 5.0);
         let c = DVec2::new(cam.target.x, cam.target.y);
-        let c = (c / major).round() * major;
+        let c = (c / coarsest).round() * coarsest;
         (c.x - half, c.x + half, c.y - half, c.y + half)
     };
 
@@ -181,20 +237,24 @@ pub fn grid(cam: &Camera, size: DVec2, show: bool) -> Vec<Segment> {
     };
 
     if show {
-        for (along_r, lo, hi) in [(false, lo_r, hi_r), (true, lo_u, hi_u)] {
-            let first = (lo / step).ceil() as i64;
-            let last = (hi / step).floor() as i64;
-            if last - first > 4000 {
-                continue;
-            }
-            for i in first..=last {
-                if i == 0 {
-                    continue; // axis drawn below
+        for (k, (spacing, alpha, majorness)) in levels.iter().enumerate() {
+            let coarser_drawn = k + 1 < levels.len();
+            let m = *majorness;
+            let mut color: [f32; 4] = std::array::from_fn(|c| theme::GRID_MINOR[c] * (1.0 - m) + theme::GRID_MAJOR[c] * m);
+            color[3] = *alpha;
+            for (along_r, lo, hi) in [(false, lo_r, hi_r), (true, lo_u, hi_u)] {
+                let first = (lo / spacing).ceil() as i64;
+                let last = (hi / spacing).floor() as i64;
+                if last - first > 4000 {
+                    continue;
                 }
-                let v = i as f64 * step;
-                let is_major = i % 10 == 0;
-                let (color, width) = if is_major { (theme::GRID_MAJOR, 1.0) } else { (theme::GRID_MINOR, 1.0) };
-                line(&mut out, along_r, v, color, width);
+                for i in first..=last {
+                    // Axis drawn below; every 10th line belongs to the next tier.
+                    if i == 0 || (coarser_drawn && i % 10 == 0) {
+                        continue;
+                    }
+                    line(&mut out, along_r, i as f64 * spacing, color, 1.0);
+                }
             }
         }
     }
@@ -216,4 +276,45 @@ pub fn grid(cam: &Camera, size: DVec2, show: bool) -> Vec<Segment> {
     line(&mut out, true, 0.0, soften(axis_color(ax_r)), 1.25);
     line(&mut out, false, 0.0, soften(axis_color(ax_u)), 1.25);
     out
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+    use crate::camera::ViewKind;
+
+    #[test]
+    fn fixed_grid_keeps_its_spacing_when_zoomed_out() {
+        let size = DVec2::new(800.0, 600.0);
+        let spec = GridSpec::default();
+        let mut cam = Camera::new(ViewKind::Top);
+        cam.scale = 0.05; // 20 px per mm: 1 mm lines fully visible
+        assert_eq!(grid_levels(&cam, size, spec)[0], (1.0, 1.0, 0.0));
+        assert_eq!(grid_levels(&cam, size, spec)[1].2, 1.0, "10 mm lines are majors up close");
+        assert_eq!(grid_step(&cam, size, spec), 1.0);
+        cam.scale = 0.5; // 2 px per mm: 1 mm lines gone, 10 mm fully visible
+        let lv = grid_levels(&cam, size, spec);
+        assert_eq!(lv[0].0, 10.0);
+        assert!(lv[0].2 < 0.01, "10 mm lines become the light tier");
+        assert_eq!(lv[1], (100.0, 1.0, 1.0), "100 mm lines become the majors");
+        assert_eq!(grid_step(&cam, size, spec), 1.0, "snap stays 1 mm");
+        let adaptive = GridSpec { adaptive: true, ..spec };
+        cam.scale = 1.0;
+        assert_eq!(grid_step(&cam, size, adaptive), 10.0);
+    }
+
+    #[test]
+    fn scale_bar_picks_round_lengths() {
+        let size = DVec2::new(800.0, 600.0);
+        let mut cam = Camera::new(ViewKind::Top);
+        cam.scale = 0.1;
+        let (len, px) = scale_bar(&cam, size);
+        assert_eq!(len, 10.0);
+        assert!((px - 100.0).abs() < 1e-9);
+        cam.scale = 0.37;
+        let (len, _) = scale_bar(&cam, size);
+        assert!([20.0, 50.0].contains(&len), "{len}");
+        assert_eq!(format_mm(0.5), "0.5 mm");
+        assert_eq!(format_mm(10.0), "10 mm");
+    }
 }
