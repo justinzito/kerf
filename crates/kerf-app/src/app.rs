@@ -441,7 +441,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Arc | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude);
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude);
                 if let (true, Some(outcome)) = (one_shot, outcome) {
                     match outcome {
                         Outcome::Created(id) => self.selection = [id].into(),
@@ -910,7 +910,7 @@ impl KerfApp {
             };
             tool_btn(self, ui, Tool::Select);
             widgets::hdivider(ui);
-            for t in [Tool::Polyline, Tool::Arc, Tool::Circle, Tool::Rectangle, Tool::Curve] {
+            for t in [Tool::Polyline, Tool::Curve, Tool::Rectangle, Tool::Circle] {
                 tool_btn(self, ui, t);
             }
             widgets::hdivider(ui);

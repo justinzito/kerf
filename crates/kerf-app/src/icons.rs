@@ -17,7 +17,6 @@ pub enum Icon {
     Search,
     Select,
     Polyline,
-    Arc,
     Circle,
     Rectangle,
     Curve,
@@ -62,11 +61,23 @@ fn prims(icon: Icon) -> &'static [Prim] {
         ],
         Icon::Search => &[Circle(11.0, 11.0, 7.0, false), Path("M20 20l-4-4", false)],
         Icon::Select => &[Path("M6 4l12 7-5.5 1.5L10 18z", false)],
-        Icon::Polyline => &[Path("M4 18L9 8l6 6 5-9", false)],
-        Icon::Arc => &[Path("M4 17a8 8 0 0 1 16 0", false)],
+        // Polyline with square control points at its vertices.
+        Icon::Polyline => &[
+            Path("M4 18L9 8l6 6 5-9", false),
+            Rect(2.6, 16.6, 2.8, 2.8),
+            Rect(7.6, 6.6, 2.8, 2.8),
+            Rect(13.6, 12.6, 2.8, 2.8),
+            Rect(18.6, 3.6, 2.8, 2.8),
+        ],
         Icon::Circle => &[Circle(12.0, 12.0, 7.5, false)],
         Icon::Rectangle => &[Rect(4.0, 6.0, 16.0, 12.0)],
-        Icon::Curve => &[Path("M4 17c3-10 6 2 9-6s5-4 7-5", false)],
+        // A gentle S through three square control points.
+        Icon::Curve => &[
+            Path("M4 18C8 18 9.5 15.5 12 12S16 6 20 6", false),
+            Rect(2.6, 16.6, 2.8, 2.8),
+            Rect(10.6, 10.6, 2.8, 2.8),
+            Rect(18.6, 4.6, 2.8, 2.8),
+        ],
         Icon::Extrude => &[Path("M12 3l8 4.5v9L12 21l-8-4.5v-9z", false), Path("M4 7.5l8 4.5 8-4.5M12 12v9", false)],
         Icon::Revolve => &[Path("M12 3v18", true), Path("M8 6c-3 2-3 10 0 12M16 6c3 2 3 10 0 12", false)],
         Icon::Union => &[Path("M12 7.6a5.5 5.5 0 1 0 0 8.8a5.5 5.5 0 1 0 0-8.8z", false)],
@@ -86,8 +97,14 @@ fn prims(icon: Icon) -> &'static [Prim] {
             Circle(6.0, 18.0, 3.0, false),
             Path("M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12", false),
         ],
-        Icon::Join => &[Path("M3 17c3-1 5-4 9-5", false), Path("M12 12c4-1 6-4 9-5", false), Circle(12.0, 12.0, 1.8, false)],
-        Icon::Explode => &[Path("M3 18l5-6M10.5 10l3.5-2.5M16.5 7.5l4.5 1", false), Circle(9.2, 11.0, 0.9, false), Circle(15.2, 7.6, 0.9, false)],
+        // Two puzzle pieces locked together: one outline, and a seam whose
+        // tab from the left piece sits in the right piece's socket.
+        Icon::Join => &[Path("M2 6H22V18H2Z", false), Path("M12 6V9.5a2.5 2.5 0 0 1 0 5V18", false)],
+        // Starburst: rays flying out from an empty center.
+        Icon::Explode => &[Path(
+            "M12 2v5M12 17v5M2 12h5M17 12h5M4.9 4.9l3.5 3.5M15.6 15.6l3.5 3.5M4.9 19.1l3.5-3.5M15.6 8.4l3.5-3.5",
+            false,
+        )],
         Icon::Pencil => &[Path("M4 20l1-4L16 5l3 3L8 19z", false), Path("M14 7l3 3", false)],
         Icon::Eraser => &[Path("M9 20h11", false), Path("M4.5 15.5L14 6l4.5 4.5L9 20H8z", false), Path("M9.5 10.5l4.5 4.5", false)],
         Icon::Maximize => &[Path("M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7", false)],
@@ -96,11 +113,19 @@ fn prims(icon: Icon) -> &'static [Prim] {
     }
 }
 
+/// Icons with control-point squares read better with a lighter line.
+fn weight(icon: Icon) -> f32 {
+    match icon {
+        Icon::Polyline | Icon::Curve => 0.7,
+        _ => 1.0,
+    }
+}
+
 /// Paint `icon` into `rect` (square), stroke width in 24-unit icon space.
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, stroke_width: f32) {
     let s = rect.width() / 24.0;
     let map = |p: Pos2| rect.min + vec2(p.x * s, p.y * s);
-    let stroke = Stroke::new(stroke_width * s, color);
+    let stroke = Stroke::new(stroke_width * weight(icon) * s, color);
     for prim in prims(icon) {
         let (polys, dashed): (Vec<(Vec<Pos2>, bool)>, bool) = match *prim {
             Path(d, dashed) => (parse_path(d), dashed),

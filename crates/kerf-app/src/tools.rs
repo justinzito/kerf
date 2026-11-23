@@ -12,7 +12,6 @@ use kerf_core::{Document, ObjectId, ObjectKind};
 pub enum Tool {
     Select,
     Polyline,
-    Arc,
     Circle,
     Rectangle,
     Curve,
@@ -22,13 +21,12 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [
+    pub const ALL: [Tool; 8] = [
         Tool::Select,
         Tool::Polyline,
-        Tool::Arc,
-        Tool::Circle,
-        Tool::Rectangle,
         Tool::Curve,
+        Tool::Rectangle,
+        Tool::Circle,
         Tool::Trim,
         Tool::Extrude,
         Tool::Annotate,
@@ -43,10 +41,9 @@ impl Tool {
         match self {
             Tool::Select => "Select",
             Tool::Polyline => "Polyline",
-            Tool::Arc => "Arc",
             Tool::Circle => "Circle",
             Tool::Rectangle => "Rectangle",
-            Tool::Curve => "Curve",
+            Tool::Curve => "Bezier",
             Tool::Trim => "Trim",
             Tool::Extrude => "Extrude",
             Tool::Annotate => "Annotate",
@@ -57,7 +54,6 @@ impl Tool {
         match self {
             Tool::Select => Icon::Select,
             Tool::Polyline => Icon::Polyline,
-            Tool::Arc => Icon::Arc,
             Tool::Circle => Icon::Circle,
             Tool::Rectangle => Icon::Rectangle,
             Tool::Curve => Icon::Curve,
@@ -71,7 +67,6 @@ impl Tool {
         Some(match self {
             Tool::Select => 'V',
             Tool::Polyline => 'P',
-            Tool::Arc => 'A',
             Tool::Circle => 'C',
             Tool::Rectangle => 'R',
             Tool::Curve => 'B',
@@ -188,7 +183,6 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Pick next point, or type a length (or x,y) and click",
             _ => "Pick next point or type a length (Shift locks 45°), click the start to close, Enter to finish",
         },
-        Tool::Arc => ["Pick start point", "Pick end point", "Pick a point on the arc"][n.min(2)],
         Tool::Circle => ["Pick center", "Pick radius, or type it"][n.min(1)],
         Tool::Rectangle => ["Pick first corner", "Pick opposite corner, or type width,height and click"][n.min(1)],
         Tool::Curve => match d.nodes.len() {
@@ -234,18 +228,6 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
                 return Step::Continue;
             }
             d.points.push(p);
-        }
-        Tool::Arc => {
-            d.points.push(p);
-            if d.points.len() == 3 {
-                // Picked as start, end, through; stored as start, through, end.
-                let (s, e, m) = (d.points[0], d.points[1], d.points[2]);
-                if arc_frame(s, m, e).is_none() {
-                    d.points.pop();
-                    return Step::Invalid("Arc points are in a line".into());
-                }
-                return Step::Done(Command::AddCurve(Curve::Arc { start: s, mid: m, end: e }));
-            }
         }
         Tool::Circle => {
             d.points.push(p);
@@ -542,14 +524,6 @@ pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> 
             }
             out.push(vec![pts[0], c]);
         }
-        Tool::Arc => match pts.len() {
-            1 => out.push(vec![pts[0], c]),
-            2 => match arc_frame(pts[0], c, pts[1]) {
-                Some(_) => out.push(Curve::Arc { start: pts[0], mid: c, end: pts[1] }.sample(0.01)),
-                None => out.push(vec![pts[0], pts[1]]),
-            },
-            _ => {}
-        },
         _ => {}
     }
     out
