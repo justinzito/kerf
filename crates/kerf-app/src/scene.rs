@@ -38,20 +38,45 @@ fn f3(v: DVec3) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
 }
 
+/// An edit in progress, drawn without touching the document or the kernel.
+#[derive(Clone, Debug, Default)]
+pub struct Preview {
+    /// Objects being dragged and how far.
+    pub offset: Option<(BTreeSet<ObjectId>, DVec3)>,
+    /// A curve whose control point is being dragged, as it would become.
+    pub replace: Option<(ObjectId, kerf_core::Curve)>,
+}
+
+impl Preview {
+    pub fn offset_of(&self, id: ObjectId) -> DVec3 {
+        match &self.offset {
+            Some((ids, d)) if ids.contains(&id) => *d,
+            _ => DVec3::ZERO,
+        }
+    }
+}
+
 pub fn build(
     doc: &Document,
     cache: &mut TessCache,
     selection: &BTreeSet<ObjectId>,
     hover: Option<ObjectId>,
+    preview: &Preview,
 ) -> (SceneData, Vec<String>) {
     let mut s = SceneData::default();
     let mut errors = Vec::new();
     for obj in &doc.objects {
         let selected = selection.contains(&obj.id);
         let hovered = hover == Some(obj.id) && !selected;
+        let off = preview.offset_of(obj.id);
+        let shift = |p: &[f32; 3]| [p[0] + off.x as f32, p[1] + off.y as f32, p[2] + off.z as f32];
         match &obj.kind {
             ObjectKind::Curve { curve } => {
-                let pts: Vec<[f32; 3]> = curve.sample(CURVE_TOL).into_iter().map(f3).collect();
+                let curve = match &preview.replace {
+                    Some((id, c)) if *id == obj.id => c,
+                    _ => curve,
+                };
+                let pts: Vec<[f32; 3]> = curve.sample(CURVE_TOL).into_iter().map(|p| shift(&f3(p))).collect();
                 let (color, width) = if selected {
                     (theme::SELECTED, 1.125)
                 } else if hovered {
@@ -65,7 +90,7 @@ pub fn build(
                 Some(Ok(t)) => {
                     let base = s.vertices.len() as u32;
                     s.vertices.extend(
-                        t.positions.iter().zip(&t.normals).map(|(p, n)| MeshVertex { pos: *p, normal: *n }),
+                        t.positions.iter().zip(&t.normals).map(|(p, n)| MeshVertex { pos: shift(p), normal: *n }),
                     );
                     s.indices.extend(t.indices.iter().map(|i| i + base));
                     let (color, width) = if selected {
@@ -76,7 +101,8 @@ pub fn build(
                         (theme::EDGE, 0.625)
                     };
                     for e in &t.edges {
-                        polyline(&mut s.lines, e, color, width);
+                        let e: Vec<[f32; 3]> = e.iter().map(shift).collect();
+                        polyline(&mut s.lines, &e, color, width);
                     }
                 }
                 Some(Err(e)) => errors.push(format!("{}: {e}", obj.name)),

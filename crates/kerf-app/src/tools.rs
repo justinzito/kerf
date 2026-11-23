@@ -583,6 +583,7 @@ pub fn snap(
     grid_step: f64,
     last: Option<DVec3>,
     extra: &[DVec3],
+    plane_origin: DVec3,
 ) -> Option<SnapResult> {
     const RADIUS: f64 = 10.0;
     if s.osnap {
@@ -603,7 +604,7 @@ pub fn snap(
         }
     }
 
-    let mut p = cam.plane_point(px, size)?;
+    let mut p = cam.plane_point_at(px, size, plane_origin)?;
     let view = cam.kind;
     let (r, u) = view.plane_axes();
     let mut kind = None;

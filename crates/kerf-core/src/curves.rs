@@ -92,6 +92,15 @@ impl Seg {
         }
     }
 
+    pub fn translated(&self, d: DVec3) -> Seg {
+        match *self {
+            Seg::Line { a, b } => Seg::Line { a: a + d, b: b + d },
+            Seg::Arc { start, mid, end } => Seg::Arc { start: start + d, mid: mid + d, end: end + d },
+            Seg::Cubic { c } => Seg::Cubic { c: c.map(|p| p + d) },
+            Seg::Circle { center, normal, radius } => Seg::Circle { center: center + d, normal, radius },
+        }
+    }
+
     pub fn reversed(&self) -> Seg {
         match *self {
             Seg::Line { a, b } => Seg::Line { a: b, b: a },
@@ -538,6 +547,207 @@ pub fn explode(curve: &Curve) -> Option<Vec<Curve>> {
     (segs.len() > 1).then(|| segs.into_iter().filter_map(|s| from_segments(vec![s])).collect())
 }
 
+/// An editable point on a curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Grip {
+    pub pos: DVec3,
+    /// Bezier handles carry the anchor they hang off (drawn as a stalk).
+    pub anchor: Option<DVec3>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GripRef {
+    LineA,
+    LineB,
+    ArcStart,
+    ArcMid,
+    ArcEnd,
+    CircleCenter,
+    CircleRadius,
+    PolyPoint(usize),
+    BezAnchor(usize),
+    BezIn(usize),
+    BezOut(usize),
+    /// Start of segment i (shared with the end of the previous one).
+    Joint(usize),
+    /// End of the last segment of an open polycurve.
+    LastEnd,
+    ArcMidOf(usize),
+    CubicHandle(usize, usize),
+}
+
+fn grip_refs(curve: &Curve) -> Vec<(GripRef, Grip)> {
+    let pt = |r: GripRef, pos: DVec3| (r, Grip { pos, anchor: None });
+    match curve {
+        Curve::Line { a, b } => vec![pt(GripRef::LineA, *a), pt(GripRef::LineB, *b)],
+        Curve::Arc { start, mid, end } => {
+            vec![pt(GripRef::ArcStart, *start), pt(GripRef::ArcMid, *mid), pt(GripRef::ArcEnd, *end)]
+        }
+        Curve::Circle { center, normal, radius } => {
+            let (u, _) = basis(*normal);
+            vec![pt(GripRef::CircleCenter, *center), pt(GripRef::CircleRadius, *center + u * *radius)]
+        }
+        Curve::Polyline { points, .. } => points.iter().enumerate().map(|(i, p)| pt(GripRef::PolyPoint(i), *p)).collect(),
+        Curve::Bezier { nodes, .. } => {
+            let mut v = Vec::new();
+            for (i, n) in nodes.iter().enumerate() {
+                v.push(pt(GripRef::BezAnchor(i), n.p));
+                if n.h_in.distance(n.p) > 1e-9 {
+                    v.push((GripRef::BezIn(i), Grip { pos: n.h_in, anchor: Some(n.p) }));
+                }
+                if n.h_out.distance(n.p) > 1e-9 {
+                    v.push((GripRef::BezOut(i), Grip { pos: n.h_out, anchor: Some(n.p) }));
+                }
+            }
+            v
+        }
+        Curve::PolyCurve { segs } => {
+            let mut v = Vec::new();
+            for (i, s) in segs.iter().enumerate() {
+                v.push(pt(GripRef::Joint(i), s.start()));
+                match *s {
+                    Seg::Arc { mid, .. } => v.push(pt(GripRef::ArcMidOf(i), mid)),
+                    Seg::Cubic { c } => {
+                        v.push((GripRef::CubicHandle(i, 1), Grip { pos: c[1], anchor: Some(c[0]) }));
+                        v.push((GripRef::CubicHandle(i, 2), Grip { pos: c[2], anchor: Some(c[3]) }));
+                    }
+                    _ => {}
+                }
+            }
+            if !is_closed(segs) {
+                if let Some(last) = segs.last() {
+                    v.push(pt(GripRef::LastEnd, last.end()));
+                }
+            }
+            v
+        }
+    }
+}
+
+/// Points of a curve that can be dragged, in a stable order (indexes are
+/// what `move_grip` and the `grip` command take).
+pub fn grips(curve: &Curve) -> Vec<Grip> {
+    grip_refs(curve).into_iter().map(|(_, g)| g).collect()
+}
+
+fn set_start(s: &mut Seg, p: DVec3) {
+    match s {
+        Seg::Line { a, .. } => *a = p,
+        Seg::Arc { start, .. } => *start = p,
+        Seg::Cubic { c } => {
+            let d = p - c[0];
+            c[0] = p;
+            c[1] += d;
+        }
+        Seg::Circle { .. } => {}
+    }
+}
+
+fn set_end(s: &mut Seg, p: DVec3) {
+    match s {
+        Seg::Line { b, .. } => *b = p,
+        Seg::Arc { end, .. } => *end = p,
+        Seg::Cubic { c } => {
+            let d = p - c[3];
+            c[3] = p;
+            c[2] += d;
+        }
+        Seg::Circle { .. } => {}
+    }
+}
+
+/// Keep a smooth Bezier point smooth: when one handle moves, swing the
+/// other to stay opposite (same length as before).
+fn mirror_if_smooth(p: DVec3, moved_old: DVec3, moved_new: DVec3, other: DVec3) -> DVec3 {
+    let (a, b) = (moved_old - p, other - p);
+    if a.length() < 1e-9 || b.length() < 1e-9 {
+        return other;
+    }
+    let smooth = a.normalize().dot(b.normalize()) < -0.999;
+    let dir = moved_new - p;
+    if smooth && dir.length() > 1e-9 { p - dir.normalize() * b.length() } else { other }
+}
+
+/// The curve with grip `index` moved to `to`, or None if that would make it
+/// invalid (zero length, collinear arc, ...).
+pub fn move_grip(curve: &Curve, index: usize, to: DVec3) -> Option<Curve> {
+    let (r, _) = *grip_refs(curve).get(index)?;
+    let out = match (curve.clone(), r) {
+        (Curve::Line { b, .. }, GripRef::LineA) => Curve::Line { a: to, b },
+        (Curve::Line { a, .. }, GripRef::LineB) => Curve::Line { a, b: to },
+        (Curve::Arc { mid, end, .. }, GripRef::ArcStart) => Curve::Arc { start: to, mid, end },
+        (Curve::Arc { start, end, .. }, GripRef::ArcMid) => Curve::Arc { start, mid: to, end },
+        (Curve::Arc { start, mid, .. }, GripRef::ArcEnd) => Curve::Arc { start, mid, end: to },
+        (Curve::Circle { normal, radius, .. }, GripRef::CircleCenter) => Curve::Circle { center: to, normal, radius },
+        (Curve::Circle { center, normal, .. }, GripRef::CircleRadius) => {
+            let d = to - center;
+            let radius = (d - normal.normalize() * d.dot(normal.normalize())).length();
+            Curve::Circle { center, normal, radius }
+        }
+        (Curve::Polyline { mut points, closed }, GripRef::PolyPoint(i)) => {
+            points[i] = to;
+            Curve::Polyline { points, closed }
+        }
+        (Curve::Bezier { mut nodes, closed }, r @ (GripRef::BezAnchor(_) | GripRef::BezIn(_) | GripRef::BezOut(_))) => {
+            match r {
+                GripRef::BezAnchor(i) => {
+                    let d = to - nodes[i].p;
+                    let n = &mut nodes[i];
+                    (n.p, n.h_in, n.h_out) = (n.p + d, n.h_in + d, n.h_out + d);
+                }
+                GripRef::BezIn(i) => {
+                    let n = &mut nodes[i];
+                    n.h_out = mirror_if_smooth(n.p, n.h_in, to, n.h_out);
+                    n.h_in = to;
+                }
+                GripRef::BezOut(i) => {
+                    let n = &mut nodes[i];
+                    n.h_in = mirror_if_smooth(n.p, n.h_out, to, n.h_in);
+                    n.h_out = to;
+                }
+                _ => unreachable!(),
+            }
+            Curve::Bezier { nodes, closed }
+        }
+        (Curve::PolyCurve { mut segs }, r) => {
+            let closed = is_closed(&segs);
+            let n = segs.len();
+            match r {
+                GripRef::Joint(i) => {
+                    set_start(&mut segs[i], to);
+                    if i > 0 {
+                        set_end(&mut segs[i - 1], to);
+                    } else if closed {
+                        set_end(&mut segs[n - 1], to);
+                    }
+                }
+                GripRef::LastEnd => set_end(&mut segs[n - 1], to),
+                GripRef::ArcMidOf(i) => {
+                    if let Seg::Arc { mid, .. } = &mut segs[i] {
+                        *mid = to;
+                    }
+                }
+                GripRef::CubicHandle(i, k) => {
+                    if let Seg::Cubic { c } = &mut segs[i] {
+                        c[k] = to;
+                    }
+                }
+                _ => return None,
+            }
+            Curve::PolyCurve { segs }
+        }
+        _ => return None,
+    };
+    let ok = match &out {
+        Curve::Line { a, b } => a.distance(*b) > 1e-9,
+        Curve::Arc { start, mid, end } => arc_frame(*start, *mid, *end).is_some(),
+        Curve::Circle { radius, .. } => *radius > 1e-9,
+        Curve::PolyCurve { segs } => segs.iter().all(|s| !s.is_degenerate()),
+        _ => true,
+    };
+    ok.then_some(out)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CornerOp {
     /// Round the corner with an arc of this radius.
@@ -727,6 +937,49 @@ mod tests {
     #[test]
     fn oversized_fillet_is_refused() {
         assert!(modify_corner(&rect(), v(13.0, 7.0), CornerOp::Fillet(20.0)).is_err());
+    }
+
+    #[test]
+    fn grips_move_points_and_keep_bezier_smooth() {
+        let r = rect();
+        assert_eq!(grips(&r).len(), 4);
+        let moved = move_grip(&r, 1, v(15.0, 9.0)).unwrap();
+        let Curve::Polyline { points, .. } = &moved else { panic!() };
+        assert_eq!(points[1], v(15.0, 9.0));
+
+        let b = Curve::Bezier {
+            nodes: vec![
+                BezierNode { p: v(0.0, 0.0), h_in: v(-2.0, 0.0), h_out: v(2.0, 0.0) },
+                BezierNode::corner(v(10.0, 0.0)),
+            ],
+            closed: false,
+        };
+        let g = grips(&b);
+        assert_eq!(g.len(), 4, "anchor, in, out, anchor");
+        assert_eq!(g[2].anchor, Some(v(0.0, 0.0)));
+        // Pull the out handle up: the in handle swings to stay opposite.
+        let Curve::Bezier { nodes, .. } = move_grip(&b, 2, v(0.0, 3.0)).unwrap() else { panic!() };
+        assert!(nodes[0].h_in.distance(v(0.0, -2.0)) < 1e-9);
+        // Moving an anchor carries its handles.
+        let Curve::Bezier { nodes, .. } = move_grip(&b, 0, v(1.0, 1.0)).unwrap() else { panic!() };
+        assert_eq!(nodes[0].h_out, v(3.0, 1.0));
+    }
+
+    #[test]
+    fn polycurve_joint_moves_both_neighbours() {
+        let pc = modify_corner(&rect(), v(13.0, 7.0), CornerOp::Fillet(3.0)).unwrap();
+        let g = grips(&pc);
+        let first = g[0].pos;
+        let moved = move_grip(&pc, 0, first + v(-1.0, 0.0)).unwrap();
+        assert!(moved.is_closed(), "closing joint moves the last segment's end too");
+        assert!(move_grip(&Curve::Line { a: v(0.0, 0.0), b: v(1.0, 0.0) }, 1, v(0.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn circle_radius_grip() {
+        let c = Curve::Circle { center: v(0.0, 0.0), normal: DVec3::Z, radius: 5.0 };
+        let Curve::Circle { radius, .. } = move_grip(&c, 1, v(0.0, 8.0)).unwrap() else { panic!() };
+        assert!((radius - 8.0).abs() < 1e-9);
     }
 
     #[test]

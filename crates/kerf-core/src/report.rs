@@ -9,6 +9,11 @@ pub fn object_json(obj: &Object, bbox: Option<([f32; 3], [f32; 3])>) -> Value {
         ObjectKind::Curve { curve } => json!({
             "id": obj.id, "name": obj.name, "kind": "curve",
             "closed": curve.is_closed(), "curve": curve,
+            "grips": crate::curves::grips(curve)
+                .iter()
+                .enumerate()
+                .map(|(i, g)| json!({ "index": i, "pos": g.pos, "handle": g.anchor.is_some() }))
+                .collect::<Vec<_>>(),
         }),
         ObjectKind::Solid { recipe } => json!({
             "id": obj.id, "name": obj.name, "kind": "solid",

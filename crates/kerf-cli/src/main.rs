@@ -74,6 +74,7 @@ fn main() -> anyhow::Result<()> {
                 match outcome {
                     Outcome::Created(id) => println!("{line} -> created #{id}"),
                     Outcome::Deleted(ids) => println!("{line} -> deleted {ids:?}"),
+                    Outcome::Modified(ids) => println!("{line} -> modified {ids:?}"),
                     Outcome::Changed { created, deleted } => {
                         println!("{line} -> created {created:?}, removed {deleted:?}")
                     }
@@ -107,7 +108,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Commands => {
             println!(
                 "line x,y x,y\npolyline x,y x,y ... [close]\nrect x,y x,y\ncircle x,y r\narc start through end\nbezier x,y x,y>hx,hy ... [close]  (>out handle, <in handle; one mirrors)\n\
-                 trim <id> x,y   (removes the piece near x,y)\nfillet <id> radius x,y   chamfer <id> distance x,y   (corner nearest x,y)\njoin <id> <id> ...\nexplode <id> ...\n\
+                 trim <id> x,y   (removes the piece near x,y)\nmove <id> ... dx,dy   copy <id> ... dx,dy   grip <id> <index> x,y\nfillet <id> radius x,y   chamfer <id> distance x,y   (corner nearest x,y)\njoin <id> <id> ...\nexplode <id> ...\n\
                  extrude <id|last> distance\ndelete <id> ...\n\npoints: x,y (z=0) or x,y,z"
             );
         }

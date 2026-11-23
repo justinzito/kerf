@@ -135,6 +135,20 @@ impl Curve {
         }
     }
 
+    pub fn translated(&self, d: DVec3) -> Curve {
+        match self {
+            Curve::Line { a, b } => Curve::Line { a: *a + d, b: *b + d },
+            Curve::Arc { start, mid, end } => Curve::Arc { start: *start + d, mid: *mid + d, end: *end + d },
+            Curve::Circle { center, normal, radius } => Curve::Circle { center: *center + d, normal: *normal, radius: *radius },
+            Curve::Polyline { points, closed } => Curve::Polyline { points: points.iter().map(|p| *p + d).collect(), closed: *closed },
+            Curve::Bezier { nodes, closed } => Curve::Bezier {
+                nodes: nodes.iter().map(|n| BezierNode { p: n.p + d, h_in: n.h_in + d, h_out: n.h_out + d }).collect(),
+                closed: *closed,
+            },
+            Curve::PolyCurve { segs } => Curve::PolyCurve { segs: segs.iter().map(|s| s.translated(d)).collect() },
+        }
+    }
+
     /// Control/defining points, for snapping and selection grips.
     pub fn grips(&self) -> Vec<DVec3> {
         match self {

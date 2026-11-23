@@ -11,6 +11,9 @@
 //! trim 3 5,2            (cut curve 3 back to its crossings; removes the piece near 5,2)
 //! fillet 1 3 13,7       (round curve 1's corner nearest 13,7 with radius 3)
 //! chamfer 1 3 -14,7     (cut that corner back 3 along each side; 45° on a square corner)
+//! move 1 2 10,0         (move objects by dx,dy[,dz])
+//! copy 1 0,20           (duplicate objects with an offset)
+//! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
 //! extrude 3 20          (object id, or `last`)
@@ -32,6 +35,11 @@ pub enum Command {
     Join(Vec<ObjectId>),
     Explode(Vec<ObjectId>),
     Corner { id: ObjectId, near: DVec3, op: crate::curves::CornerOp },
+    Move { ids: Vec<ObjectId>, delta: DVec3 },
+    Copy { ids: Vec<ObjectId>, delta: DVec3 },
+    MoveGrip { id: ObjectId, index: usize, to: DVec3 },
+    /// Paste: add these objects as new ones.
+    AddObjects(Vec<ObjectKind>),
 }
 
 /// What a command did, for the status bar and CLI output.
@@ -41,9 +49,11 @@ pub enum Outcome {
     Deleted(Vec<ObjectId>),
     /// Objects replaced by others (trim, join, explode).
     Changed { created: Vec<ObjectId>, deleted: Vec<ObjectId> },
+    /// Objects edited in place (move, control points).
+    Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -117,6 +127,17 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             };
             Command::Corner { id: parse_id(args[0], doc)?, near: parse_point(args[2])?, op }
         }
+        "move" | "copy" => {
+            ensure!(args.len() >= 2, "{name} needs objects and an offset: {name} <id> ... dx,dy");
+            let delta = parse_point(args[args.len() - 1])?;
+            let ids = args[..args.len() - 1].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            if name == "move" { Command::Move { ids, delta } } else { Command::Copy { ids, delta } }
+        }
+        "grip" => {
+            ensure!(args.len() == 3, "grip needs a curve, a control point index and a target: grip <id> <index> x,y");
+            let index = args[1].parse().context("control point index must be a whole number")?;
+            Command::MoveGrip { id: parse_id(args[0], doc)?, index, to: parse_point(args[2])? }
+        }
         "join" => {
             ensure!(args.len() >= 2, "join needs at least two curves: join <id> <id> ...");
             Command::Join(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
@@ -159,6 +180,43 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             doc.remove(id);
             let created = vec![add_curve(doc, changed)];
             Ok(Outcome::Changed { created, deleted: vec![id] })
+        }
+        Command::Move { ids, delta } => {
+            for id in &ids {
+                ensure!(doc.get(*id).is_some(), "no object {id}");
+            }
+            for id in &ids {
+                let obj = doc.get_mut(*id).unwrap();
+                obj.kind = obj.kind.translated(delta);
+            }
+            Ok(Outcome::Modified(ids))
+        }
+        Command::Copy { ids, delta } => {
+            let kinds = ids
+                .iter()
+                .map(|id| doc.get(*id).map(|o| o.kind.translated(delta)).ok_or_else(|| anyhow!("no object {id}")))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            apply(Command::AddObjects(kinds), doc)
+        }
+        Command::AddObjects(kinds) => {
+            ensure!(!kinds.is_empty(), "nothing to add");
+            let created = kinds
+                .into_iter()
+                .map(|k| match k {
+                    ObjectKind::Curve { curve } => add_curve(doc, curve),
+                    solid => doc.add("Solid", solid),
+                })
+                .collect();
+            Ok(Outcome::Changed { created, deleted: vec![] })
+        }
+        Command::MoveGrip { id, index, to } => {
+            let curve = curve_of(doc, id)?;
+            let count = crate::curves::grips(curve).len();
+            ensure!(index < count, "curve {id} has control points 0..{}", count.saturating_sub(1));
+            let moved = crate::curves::move_grip(curve, index, to)
+                .ok_or_else(|| anyhow!("moving that point there would break the curve"))?;
+            doc.get_mut(id).unwrap().kind = ObjectKind::Curve { curve: moved };
+            Ok(Outcome::Modified(vec![id]))
         }
         Command::Join(ids) => {
             let curves = ids.iter().map(|id| curve_of(doc, *id).cloned()).collect::<anyhow::Result<Vec<_>>>()?;
@@ -318,6 +376,23 @@ mod tests {
         run(&mut d, "join 3 4").unwrap();
         let Outcome::Changed { created, .. } = run(&mut d, "explode last").unwrap() else { panic!() };
         assert_eq!(created.len(), 2);
+    }
+
+    #[test]
+    fn move_copy_grip_commands() {
+        let mut d = Document::new();
+        run(&mut d, "rect 0,0 10,5").unwrap();
+        run(&mut d, "extrude 1 3").unwrap();
+        run(&mut d, "circle 20,0 2").unwrap();
+        assert_eq!(run(&mut d, "move 2 3 0,10").unwrap(), Outcome::Modified(vec![2, 3]));
+        let ObjectKind::Curve { curve: Curve::Circle { center, .. } } = &d.get(3).unwrap().kind else { panic!() };
+        assert_eq!(*center, DVec3::new(20.0, 10.0, 0.0));
+        let Outcome::Changed { created, .. } = run(&mut d, "copy 3 5,0").unwrap() else { panic!() };
+        assert_eq!(created, vec![4]);
+        assert_eq!(run(&mut d, "grip 4 1 25,15").unwrap(), Outcome::Modified(vec![4]));
+        let ObjectKind::Curve { curve: Curve::Circle { radius, .. } } = &d.get(4).unwrap().kind else { panic!() };
+        assert!((*radius - 5.0).abs() < 1e-9);
+        assert!(run(&mut d, "grip 4 9 0,0").is_err());
     }
 
     #[test]

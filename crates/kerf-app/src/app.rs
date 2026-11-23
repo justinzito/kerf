@@ -5,7 +5,7 @@ use crate::camera::{Camera, ViewKind};
 use crate::live;
 use crate::icons::{self, Icon};
 use crate::render::{self, DisplayMode, PaneFrame, Renderer, Segment};
-use crate::scene::{self, TessCache};
+use crate::scene::{self, Preview, TessCache};
 use crate::theme;
 use crate::tools::{self, Draft, SnapKind, Snaps, Step, Tool};
 use crate::widgets::{self, IconButton, SegItem};
@@ -22,6 +22,23 @@ use std::time::{Duration, Instant, SystemTime};
 const SHOW_COMMAND_BAR: bool = false;
 /// Pencil 32 + shapes 92 + swatches 96 + eraser 32 + gaps.
 const ANNOTATION_BAR_WIDTH: f32 = 288.0;
+
+/// A left-drag in the Select tool.
+#[derive(Clone, Debug)]
+enum Drag {
+    /// Moving the selection on the view's plane through the grab point.
+    Move { pane: usize, ids: BTreeSet<ObjectId>, origin: DVec3, delta: DVec3 },
+    /// Dragging a curve's control point.
+    Grip { pane: usize, id: ObjectId, index: usize, start: DVec3, to: DVec3, original: kerf_core::Curve, current: kerf_core::Curve },
+}
+
+impl Drag {
+    fn pane(&self) -> usize {
+        match self {
+            Drag::Move { pane, .. } | Drag::Grip { pane, .. } => *pane,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -50,7 +67,11 @@ pub struct KerfApp {
     cache: TessCache,
     selection: BTreeSet<ObjectId>,
     hover: Option<ObjectId>,
-    scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>)>,
+    scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>, u64)>,
+    drag: Option<Drag>,
+    /// Objects copied with ⌘C/⌘X (also on the system clipboard as JSON).
+    clipboard: Vec<ObjectKind>,
+    clipboard_out: Option<String>,
 
     cameras: [Camera; 4],
     layout: Layout,
@@ -109,6 +130,9 @@ impl KerfApp {
             selection: BTreeSet::new(),
             hover: None,
             scene_key: None,
+            drag: None,
+            clipboard: Vec::new(),
+            clipboard_out: None,
             cameras: ViewKind::ALL.map(Camera::new),
             layout: Layout::Four,
             active: 3,
@@ -172,6 +196,10 @@ impl KerfApp {
             Command::Explode(_) => "Exploded",
             Command::Corner { op: kerf_core::curves::CornerOp::Fillet(_), .. } => "Rounded",
             Command::Corner { .. } => "Chamfered",
+            Command::Move { .. } => "Moved",
+            Command::MoveGrip { .. } => "Edited",
+            Command::Copy { .. } => "Copied",
+            Command::AddObjects(_) => "Pasted",
             _ => "Changed",
         };
         let before = self.doc.clone();
@@ -197,8 +225,17 @@ impl KerfApp {
                     let msg = match (verb, created.len()) {
                         ("Trimmed", 0) => "Trimmed: curve removed (no crossings)".to_string(),
                         ("Joined", n) => format!("Joined {} curves into {n}", deleted.len()),
+                        ("Pasted", n) => format!("Pasted {n} object(s) in place. Drag to move them."),
+                        ("Copied", n) => format!("Copied {n} object(s)"),
                         ("Exploded", n) => format!("Exploded into {n} curves"),
                         (v, n) => format!("{v}: {n} curve(s) left"),
+                    };
+                    self.say(msg, false);
+                }
+                if let Outcome::Modified(ids) = &outcome {
+                    let msg = match verb {
+                        "Edited" => "Moved control point".to_string(),
+                        v => format!("{v} {} object(s)", ids.len()),
                     };
                     self.say(msg, false);
                 }
@@ -468,9 +505,22 @@ impl KerfApp {
             if typing {
                 return;
             }
+            for e in &i.events {
+                match e {
+                    egui::Event::Copy => actions.push(Box::new(|s| s.copy_selection(false))),
+                    egui::Event::Cut => actions.push(Box::new(|s| s.copy_selection(true))),
+                    egui::Event::Paste(text) => {
+                        let text = text.clone();
+                        actions.push(Box::new(move |s| s.paste(&text)));
+                    }
+                    _ => {}
+                }
+            }
             if i.consume_key(Modifiers::NONE, Key::Escape) {
                 actions.push(Box::new(|s| {
-                    if !s.draft.is_empty() {
+                    if s.drag.is_some() {
+                        s.drag = None;
+                    } else if !s.draft.is_empty() {
                         s.cancel_draft();
                     } else if s.tool != Tool::Select {
                         s.tool = Tool::Select;
@@ -529,6 +579,9 @@ impl KerfApp {
         });
         for a in actions {
             a(self);
+        }
+        if let Some(text) = self.clipboard_out.take() {
+            ctx.copy_text(text);
         }
     }
 
@@ -848,9 +901,16 @@ impl KerfApp {
         }
 
         // Scene geometry is shared by every pane.
-        let key = (self.revision, self.selection.clone(), self.hover);
+        let preview = self.preview();
+        let preview_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{preview:?}").hash(&mut h);
+            h.finish()
+        };
+        let key = (self.revision, self.selection.clone(), self.hover, preview_key);
         if self.scene_key.as_ref() != Some(&key) {
-            let (data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover);
+            let (data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview);
             self.renderer.set_scene(&self.render_state.device, &data);
             if let Some(e) = errors.first() {
                 self.say(e.clone(), true);
@@ -896,6 +956,13 @@ impl KerfApp {
                 self.cameras[i].zoom_at(factor, px, size);
             }
         }
+        // Select tool: a drag that starts on a control point or an object edits it.
+        if self.tool == Tool::Select && resp.drag_started_by(egui::PointerButton::Primary) && self.drag.is_none() {
+            if let Some(origin) = ui.input(|inp| inp.pointer.press_origin()) {
+                let cam0 = self.cameras[i].clone();
+                self.drag = self.start_drag(i, &cam0, size, local(origin), shift);
+            }
+        }
         let delta = resp.drag_delta();
         let d = DVec2::new(delta.x as f64, delta.y as f64);
         let cam = &mut self.cameras[i];
@@ -906,6 +973,7 @@ impl KerfApp {
             cam.pan_pixels(d, size);
         } else if resp.dragged_by(egui::PointerButton::Primary)
             && !cam.is_ortho()
+            && self.drag.is_none()
             && !matches!(self.tool, Tool::Curve | Tool::Annotate)
         {
             if shift {
@@ -921,6 +989,14 @@ impl KerfApp {
         // --- cursor and snapping
         let cam = self.cameras[i].clone();
         let step = scene::grid_step(&cam, size);
+        if self.drag.as_ref().is_some_and(|dr| dr.pane() == i) {
+            if let (true, Some(pp)) = (resp.dragged_by(egui::PointerButton::Primary), pointer) {
+                self.update_drag(&cam, size, local(pp), step);
+            }
+            if resp.drag_stopped() {
+                self.finish_drag();
+            }
+        }
         let mut cursor_point = None;
         if hovered && !resp.dragged() {
             let px = local(pointer.unwrap());
@@ -937,6 +1013,7 @@ impl KerfApp {
                     step,
                     self.draft.last_point(),
                     &extra,
+                    DVec3::ZERO,
                 ) {
                     cursor_point = Some(s.point);
                     self.cursor = Some((i, s.point, s.kind));
@@ -1184,15 +1261,38 @@ impl KerfApp {
         let painter = ui.painter_at(rect);
         let to_screen = |p: DVec3| cam.project(p, size).map(|s| rect.min + vec2(s.x as f32, s.y as f32));
 
-        // Grips on selected curves.
+        // Control points on selected curves: squares for points, dots on
+        // stalks for Bezier handles. They follow live moves and edits.
+        let preview = self.preview();
+        let pointer_px = ui.input(|inp| inp.pointer.hover_pos());
         for id in &self.selection {
-            if let Some(ObjectKind::Curve { curve }) = self.doc.get(*id).map(|o| &o.kind) {
-                for g in curve.grips() {
-                    if let Some(s) = to_screen(g) {
-                        let r = Rect::from_center_size(s, vec2(7.0, 7.0));
-                        painter.rect(r, 0, Color32::WHITE, Stroke::new(1.5, theme::ACCENT), StrokeKind::Middle);
+            let Some(ObjectKind::Curve { curve }) = self.doc.get(*id).map(|o| &o.kind) else { continue };
+            let curve = match &preview.replace {
+                Some((rid, c)) if rid == id => c,
+                _ => curve,
+            };
+            let off = preview.offset_of(*id);
+            for g in kerf_core::curves::grips(curve) {
+                let Some(s) = to_screen(g.pos + off) else { continue };
+                let hot = pointer_px.is_some_and(|p| p.distance(s) < 8.0);
+                match g.anchor.and_then(|a| to_screen(a + off)) {
+                    Some(a) => {
+                        painter.line_segment([a, s], Stroke::new(1.0, theme::ACCENT));
+                        painter.circle_filled(s, if hot { 4.5 } else { 3.5 }, theme::ACCENT);
+                    }
+                    None => {
+                        let r = Rect::from_center_size(s, vec2(if hot { 9.0 } else { 7.0 }, if hot { 9.0 } else { 7.0 }));
+                        let fill = if hot { theme::ACCENT } else { Color32::WHITE };
+                        painter.rect(r, 0, fill, Stroke::new(1.5, theme::ACCENT), StrokeKind::Middle);
                     }
                 }
+            }
+        }
+        // How far a move has gone.
+        if let (Some(Drag::Move { pane, delta, .. }), Some(p)) = (&self.drag, pointer_px) {
+            if *pane == i && delta.length() > 1e-9 {
+                let (r, u) = cam.kind.plane_axes();
+                tag(&painter, p, &format!("{:.2}, {:.2}", delta.dot(r), delta.dot(u)));
             }
         }
         // Picked points of the current draft.
@@ -1480,6 +1580,19 @@ impl KerfApp {
     /// Apply commands from Claude (`kerf send`) as one undoable step.
     /// All or nothing: any failure restores the document.
     fn run_batch(&mut self, cmds: &[String]) -> Result<Vec<String>, String> {
+        match cmds {
+            [one] if one.trim() == "undo" => {
+                let ok = !self.undo.is_empty();
+                self.undo();
+                return if ok { Ok(vec!["undo -> ok".into()]) } else { Err("nothing to undo".into()) };
+            }
+            [one] if one.trim() == "redo" => {
+                let ok = !self.redo.is_empty();
+                self.redo();
+                return if ok { Ok(vec!["redo -> ok".into()]) } else { Err("nothing to redo".into()) };
+            }
+            _ => {}
+        }
         let before = self.doc.clone();
         let mut lines = Vec::new();
         for c in cmds {
@@ -1497,6 +1610,7 @@ impl KerfApp {
                     lines.push(match o {
                         Outcome::Created(id) => format!("{c} -> created #{id}"),
                         Outcome::Deleted(ids) => format!("{c} -> deleted {ids:?}"),
+                        Outcome::Modified(ids) => format!("{c} -> modified {ids:?}"),
                         Outcome::Changed { created, deleted } => format!("{c} -> created {created:?}, removed {deleted:?}"),
                     });
                 }
@@ -1581,6 +1695,120 @@ impl KerfApp {
             "panes": panes,
             "annotations": annotations,
         })
+    }
+
+    fn preview(&self) -> Preview {
+        match &self.drag {
+            Some(Drag::Move { ids, delta, .. }) => Preview { offset: Some((ids.clone(), *delta)), replace: None },
+            Some(Drag::Grip { id, current, .. }) => Preview { offset: None, replace: Some((*id, current.clone())) },
+            None => Preview::default(),
+        }
+    }
+
+    /// Control point under the cursor first, then an object (selecting it
+    /// if needed). Empty space starts nothing, so Perspective can orbit.
+    fn start_drag(&mut self, pane: usize, cam: &Camera, size: DVec2, px: DVec2, shift: bool) -> Option<Drag> {
+        for id in self.selection.clone() {
+            let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| o.kind.clone()) else { continue };
+            for (index, g) in kerf_core::curves::grips(&curve).into_iter().enumerate() {
+                if cam.project(g.pos, size).is_some_and(|s| s.distance(px) < 8.0) {
+                    return Some(Drag::Grip { pane, id, index, start: g.pos, to: g.pos, original: curve.clone(), current: curve });
+                }
+            }
+        }
+        let hit = tools::pick(cam, size, px, &self.doc, &mut self.cache)?;
+        if !self.selection.contains(&hit) {
+            if !shift {
+                self.selection.clear();
+            }
+            self.selection.insert(hit);
+        }
+        let origin = tools::surface_hit(cam, size, px, &self.doc, &mut self.cache)
+            .filter(|h| self.selection.contains(&h.0))
+            .map(|h| h.1)
+            .or_else(|| cam.plane_point(px, size))?;
+        Some(Drag::Move { pane, ids: self.selection.clone(), origin, delta: DVec3::ZERO })
+    }
+
+    fn update_drag(&mut self, cam: &Camera, size: DVec2, px: DVec2, step: f64) {
+        let (r, u) = cam.kind.plane_axes();
+        let snaps = self.snaps.clone();
+        match self.drag.as_mut() {
+            Some(Drag::Move { origin, delta, .. }) => {
+                let Some(p) = cam.plane_point_at(px, size, *origin) else { return };
+                let mut d = p - *origin;
+                let (mut dr, mut du) = (d.dot(r), d.dot(u));
+                if snaps.ortho {
+                    if dr.abs() >= du.abs() { du = 0.0 } else { dr = 0.0 }
+                }
+                if snaps.grid {
+                    dr = (dr / step).round() * step;
+                    du = (du / step).round() * step;
+                }
+                d = r * dr + u * du;
+                *delta = d;
+            }
+            Some(Drag::Grip { id, index, start, to, original, current, .. }) => {
+                let (id, index, start) = (*id, *index, *start);
+                // Snap to other objects' points, not this curve's own old ones.
+                let mut others = self.doc.clone();
+                others.remove(id);
+                let snapped = tools::snap(cam, size, px, &others, &mut self.cache, &snaps, step, Some(start), &[], start);
+                if let Some(sn) = snapped {
+                    if let Some(c) = kerf_core::curves::move_grip(original, index, sn.point) {
+                        *to = sn.point;
+                        *current = c;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn finish_drag(&mut self) {
+        match self.drag.take() {
+            Some(Drag::Move { ids, delta, .. }) if delta.length() > 1e-9 => {
+                self.run(Command::Move { ids: ids.into_iter().collect(), delta });
+            }
+            Some(Drag::Grip { id, index, start, to, .. }) if to.distance(start) > 1e-9 => {
+                self.run(Command::MoveGrip { id, index, to });
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_selection(&mut self, cut: bool) {
+        let kinds: Vec<ObjectKind> =
+            self.doc.objects.iter().filter(|o| self.selection.contains(&o.id)).map(|o| o.kind.clone()).collect();
+        if kinds.is_empty() {
+            return self.say("Nothing selected to copy", true);
+        }
+        let json = serde_json::json!({ "kerf_clipboard": 1, "objects": kinds });
+        self.clipboard_out = serde_json::to_string(&json).ok();
+        let n = kinds.len();
+        self.clipboard = kinds;
+        if cut {
+            self.delete_selection();
+            self.say(format!("Cut {n} object(s)"), false);
+        } else {
+            self.say(format!("Copied {n} object(s)"), false);
+        }
+    }
+
+    /// Paste from the system clipboard if it holds Kerf objects, else from
+    /// the last copy in this session. Lands in place, selected.
+    fn paste(&mut self, text: &str) {
+        let from_system = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .filter(|v| v["kerf_clipboard"].is_number())
+            .and_then(|v| serde_json::from_value::<Vec<ObjectKind>>(v["objects"].clone()).ok());
+        let kinds = from_system.unwrap_or_else(|| self.clipboard.clone());
+        if kinds.is_empty() {
+            return self.say("Nothing to paste", true);
+        }
+        if let Some(Outcome::Changed { created, .. }) = self.run(Command::AddObjects(kinds)) {
+            self.selection = created.into_iter().collect();
+        }
     }
 
     fn toggle_max(&mut self, i: usize) {

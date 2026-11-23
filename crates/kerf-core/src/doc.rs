@@ -21,7 +21,7 @@ pub struct Object {
     pub kind: ObjectKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObjectKind {
     Curve { curve: Curve },
@@ -31,10 +31,29 @@ pub enum ObjectKind {
 /// How a solid was built. The kernel rebuilds B-rep from this on load, so the
 /// file stays small and readable. Kerf is direct-modeling: once a solid is
 /// made its inputs are gone from the document; the recipe is just storage.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SolidRecipe {
     Extrude { profile: Curve, direction: DVec3 },
+}
+
+impl ObjectKind {
+    pub fn translated(&self, d: DVec3) -> ObjectKind {
+        match self {
+            ObjectKind::Curve { curve } => ObjectKind::Curve { curve: curve.translated(d) },
+            ObjectKind::Solid { recipe } => ObjectKind::Solid { recipe: recipe.translated(d) },
+        }
+    }
+}
+
+impl SolidRecipe {
+    pub fn translated(&self, d: DVec3) -> SolidRecipe {
+        match self {
+            SolidRecipe::Extrude { profile, direction } => {
+                SolidRecipe::Extrude { profile: profile.translated(d), direction: *direction }
+            }
+        }
+    }
 }
 
 pub const FILE_VERSION: u32 = 1;
@@ -53,6 +72,10 @@ impl Document {
 
     pub fn get(&self, id: ObjectId) -> Option<&Object> {
         self.objects.iter().find(|o| o.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut Object> {
+        self.objects.iter_mut().find(|o| o.id == id)
     }
 
     pub fn remove(&mut self, id: ObjectId) -> Option<Object> {
