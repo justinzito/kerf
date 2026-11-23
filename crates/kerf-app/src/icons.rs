@@ -32,6 +32,7 @@ pub enum Icon {
     Pencil,
     Eraser,
     Squiggle,
+    Rotate,
     PrimBox,
     PrimCylinder,
     PrimSphere,
@@ -113,6 +114,12 @@ fn prims(icon: Icon) -> &'static [Prim] {
         Icon::Pencil => &[Path("M4 20l1-4L16 5l3 3L8 19z", false), Path("M14 7l3 3", false)],
         Icon::Eraser => &[Path("M9 20h11", false), Path("M4.5 15.5L14 6l4.5 4.5L9 20H8z", false), Path("M9.5 10.5l4.5 4.5", false)],
         Icon::Squiggle => &[Path("M3 13c1.5-3 3-3 4.5 0s3 3 4.5 0 3-3 4.5 0 2.5 2.5 4.5 0", false)],
+        // Circular arrow around a center dot.
+        Icon::Rotate => &[
+            Path("M20 12a8 8 0 1 1-2.34-5.66", false),
+            Path("M20 4v4.5h-4.5", false),
+            Circle(12.0, 12.0, 1.2, false),
+        ],
         Icon::PrimBox => &[Path("M4 9l4-4h12v11l-4 4H4z", false), Path("M4 9h12v11M16 9l4-4", false)],
         Icon::PrimSphere => &[
             Circle(12.0, 12.0, 8.0, false),

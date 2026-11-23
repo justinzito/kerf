@@ -45,9 +45,18 @@ pub struct Preview {
     pub offset: Option<(BTreeSet<ObjectId>, DVec3)>,
     /// A curve whose control point is being dragged, as it would become.
     pub replace: Option<(ObjectId, kerf_core::Curve)>,
+    /// Objects being rotated (or otherwise transformed) and how.
+    pub xform: Option<(BTreeSet<ObjectId>, kerf_core::xform::Xform)>,
 }
 
 impl Preview {
+    pub fn xform_of(&self, id: ObjectId) -> Option<kerf_core::xform::Xform> {
+        match &self.xform {
+            Some((ids, x)) if ids.contains(&id) => Some(*x),
+            _ => None,
+        }
+    }
+
     pub fn offset_of(&self, id: ObjectId) -> DVec3 {
         match &self.offset {
             Some((ids, d)) if ids.contains(&id) => *d,
@@ -76,6 +85,14 @@ pub fn build(
                     Some((id, c)) if *id == obj.id => c,
                     _ => curve,
                 };
+                let transformed;
+                let curve = match preview.xform_of(obj.id) {
+                    Some(x) => {
+                        transformed = curve.transformed(&x);
+                        &transformed
+                    }
+                    None => curve,
+                };
                 let pts: Vec<[f32; 3]> = curve.sample(CURVE_TOL).into_iter().map(|p| shift(&f3(p))).collect();
                 let (color, width) = if selected {
                     (theme::SELECTED, 1.5)
@@ -88,6 +105,14 @@ pub fn build(
             }
             ObjectKind::Solid { .. } => match cache.get(obj) {
                 Some(Ok(t)) => {
+                    let transformed;
+                    let t = match preview.xform_of(obj.id) {
+                        Some(x) => {
+                            transformed = transform_tess(t, &x);
+                            &transformed
+                        }
+                        None => t,
+                    };
                     let base = s.vertices.len() as u32;
                     let tint = if selected {
                         theme::FACE_SELECTED
@@ -120,6 +145,20 @@ pub fn build(
         }
     }
     (s, errors)
+}
+
+/// A tessellation moved by a transform, for live previews (no kernel work).
+fn transform_tess(t: &Tessellation, x: &kerf_core::xform::Xform) -> Tessellation {
+    let p = |v: &[f32; 3]| f3(x.point(DVec3::from(v.map(f64::from))));
+    let n = |v: &[f32; 3]| f3(x.vector(DVec3::from(v.map(f64::from))));
+    Tessellation {
+        positions: t.positions.iter().map(p).collect(),
+        normals: t.normals.iter().map(n).collect(),
+        indices: t.indices.clone(),
+        edges: t.edges.iter().map(|e| e.iter().map(p).collect()).collect(),
+        min: t.min,
+        max: t.max,
+    }
 }
 
 /// Triangles on curved faces (vertex normals differ). Flat faces have one

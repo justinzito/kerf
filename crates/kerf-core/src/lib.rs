@@ -9,6 +9,7 @@ pub mod geom;
 pub mod kernel;
 pub mod regions;
 pub mod report;
+pub mod xform;
 
 pub use command::{Command, Outcome};
 pub use doc::{Document, Object, ObjectId, ObjectKind, SolidRecipe};

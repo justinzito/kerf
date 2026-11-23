@@ -13,6 +13,8 @@
 //! chamfer 1 3 -14,7     (cut that corner back 3 along each side; 45° on a square corner)
 //! move 1 2 10,0         (move objects by dx,dy[,dz])
 //! copy 1 0,20           (duplicate objects with an offset)
+//! rotate 1 2 0,0 90     (objects, center, angle: degrees, or 1.5rad / pi/2;
+//!                        optional axis x|y|z, default z)
 //! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
@@ -45,6 +47,8 @@ pub enum Command {
     Move { ids: Vec<ObjectId>, delta: DVec3 },
     Copy { ids: Vec<ObjectId>, delta: DVec3 },
     MoveGrip { id: ObjectId, index: usize, to: DVec3 },
+    /// Rotate objects by `angle` radians about the line through `center` along `axis`.
+    Rotate { ids: Vec<ObjectId>, center: DVec3, axis: DVec3, angle: f64 },
     /// Paste: add these objects as new ones.
     AddObjects(Vec<ObjectKind>),
     /// A primitive solid.
@@ -62,7 +66,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -141,6 +145,20 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             let delta = parse_point(args[args.len() - 1])?;
             let ids = args[..args.len() - 1].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
             if name == "move" { Command::Move { ids, delta } } else { Command::Copy { ids, delta } }
+        }
+        "rotate" => {
+            let axis = match args.last().map(|a| a.to_ascii_lowercase()) {
+                Some(a) if a == "x" => Some(DVec3::X),
+                Some(a) if a == "y" => Some(DVec3::Y),
+                Some(a) if a == "z" => Some(DVec3::Z),
+                _ => None,
+            };
+            let args = if axis.is_some() { &args[..args.len() - 1] } else { &args[..] };
+            ensure!(args.len() >= 3, "rotate needs objects, a center and an angle: rotate <id> ... x,y 90");
+            let angle = crate::xform::parse_angle(args[args.len() - 1])?;
+            let center = parse_point(args[args.len() - 2])?;
+            let ids = args[..args.len() - 2].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            Command::Rotate { ids, center, axis: axis.unwrap_or(DVec3::Z), angle }
         }
         "grip" => {
             ensure!(args.len() == 3, "grip needs a curve, a control point index and a target: grip <id> <index> x,y");
@@ -283,6 +301,18 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 })
                 .collect();
             Ok(Outcome::Changed { created, deleted: vec![] })
+        }
+        Command::Rotate { ids, center, axis, angle } => {
+            ensure!(axis.length() > 1e-12, "rotation axis can't be zero");
+            for id in &ids {
+                ensure!(doc.get(*id).is_some(), "no object {id}");
+            }
+            let x = crate::xform::Xform::rotation(center, axis, angle);
+            for id in &ids {
+                let obj = doc.get_mut(*id).unwrap();
+                obj.kind = obj.kind.transformed(&x);
+            }
+            Ok(Outcome::Modified(ids))
         }
         Command::MoveGrip { id, index, to } => {
             let curve = curve_of(doc, id)?;
@@ -530,6 +560,23 @@ mod tests {
         assert_eq!(names, ["Box", "Cylinder", "Sphere", "Cone", "Truncated", "Torus"]);
         assert!(run(&mut d, "torus 0,0 2 3").is_err());
         assert!(run(&mut d, "sphere 0,0 -1").is_err());
+    }
+
+    #[test]
+    fn rotate_command() {
+        let mut d = Document::new();
+        run(&mut d, "rect 10,0 20,5").unwrap();
+        run(&mut d, "extrude 1 3").unwrap();
+        run(&mut d, "circle 15,0 1").unwrap();
+        assert_eq!(run(&mut d, "rotate 2 3 0,0 90").unwrap(), Outcome::Modified(vec![2, 3]));
+        let ObjectKind::Curve { curve: Curve::Circle { center, .. } } = &d.get(3).unwrap().kind else { panic!() };
+        assert!(center.distance(DVec3::new(0.0, 15.0, 0.0)) < 1e-9);
+        let ObjectKind::Solid { recipe } = &d.get(2).unwrap().kind else { panic!() };
+        let t = crate::kernel::tessellate_recipe(recipe).unwrap();
+        assert!((t.max[1] - 20.0).abs() < 1e-4 && (t.min[0] + 5.0).abs() < 1e-4, "{:?} {:?}", t.min, t.max);
+        run(&mut d, "rotate 3 0,0 pi/2 x").unwrap();
+        let ObjectKind::Curve { curve: Curve::Circle { center, normal, .. } } = &d.get(3).unwrap().kind else { panic!() };
+        assert!(center.distance(DVec3::new(0.0, 0.0, 15.0)) < 1e-9 && normal.distance(DVec3::NEG_Y) < 1e-9);
     }
 
     #[test]

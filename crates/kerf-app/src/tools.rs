@@ -21,10 +21,12 @@ pub enum Tool {
     Annotate,
     /// A 3D primitive; which one is the toolbar's current default.
     Primitive(Prim),
+    /// Rotate the selection around a point.
+    Rotate,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [
+    pub const ALL: [Tool; 10] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -34,6 +36,7 @@ impl Tool {
         Tool::Extrude,
         Tool::Annotate,
         Tool::Primitive(Prim::Box),
+        Tool::Rotate,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -52,6 +55,7 @@ impl Tool {
             Tool::Extrude => "Extrude",
             Tool::Annotate => "Annotate",
             Tool::Primitive(p) => p.name(),
+            Tool::Rotate => "Rotate",
         }
     }
 
@@ -66,6 +70,7 @@ impl Tool {
             Tool::Extrude => Icon::Extrude,
             Tool::Annotate => Icon::Pencil,
             Tool::Primitive(p) => p.icon(),
+            Tool::Rotate => Icon::Rotate,
         }
     }
 
@@ -80,6 +85,7 @@ impl Tool {
             Tool::Extrude => 'E',
             Tool::Annotate => 'N',
             Tool::Primitive(_) => 'G',
+            Tool::Rotate => 'O',
         })
     }
 }
@@ -133,6 +139,8 @@ pub struct Draft {
     /// height once a truncated cone has fixed it.
     pub height: f64,
     pub height_locked: Option<f64>,
+    /// Rotate tool: the live angle in radians (from the cursor or typed).
+    pub angle: f64,
 }
 
 impl Draft {
@@ -189,6 +197,11 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
     let n = d.points.len();
     match tool {
         Tool::Primitive(p) => p.prompt(d),
+        Tool::Rotate => match n {
+            0 => "Pick the center of rotation",
+            1 => "Pick a reference point (the starting direction)",
+            _ => "Move to rotate (Shift: 15° steps) or type an angle (degrees, or 1.5rad / pi/2), then click",
+        },
         Tool::Select => "Click to select, Shift adds. Drag a box to select what's fully inside (⌘-drag in Perspective). Drag objects to move, Shift keeps it on one axis.",
         Tool::Polyline => match n {
             0 => "Pick start point",
@@ -233,6 +246,23 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
     if let Tool::Primitive(prim) = tool {
         return prim.click(d, p, view);
     }
+    if tool == Tool::Rotate {
+        let view = *d.plane.get_or_insert(view);
+        return match d.points.len() {
+            0 => {
+                d.points.push(p);
+                Step::Continue
+            }
+            1 if p.distance(d.points[0]) < 1e-9 => Step::Invalid("Pick a point away from the center".into()),
+            1 => {
+                d.points.push(p);
+                Step::Continue
+            }
+            _ if d.angle.abs() < 1e-12 => Step::Invalid("Move to set an angle first".into()),
+            // ids are filled in from the selection by the app.
+            _ => Step::Done(Command::Rotate { ids: vec![], center: d.points[0], axis: view.plane_normal(), angle: d.angle }),
+        };
+    }
     let plane = *d.plane.get_or_insert(view);
     match tool {
         Tool::Polyline => {
@@ -273,7 +303,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate => {}
     }
     Step::Continue
 }
@@ -489,7 +519,33 @@ pub fn axis_distance(origin: DVec3, normal: DVec3, ray: (DVec3, DVec3)) -> Optio
 }
 
 /// Rubber-band preview polylines for the current draft.
+/// Signed angle (radians) from `reference` to `target` around `center`,
+/// counter-clockwise looking down `axis`.
+pub fn rotation_angle(center: DVec3, reference: DVec3, target: DVec3, axis: DVec3) -> f64 {
+    let n = axis.normalize();
+    let flat = |v: DVec3| v - n * v.dot(n);
+    let (a, b) = (flat(reference - center), flat(target - center));
+    if a.length() < 1e-12 || b.length() < 1e-12 {
+        return 0.0;
+    }
+    n.dot(a.cross(b)).atan2(a.dot(b))
+}
+
 pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> {
+    if tool == Tool::Rotate {
+        // Spokes from the center: reference, and where it's swung to.
+        let mut out = Vec::new();
+        if let Some(&c) = d.points.first() {
+            if let Some(&r) = d.points.get(1) {
+                out.push(vec![c, r]);
+                let x = kerf_core::xform::Xform::rotation(c, d.plane.unwrap_or(ViewKind::Top).plane_normal(), d.angle);
+                out.push(vec![c, x.point(r)]);
+            } else if let Some(q) = cursor {
+                out.push(vec![c, q]);
+            }
+        }
+        return out;
+    }
     if let Tool::Primitive(p) = tool {
         return match d.plane {
             Some(view) => crate::prims::preview(p, d, view, cursor),
@@ -1065,6 +1121,22 @@ mod pen_tests {
         assert_eq!(nodes.len(), 3);
         assert_eq!(nodes[0].h_out, v(0.0, -4.0));
         assert_eq!(nodes[0].h_in, v(0.0, 4.0));
+    }
+
+    #[test]
+    fn rotate_tool_steps() {
+        let mut d = Draft::default();
+        assert!(matches!(add_point(Tool::Rotate, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9), Step::Continue));
+        assert!(matches!(add_point(Tool::Rotate, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9), Step::Invalid(_)));
+        assert!(matches!(add_point(Tool::Rotate, &mut d, v(10.0, 0.0), ViewKind::Top, 1e-9), Step::Continue));
+        d.angle = rotation_angle(d.points[0], d.points[1], v(0.0, 5.0), DVec3::Z);
+        assert!((d.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "counter-clockwise is positive");
+        assert!(rotation_angle(v(0.0, 0.0), v(1.0, 0.0), v(0.0, -1.0), DVec3::Z) < 0.0);
+        let Step::Done(Command::Rotate { angle, axis, .. }) = add_point(Tool::Rotate, &mut d, v(0.0, 5.0), ViewKind::Top, 1e-9) else {
+            panic!()
+        };
+        assert_eq!(axis, DVec3::Z);
+        assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
     }
 
     #[test]

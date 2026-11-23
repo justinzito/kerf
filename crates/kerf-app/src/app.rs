@@ -238,6 +238,7 @@ impl KerfApp {
             Command::Corner { op: kerf_core::curves::CornerOp::Fillet(_), .. } => "Rounded",
             Command::Corner { .. } => "Chamfered",
             Command::Move { .. } => "Moved",
+            Command::Rotate { .. } => "Rotated",
             Command::MoveGrip { .. } => "Edited",
             Command::Copy { .. } => "Copied",
             Command::AddObjects(_) => "Pasted",
@@ -431,6 +432,10 @@ impl KerfApp {
     fn set_tool(&mut self, tool: Tool) {
         // The primitive tool always makes the toolbar's current primitive.
         let tool = if let Tool::Primitive(_) = tool { Tool::Primitive(self.prim) } else { tool };
+        if tool == Tool::Rotate && self.selection.is_empty() {
+            self.say("Select what to rotate first, then pick Rotate", true);
+            return;
+        }
         self.tool = tool;
         self.cancel_draft();
         if tool == Tool::Extrude {
@@ -467,6 +472,7 @@ impl KerfApp {
             Tool::Rectangle | Tool::Circle => !self.draft.points.is_empty(),
             Tool::Extrude => self.draft.extrude.is_some(),
             Tool::Primitive(_) => !self.draft.points.is_empty(),
+            Tool::Rotate => self.draft.points.len() == 2,
             _ => false,
         }
     }
@@ -484,6 +490,13 @@ impl KerfApp {
     }
 
     fn handle_step(&mut self, step: Step) {
+        // Rotate's command applies to the current selection.
+        let step = match step {
+            Step::Done(Command::Rotate { ids, center, axis, angle }) if ids.is_empty() => {
+                Step::Done(Command::Rotate { ids: self.selection.iter().copied().collect(), center, axis, angle })
+            }
+            s => s,
+        };
         match step {
             Step::Continue => {}
             Step::Done(cmd) => {
@@ -494,7 +507,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_));
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate);
                 if let (true, Some(outcome)) = (one_shot, outcome) {
                     match outcome {
                         Outcome::Created(id) => self.selection = [id].into(),
@@ -977,6 +990,8 @@ impl KerfApp {
                 self.explode_selection();
             }
             widgets::hdivider(ui);
+            tool_btn(self, ui, Tool::Rotate);
+            widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Extrude);
             later(ui, Icon::Revolve, "Revolve (coming later)");
             widgets::hdivider(ui);
@@ -1208,6 +1223,22 @@ impl KerfApp {
                 ) {
                     cursor_point = Some(s.point);
                     self.cursor = Some((i, s.point, s.kind));
+                }
+                if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
+                    let axis = self.draft.plane.unwrap_or(cam.kind).plane_normal();
+                    let typed = (!self.typed.trim().is_empty()).then(|| kerf_core::xform::parse_angle(&self.typed).ok()).flatten();
+                    self.draft.angle = match typed {
+                        Some(a) => a,
+                        None => {
+                            // Aim at the snapped cursor (so you can rotate onto a
+                            // point); with Shift, the raw cursor and 15° steps.
+                            let aim = if shift { None } else { cursor_point };
+                            let raw = aim.or_else(|| cam.plane_point_at(px, size, self.draft.points[0])).map_or(0.0, |q| {
+                                tools::rotation_angle(self.draft.points[0], self.draft.points[1], q, axis)
+                            });
+                            if shift { (raw / 15f64.to_radians()).round() * 15f64.to_radians() } else { raw }
+                        }
+                    };
                 }
                 if let Tool::Primitive(p) = self.tool {
                     if p.stage(&self.draft) == Stage::Height {
@@ -1587,6 +1618,8 @@ impl KerfApp {
                     let height_step = matches!(self.tool, Tool::Primitive(p) if p.stage(&self.draft) == Stage::Height);
                     if !self.typed.is_empty() {
                         tag(&painter, s, &format!("{}▏  click to place", self.typed));
+                    } else if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
+                        tag(&painter, s, &format!("{:.1}°", self.draft.angle.to_degrees()));
                     } else if height_step {
                         tag(&painter, s, &format!("h {:.2}", self.draft.height));
                     } else if let Some(last) = self.draft.last_point().as_ref() {
@@ -2118,8 +2151,13 @@ impl KerfApp {
 
     fn preview(&self) -> Preview {
         match &self.drag {
-            Some(Drag::Move { ids, delta, .. }) => Preview { offset: Some((ids.clone(), *delta)), replace: None },
-            Some(Drag::Grip { id, current, .. }) => Preview { offset: None, replace: Some((*id, current.clone())) },
+            Some(Drag::Move { ids, delta, .. }) => Preview { offset: Some((ids.clone(), *delta)), ..Preview::default() },
+            Some(Drag::Grip { id, current, .. }) => Preview { replace: Some((*id, current.clone())), ..Preview::default() },
+            Some(Drag::Box { .. }) | None if self.tool == Tool::Rotate && self.draft.points.len() == 2 => {
+                let axis = self.draft.plane.unwrap_or(ViewKind::Top).plane_normal();
+                let x = kerf_core::xform::Xform::rotation(self.draft.points[0], axis, self.draft.angle);
+                Preview { xform: Some((self.selection.clone(), x)), ..Preview::default() }
+            }
             Some(Drag::Box { .. }) | None => Preview::default(),
         }
     }

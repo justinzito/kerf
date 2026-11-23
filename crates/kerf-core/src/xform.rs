@@ -1,0 +1,146 @@
+//! Rigid transforms of curves and solids (rotate now, mirror next): an
+//! affine map p -> M p + t, with directions mapped by M alone.
+
+use crate::curves::Seg;
+use crate::doc::{ObjectKind, SolidRecipe};
+use crate::geom::{BezierNode, Curve};
+use anyhow::{Context, bail};
+use glam::{DMat3, DQuat, DVec3};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Xform {
+    pub m: DMat3,
+    pub t: DVec3,
+}
+
+impl Xform {
+    /// Rotation by `angle` radians about the line through `center` along `axis`
+    /// (right-handed: positive is counter-clockwise looking down the axis).
+    pub fn rotation(center: DVec3, axis: DVec3, angle: f64) -> Self {
+        let m = DMat3::from_quat(DQuat::from_axis_angle(axis.normalize(), angle));
+        Self { m, t: center - m * center }
+    }
+
+    pub fn point(&self, p: DVec3) -> DVec3 {
+        self.m * p + self.t
+    }
+
+    pub fn vector(&self, v: DVec3) -> DVec3 {
+        self.m * v
+    }
+}
+
+impl Seg {
+    pub fn transformed(&self, x: &Xform) -> Seg {
+        let p = |q: DVec3| x.point(q);
+        match *self {
+            Seg::Line { a, b } => Seg::Line { a: p(a), b: p(b) },
+            Seg::Arc { start, mid, end } => Seg::Arc { start: p(start), mid: p(mid), end: p(end) },
+            Seg::Cubic { c } => Seg::Cubic { c: c.map(p) },
+            Seg::Circle { center, normal, radius } => Seg::Circle { center: p(center), normal: x.vector(normal), radius },
+        }
+    }
+}
+
+impl Curve {
+    pub fn transformed(&self, x: &Xform) -> Curve {
+        let p = |q: DVec3| x.point(q);
+        match self {
+            Curve::Line { a, b } => Curve::Line { a: p(*a), b: p(*b) },
+            Curve::Arc { start, mid, end } => Curve::Arc { start: p(*start), mid: p(*mid), end: p(*end) },
+            Curve::Circle { center, normal, radius } => Curve::Circle { center: p(*center), normal: x.vector(*normal), radius: *radius },
+            Curve::Polyline { points, closed } => Curve::Polyline { points: points.iter().map(|q| p(*q)).collect(), closed: *closed },
+            Curve::Bezier { nodes, closed } => Curve::Bezier {
+                nodes: nodes.iter().map(|n| BezierNode { p: p(n.p), h_in: p(n.h_in), h_out: p(n.h_out) }).collect(),
+                closed: *closed,
+            },
+            Curve::PolyCurve { segs } => Curve::PolyCurve { segs: segs.iter().map(|s| s.transformed(x)).collect() },
+        }
+    }
+}
+
+impl SolidRecipe {
+    pub fn transformed(&self, x: &Xform) -> SolidRecipe {
+        match self {
+            SolidRecipe::Extrude { profile, holes, direction } => SolidRecipe::Extrude {
+                profile: profile.transformed(x),
+                holes: holes.iter().map(|h| h.transformed(x)).collect(),
+                direction: x.vector(*direction),
+            },
+            SolidRecipe::Sphere { center, radius } => SolidRecipe::Sphere { center: x.point(*center), radius: *radius },
+            SolidRecipe::Cone { base, axis, base_radius, top_radius } => SolidRecipe::Cone {
+                base: x.point(*base),
+                axis: x.vector(*axis),
+                base_radius: *base_radius,
+                top_radius: *top_radius,
+            },
+            SolidRecipe::Torus { center, normal, major, minor } => {
+                SolidRecipe::Torus { center: x.point(*center), normal: x.vector(*normal), major: *major, minor: *minor }
+            }
+        }
+    }
+}
+
+impl ObjectKind {
+    pub fn transformed(&self, x: &Xform) -> ObjectKind {
+        match self {
+            ObjectKind::Curve { curve } => ObjectKind::Curve { curve: curve.transformed(x) },
+            ObjectKind::Solid { recipe } => ObjectKind::Solid { recipe: recipe.transformed(x) },
+        }
+    }
+}
+
+/// An angle in radians from text: plain numbers and `deg`/`°` are degrees;
+/// `rad` is radians; `pi` forms like `pi/2`, `-3pi/4`, `2pi` are radians.
+pub fn parse_angle(s: &str) -> anyhow::Result<f64> {
+    let t = s.trim().to_ascii_lowercase().replace(' ', "");
+    let num = |v: &str| -> anyhow::Result<f64> { v.parse::<f64>().with_context(|| format!("`{s}` is not an angle")) };
+    if let Some(v) = t.strip_suffix("rad") {
+        return num(v);
+    }
+    if t.contains("pi") || t.contains('π') {
+        let t = t.replace('π', "pi");
+        let (head, den) = match t.split_once('/') {
+            Some((h, d)) => (h.to_string(), num(d)?),
+            None => (t.clone(), 1.0),
+        };
+        let Some(coef) = head.strip_suffix("pi") else { bail!("`{s}` is not an angle (try pi/2)") };
+        let coef = match coef {
+            "" | "+" => 1.0,
+            "-" => -1.0,
+            c => num(c.trim_end_matches('*'))?,
+        };
+        if den == 0.0 {
+            bail!("`{s}` divides by zero");
+        }
+        return Ok(coef * std::f64::consts::PI / den);
+    }
+    let v = t.strip_suffix("deg").or_else(|| t.strip_suffix('°')).unwrap_or(&t);
+    Ok(num(v)?.to_radians())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn angles_parse_in_degrees_by_default() {
+        assert!((parse_angle("90").unwrap() - PI / 2.0).abs() < 1e-12);
+        assert!((parse_angle("-45deg").unwrap() + PI / 4.0).abs() < 1e-12);
+        assert!((parse_angle("1.5rad").unwrap() - 1.5).abs() < 1e-12);
+        assert!((parse_angle("pi/2").unwrap() - PI / 2.0).abs() < 1e-12);
+        assert!((parse_angle("-3pi/4").unwrap() + 3.0 * PI / 4.0).abs() < 1e-12);
+        assert!((parse_angle("2pi").unwrap() - 2.0 * PI).abs() < 1e-12);
+        assert!(parse_angle("abc").is_err());
+    }
+
+    #[test]
+    fn rotation_about_a_point() {
+        let x = Xform::rotation(DVec3::new(10.0, 0.0, 0.0), DVec3::Z, PI / 2.0);
+        assert!(x.point(DVec3::new(20.0, 0.0, 0.0)).distance(DVec3::new(10.0, 10.0, 0.0)) < 1e-12);
+        let c = Curve::Circle { center: DVec3::new(20.0, 0.0, 0.0), normal: DVec3::Z, radius: 2.0 };
+        let Curve::Circle { center, normal, .. } = c.transformed(&x) else { panic!() };
+        assert!(center.distance(DVec3::new(10.0, 10.0, 0.0)) < 1e-12 && normal.distance(DVec3::Z) < 1e-12);
+    }
+}
