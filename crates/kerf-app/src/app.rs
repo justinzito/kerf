@@ -850,11 +850,16 @@ impl KerfApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
+                // Fixed-width slot with padded numbers, so the snap chips beside
+                // it never shift as digits and signs change.
+                let font = FontId::monospace(11.5);
                 let coords = match self.cursor {
-                    Some((_, p, _)) => format!("x {:.3}  y {:.3}  z {:.3}", p.x, p.y, p.z),
-                    None => "x –  y –  z –".to_string(),
+                    Some((_, p, _)) => format!("x {:>9.3}  y {:>9.3}  z {:>9.3}", p.x, p.y, p.z),
+                    None => format!("x {:>9}  y {:>9}  z {:>9}", "–", "–", "–"),
                 };
-                ui.label(egui::RichText::new(coords).font(FontId::monospace(11.5)).color(theme::MUTED));
+                let widest = ui.painter().layout_no_wrap("x -9999.999  y -9999.999  z -9999.999".into(), font.clone(), theme::MUTED);
+                let (slot, _) = ui.allocate_exact_size(vec2(widest.size().x, 18.0), Sense::hover());
+                ui.painter().text(slot.right_center(), Align2::RIGHT_CENTER, coords, font, theme::MUTED);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     // Right-to-left, so in reverse visual order.
