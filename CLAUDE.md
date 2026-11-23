@@ -23,7 +23,8 @@ Justin marks up viewports with the Annotate tool (N) and then asks about "this",
 1. `target/debug/kerf live` for the summary: each annotation's view, color, shape, the objects it circles or points at (with coverage), corners and edges inside it, the surface point under it, and the doc path plus whether the app has unsaved edits.
 2. `target/debug/kerf look` for fresh screenshots, then Read `~/.kerf/live/view-<view>.png` (the annotation's `screen_region_px` is in that image's pixels). `kerf live --json` has full detail: cameras, every object, annotation paths in world space.
 3. Combine the two: the screenshot shows intent, the JSON gives exact ids and coordinates. If it's ambiguous (two objects equally covered, a stroke between features), say what you think he means and confirm before editing.
-4. Edit with `kerf run <doc> ...`. If `document.dirty` is true, ask him to save (⌘S) first, or the app won't reload your change. After editing, `kerf look` again to check the result.
+4. Edit with `kerf send "<cmd>" ...` while the app is running: it applies to the open document (unsaved or untitled is fine) as one undo step, all or nothing. Use `kerf run <doc>` only when the app isn't running. After editing, `kerf look` again and check the result.
+5. Sizes he doesn't give: infer from the mark (how far it reaches into the corner or edge), pick a round number, and say what you used so he can adjust.
 
 ## Rules
 - OCC rules: never heal before booleans, cut first and chamfer last, model by extrude-then-cut.

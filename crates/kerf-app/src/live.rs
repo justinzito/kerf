@@ -25,6 +25,17 @@ pub fn write_json(name: &str, v: &Value) -> std::io::Result<()> {
     std::fs::rename(tmp, d.join(name))
 }
 
+/// Commands sent by `kerf send`: (request id, command lines). Consumed on read.
+pub fn take_commands() -> Option<(String, Vec<String>)> {
+    let path = dir().join("commands.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let id = v["id"].as_str()?.to_string();
+    let cmds = v["commands"].as_array()?.iter().filter_map(|c| c.as_str().map(String::from)).collect();
+    Some((id, cmds))
+}
+
 /// True once per `kerf look` request (the request file is consumed).
 pub fn take_look_request() -> bool {
     std::fs::remove_file(dir().join("look-request")).is_ok()

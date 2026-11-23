@@ -85,7 +85,6 @@ pub struct StrokeDraft {
     pub pane: usize,
     pub start: DVec2,
     pub pts: Vec<DVec2>,
-    pub t0: f64,
     pub moved: bool,
 }
 
@@ -457,7 +456,7 @@ mod tests {
     }
 
     fn draft(pts: Vec<DVec2>) -> StrokeDraft {
-        StrokeDraft { pane: 0, start: pts[0], pts, t0: 0.0, moved: true }
+        StrokeDraft { pane: 0, start: pts[0], pts, moved: true }
     }
 
     #[test]

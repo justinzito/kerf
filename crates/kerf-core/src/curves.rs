@@ -538,6 +538,56 @@ pub fn explode(curve: &Curve) -> Option<Vec<Curve>> {
     (segs.len() > 1).then(|| segs.into_iter().filter_map(|s| from_segments(vec![s])).collect())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CornerOp {
+    /// Round the corner with an arc of this radius.
+    Fillet(f64),
+    /// Cut the corner back this far along both sides (45° on a square corner).
+    Chamfer(f64),
+}
+
+/// Fillet or chamfer the corner of `curve` nearest `near`. Works on corners
+/// between two straight segments.
+pub fn modify_corner(curve: &Curve, near: DVec3, op: CornerOp) -> Result<Curve, String> {
+    let mut segs = segments(curve);
+    let n = segs.len();
+    let closed = is_closed(&segs);
+    let corners: Vec<usize> = if closed { (0..n).collect() } else { (1..n).collect() };
+    let k = corners
+        .into_iter()
+        .filter(|&k| {
+            let prev = if k == 0 { n - 1 } else { k - 1 };
+            matches!((segs[prev], segs[k]), (Seg::Line { .. }, Seg::Line { .. }))
+        })
+        .min_by(|&x, &y| segs[x].start().distance(near).total_cmp(&segs[y].start().distance(near)))
+        .ok_or("No corner between two straight segments on that curve")?;
+    let prev = if k == 0 { n - 1 } else { k - 1 };
+    let (Seg::Line { a, b: p }, Seg::Line { b, .. }) = (segs[prev], segs[k]) else { unreachable!() };
+    let (u1, u2) = ((a - p).normalize(), (b - p).normalize());
+    let theta = u1.dot(u2).clamp(-1.0, 1.0).acos();
+    if theta < 1e-3 || std::f64::consts::PI - theta < 1e-3 {
+        return Err("There's no corner there (the sides are in line)".into());
+    }
+    let (t, mid) = match op {
+        CornerOp::Fillet(r) if r > 0.0 => {
+            let t = r / (theta / 2.0).tan();
+            let bis = (u1 + u2).normalize();
+            let center = p + bis * (r / (theta / 2.0).sin());
+            (t, Seg::Arc { start: p + u1 * t, mid: center - bis * r, end: p + u2 * t })
+        }
+        CornerOp::Chamfer(d) if d > 0.0 => (d, Seg::Line { a: p + u1 * d, b: p + u2 * d }),
+        _ => return Err("Size must be positive".into()),
+    };
+    let (la, lb) = (a.distance(p), b.distance(p));
+    if t > la + 1e-9 || t > lb + 1e-9 {
+        return Err(format!("Too big for that corner: it needs {t:.3} along each side, the sides are {la:.3} and {lb:.3}"));
+    }
+    segs[prev] = Seg::Line { a, b: p + u1 * t };
+    segs[k] = Seg::Line { a: p + u2 * t, b };
+    segs.insert(k, mid);
+    from_segments(segs).ok_or_else(|| "Corner change left nothing".into())
+}
+
 pub fn eval_at(curve: &Curve, t: f64) -> DVec3 {
     eval_global(&segments(curve), t)
 }
@@ -646,6 +696,37 @@ mod tests {
         let out = join(&curves);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], Curve::Polyline { points: vec![v(0.0, 0.0), v(10.0, 0.0), v(10.0, 5.0)], closed: false });
+    }
+
+    fn rect() -> Curve {
+        Curve::Polyline { points: vec![v(-14.0, 7.0), v(13.0, 7.0), v(13.0, -6.0), v(-14.0, -6.0)], closed: true }
+    }
+
+    #[test]
+    fn fillet_rect_corner() {
+        let out = modify_corner(&rect(), v(13.0, 7.0), CornerOp::Fillet(3.0)).unwrap();
+        let Curve::PolyCurve { segs } = &out else { panic!("{out:?}") };
+        assert!(out.is_closed());
+        assert_eq!(segs.len(), 5);
+        let Seg::Arc { start, mid, end } = segs[1] else { panic!("{segs:?}") };
+        assert!(start.distance(v(10.0, 7.0)) < 1e-9 && end.distance(v(13.0, 4.0)) < 1e-9);
+        let c = v(10.0, 4.0);
+        assert!((mid.distance(c) - 3.0).abs() < 1e-9, "mid lies on the radius-3 arc");
+    }
+
+    #[test]
+    fn chamfer_first_corner_of_closed_rect() {
+        let out = modify_corner(&rect(), v(-14.0, 7.0), CornerOp::Chamfer(3.0)).unwrap();
+        let Curve::Polyline { points, closed } = &out else { panic!("{out:?}") };
+        assert!(closed);
+        assert_eq!(points.len(), 5);
+        assert!(points.contains(&v(-11.0, 7.0)) && points.contains(&v(-14.0, 4.0)));
+        assert!(!points.contains(&v(-14.0, 7.0)));
+    }
+
+    #[test]
+    fn oversized_fillet_is_refused() {
+        assert!(modify_corner(&rect(), v(13.0, 7.0), CornerOp::Fillet(20.0)).is_err());
     }
 
     #[test]

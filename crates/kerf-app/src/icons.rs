@@ -7,9 +7,6 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 pub enum Icon {
     Undo,
     Redo,
-    Pan,
-    Orbit,
-    Zoom,
     ZoomExtents,
     Grid,
     Snap,
@@ -44,7 +41,6 @@ pub enum Icon {
 enum Prim {
     Path(&'static str, bool),
     Circle(f32, f32, f32, bool),
-    Ellipse(f32, f32, f32, f32),
     Rect(f32, f32, f32, f32),
 }
 
@@ -54,9 +50,6 @@ fn prims(icon: Icon) -> &'static [Prim] {
     match icon {
         Icon::Undo => &[Path("M9 14L4 9l5-5", false), Path("M4 9h10a6 6 0 0 1 0 12h-3", false)],
         Icon::Redo => &[Path("M15 14l5-5-5-5", false), Path("M20 9H10a6 6 0 0 0 0 12h3", false)],
-        Icon::Pan => &[Path("M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3", false)],
-        Icon::Orbit => &[Ellipse(12.0, 12.0, 9.0, 4.0), Path("M12 3a4 9 0 0 1 0 18", false), Path("M19 8.5l2 .5-.5 2", false)],
-        Icon::Zoom => &[Circle(11.0, 11.0, 6.5, false), Path("M16 16l5 5M11 8v6M8 11h6", false)],
         Icon::ZoomExtents => &[Path("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5", false), Rect(9.0, 9.0, 6.0, 6.0)],
         Icon::Grid => &[Path("M4 4h16v16H4zM4 9.33h16M4 14.67h16M9.33 4v16M14.67 4v16", false)],
         Icon::Snap => &[Path("M6 4v7a6 6 0 0 0 12 0V4", false), Path("M6 8h4M14 8h4", false)],
@@ -112,7 +105,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, stroke_w
         let (polys, dashed): (Vec<(Vec<Pos2>, bool)>, bool) = match *prim {
             Path(d, dashed) => (parse_path(d), dashed),
             Circle(cx, cy, r, dashed) => (vec![(ellipse(cx, cy, r, r), true)], dashed),
-            Ellipse(cx, cy, rx, ry) => (vec![(ellipse(cx, cy, rx, ry), true)], false),
             Rect(x, y, w, h) => {
                 (vec![(vec![pos2(x, y), pos2(x + w, y), pos2(x + w, y + h), pos2(x, y + h)], true)], false)
             }

@@ -17,18 +17,16 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
+/// The ⌘K command box is hidden for now; the annotation tools sit in its
+/// spot. Flip this to bring it back (text commands still work in the CLI).
+const SHOW_COMMAND_BAR: bool = false;
+/// Pencil 32 + shapes 92 + swatches 96 + eraser 32 + gaps.
+const ANNOTATION_BAR_WIDTH: f32 = 288.0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
     Four,
     Single(usize),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Nav {
-    None,
-    Pan,
-    Orbit,
-    Zoom,
 }
 
 struct Message {
@@ -60,7 +58,6 @@ pub struct KerfApp {
     mode: DisplayMode,
     show_grid: bool,
     snaps: Snaps,
-    nav: Nav,
     frame_keys: [u64; 4],
 
     tool: Tool,
@@ -81,7 +78,6 @@ pub struct KerfApp {
     annot_shape: Shape,
     annot_ink: Ink,
     annot_stroke: Option<StrokeDraft>,
-    annot_menu: Option<Pos2>,
     annot_version: u64,
     pane_rects: [Option<Rect>; 4],
     ppp: f32,
@@ -119,7 +115,6 @@ impl KerfApp {
             mode: DisplayMode::Shaded,
             show_grid: true,
             snaps: Snaps::default(),
-            nav: Nav::None,
             frame_keys: [0; 4],
             tool: Tool::Select,
             draft: Draft::default(),
@@ -135,7 +130,6 @@ impl KerfApp {
             annot_shape: Shape::Free,
             annot_ink: Ink::Red,
             annot_stroke: None,
-            annot_menu: None,
             annot_version: 0,
             pane_rects: [None; 4],
             ppp: 2.0,
@@ -176,6 +170,8 @@ impl KerfApp {
             Command::Trim { .. } => "Trimmed",
             Command::Join(_) => "Joined",
             Command::Explode(_) => "Exploded",
+            Command::Corner { op: kerf_core::curves::CornerOp::Fillet(_), .. } => "Rounded",
+            Command::Corner { .. } => "Chamfered",
             _ => "Changed",
         };
         let before = self.doc.clone();
@@ -444,7 +440,7 @@ impl KerfApp {
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
         let mut actions: Vec<Box<dyn FnOnce(&mut Self)>> = Vec::new();
         ctx.input_mut(|i| {
-            if i.consume_key(cmd, Key::K) {
+            if SHOW_COMMAND_BAR && i.consume_key(cmd, Key::K) {
                 actions.push(Box::new(|s| s.focus_command = true));
             }
             if i.consume_key(shift_cmd, Key::Z) {
@@ -481,7 +477,6 @@ impl KerfApp {
                     } else {
                         s.selection.clear();
                     }
-                    s.nav = Nav::None;
                 }));
             }
             if i.consume_key(Modifiers::NONE, Key::Enter) {
@@ -520,7 +515,7 @@ impl KerfApp {
                 }
             }
             // Typing a number or coordinate starts the command box with it.
-            for e in &i.events {
+            for e in i.events.iter().filter(|_| SHOW_COMMAND_BAR) {
                 if let egui::Event::Text(t) = e {
                     if t.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.') && !t.is_empty() {
                         let t = t.clone();
@@ -622,15 +617,6 @@ impl KerfApp {
             }
             widgets::divider(ui);
 
-            for (nav, icon, tip) in [
-                (Nav::Pan, Icon::Pan, "Pan (left-drag pans; right-drag always pans)"),
-                (Nav::Orbit, Icon::Orbit, "Orbit (left-drag orbits Perspective; on by default there)"),
-                (Nav::Zoom, Icon::Zoom, "Zoom (left-drag zooms; scroll or pinch anywhere)"),
-            ] {
-                if IconButton::new(icon, tip).active(self.nav == nav).show(ui).clicked() {
-                    self.nav = if self.nav == nav { Nav::None } else { nav };
-                }
-            }
             if IconButton::new(Icon::ZoomExtents, "Zoom extents  F").show(ui).clicked() {
                 self.fit_pending = true;
             }
@@ -674,9 +660,18 @@ impl KerfApp {
                     self.show_grid = !self.show_grid;
                 }
 
-                ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                    self.command_box(ui);
-                });
+                if SHOW_COMMAND_BAR {
+                    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                        self.command_box(ui);
+                    });
+                } else {
+                    // Annotation tools, centered in the space left between the clusters.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let w = ANNOTATION_BAR_WIDTH;
+                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                        self.annotation_bar(ui);
+                    });
+                }
             });
         });
     }
@@ -779,11 +774,6 @@ impl KerfApp {
             widgets::hdivider(ui);
             later(ui, Icon::Fillet, "Fillet (phase 3)");
             later(ui, Icon::Chamfer, "Chamfer (phase 3)");
-            widgets::hdivider(ui);
-            tool_btn(self, ui, Tool::Annotate);
-            if IconButton::new(Icon::Eraser, "Clear annotations").enabled(!self.annotations.is_empty()).tool().show(ui).clicked() {
-                self.clear_annotations();
-            }
         });
     }
 
@@ -914,16 +904,14 @@ impl KerfApp {
         // pulling Bezier handles.
         if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
             cam.pan_pixels(d, size);
-        } else if resp.dragged_by(egui::PointerButton::Primary) {
-            match self.nav {
-                Nav::Pan => cam.pan_pixels(d, size),
-                Nav::Orbit if !cam.is_ortho() => cam.orbit(d),
-                Nav::Orbit => cam.pan_pixels(d, size),
-                Nav::Zoom => cam.zoom_at((-d.y * 0.01).exp(), size * 0.5, size),
-                Nav::None if !cam.is_ortho() && !matches!(self.tool, Tool::Curve | Tool::Annotate) => {
-                    if shift { cam.pan_pixels(d, size) } else { cam.orbit(d) }
-                }
-                Nav::None => {}
+        } else if resp.dragged_by(egui::PointerButton::Primary)
+            && !cam.is_ortho()
+            && !matches!(self.tool, Tool::Curve | Tool::Annotate)
+        {
+            if shift {
+                cam.pan_pixels(d, size);
+            } else {
+                cam.orbit(d);
             }
         }
         if resp.drag_started() || resp.clicked() || resp.secondary_clicked() {
@@ -982,7 +970,7 @@ impl KerfApp {
         }
 
         // --- clicks
-        if resp.clicked_by(egui::PointerButton::Primary) && self.nav == Nav::None {
+        if resp.clicked_by(egui::PointerButton::Primary) {
             let px = local(resp.interact_pointer_pos().unwrap_or(rect.center()));
             match self.tool {
                 Tool::Select => {
@@ -1032,29 +1020,24 @@ impl KerfApp {
             }
         }
         if resp.secondary_clicked() {
-            if self.tool == Tool::Annotate {
-                self.annot_menu = resp.interact_pointer_pos();
-            } else {
-                let step = tools::finish(self.tool, &self.draft);
-                self.handle_step(step);
-            }
+            let step = tools::finish(self.tool, &self.draft);
+            self.handle_step(step);
         }
 
-        // --- annotate: drag draws; press and hold opens the shape/color menu
-        if self.tool == Tool::Annotate && self.nav == Nav::None {
-            let (pressed, down, released, ppos, time) = ui.input(|inp| {
+        // --- annotate: drag draws with the shape and color picked in the top bar
+        if self.tool == Tool::Annotate {
+            let (pressed, down, released, ppos) = ui.input(|inp| {
                 (
                     inp.pointer.primary_pressed(),
                     inp.pointer.primary_down(),
                     inp.pointer.primary_released(),
                     inp.pointer.interact_pos(),
-                    inp.time,
                 )
             });
-            if pressed && hovered && self.annot_menu.is_none() {
+            if pressed && hovered {
                 if let Some(pp) = ppos {
                     let p = local(pp);
-                    self.annot_stroke = Some(StrokeDraft { pane: i, start: p, pts: vec![p], t0: time, moved: false });
+                    self.annot_stroke = Some(StrokeDraft { pane: i, start: p, pts: vec![p], moved: false });
                 }
             }
             let mut finished = None;
@@ -1065,13 +1048,8 @@ impl KerfApp {
                         if !st.moved && p.distance(st.start) > 4.0 {
                             st.moved = true;
                         }
-                        if st.moved {
-                            if st.pts.last().is_none_or(|l| l.distance(p) > 1.5) {
-                                st.pts.push(p);
-                            }
-                        } else if time - st.t0 > 0.45 {
-                            self.annot_menu = Some(pp);
-                            self.annot_stroke = None;
+                        if st.moved && st.pts.last().is_none_or(|l| l.distance(p) > 1.5) {
+                            st.pts.push(p);
                         }
                     }
                     ui.ctx().request_repaint();
@@ -1102,7 +1080,7 @@ impl KerfApp {
         }
 
         // --- pen (Curve tool): press places an anchor, dragging pulls its handles
-        if self.tool == Tool::Curve && self.nav == Nav::None {
+        if self.tool == Tool::Curve {
             let (pressed, down, released, alt, ppos) = ui.input(|inp| {
                 (
                     inp.pointer.primary_pressed(),
@@ -1405,55 +1383,41 @@ impl KerfApp {
         }
     }
 
-    /// Long-press / right-click menu for the Annotate tool.
-    fn annotation_menu(&mut self, ctx: &egui::Context) {
-        let Some(pos) = self.annot_menu else { return };
-        let mut close = false;
-        let area = egui::Area::new(egui::Id::unique("annotation-menu"))
-            .fixed_pos(pos + vec2(6.0, 6.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).inner_margin(8).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-                    ui.horizontal(|ui| {
-                        for (shape, icon, tip) in [
-                            (Shape::Free, Icon::Curve, "Free draw"),
-                            (Shape::Circle, Icon::Circle, "Circle"),
-                            (Shape::Rect, Icon::Rectangle, "Rectangle"),
-                        ] {
-                            if IconButton::new(icon, tip).strong(self.annot_shape == shape).show(ui).clicked() {
-                                self.annot_shape = shape;
-                                close = true;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        for ink in Ink::ALL {
-                            let (r, resp) = ui.allocate_exact_size(vec2(32.0, 26.0), Sense::click());
-                            let c = r.center();
-                            if self.annot_ink == ink {
-                                ui.painter().circle_stroke(c, 10.5, Stroke::new(1.5, theme::TEXT));
-                            } else if resp.hovered() {
-                                ui.painter().circle_stroke(c, 10.5, Stroke::new(1.0, theme::BORDER_STRONG));
-                            }
-                            ui.painter().circle_filled(c, 8.0, ink.color());
-                            if resp.on_hover_text(ink.name()).clicked() {
-                                self.annot_ink = ink;
-                                close = true;
-                            }
-                        }
-                    });
-                    ui.separator();
-                    let clear = ui.add_enabled(!self.annotations.is_empty(), egui::Button::new("Clear annotations"));
-                    if clear.clicked() {
-                        self.clear_annotations();
-                        close = true;
-                    }
-                });
-            });
-        let clicked_outside = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer();
-        if close || clicked_outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.annot_menu = None;
+    /// Annotate toggle, shape, color and clear, in the top bar.
+    fn annotation_bar(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let on = self.tool == Tool::Annotate;
+        if IconButton::new(Icon::Pencil, "Annotate  N").strong(on).show(ui).clicked() {
+            self.set_tool(if on { Tool::Select } else { Tool::Annotate });
+        }
+        let shapes = [Shape::Free, Shape::Circle, Shape::Rect];
+        let sel = shapes.iter().position(|s| *s == self.annot_shape).unwrap_or(0);
+        if let Some(k) = widgets::segmented(
+            ui,
+            &[SegItem::Icon(Icon::Curve, "Free draw"), SegItem::Icon(Icon::Circle, "Circle"), SegItem::Icon(Icon::Rectangle, "Rectangle")],
+            sel,
+        ) {
+            self.annot_shape = shapes[k];
+            self.set_tool(Tool::Annotate);
+        }
+        ui.add_space(4.0);
+        for ink in Ink::ALL {
+            let (r, resp) = ui.allocate_exact_size(vec2(24.0, 32.0), Sense::click());
+            let c = r.center();
+            if self.annot_ink == ink {
+                ui.painter().circle_stroke(c, 10.0, Stroke::new(1.5, theme::TEXT));
+            } else if resp.hovered() {
+                ui.painter().circle_stroke(c, 10.0, Stroke::new(1.0, theme::BORDER_STRONG));
+            }
+            ui.painter().circle_filled(c, 7.0, ink.color());
+            if resp.on_hover_text(ink.name()).clicked() {
+                self.annot_ink = ink;
+                self.set_tool(Tool::Annotate);
+            }
+        }
+        ui.add_space(4.0);
+        if IconButton::new(Icon::Eraser, "Clear annotations").enabled(!self.annotations.is_empty()).show(ui).clicked() {
+            self.clear_annotations();
         }
     }
 
@@ -1464,6 +1428,14 @@ impl KerfApp {
             self.look_checked = Instant::now();
             if live::take_look_request() {
                 self.shot_pending = true;
+                self.live_key = 0;
+            }
+            if let Some((id, cmds)) = live::take_commands() {
+                let result = match self.run_batch(&cmds) {
+                    Ok(lines) => serde_json::json!({ "id": id, "ok": true, "results": lines }),
+                    Err(e) => serde_json::json!({ "id": id, "ok": false, "error": e }),
+                };
+                let _ = live::write_json("commands-result.json", &result);
                 self.live_key = 0;
             }
         }
@@ -1495,7 +1467,7 @@ impl KerfApp {
         }
 
         let drawing = self.annot_stroke.as_ref().is_some_and(|s| s.moved);
-        if self.shot_pending && !drawing && self.annot_menu.is_none() && self.shot_last.elapsed() > Duration::from_millis(400) {
+        if self.shot_pending && !drawing && self.shot_last.elapsed() > Duration::from_millis(400) {
             let views = (0..4)
                 .filter_map(|i| self.pane_rects[i].map(|r| (self.cameras[i].kind.label().to_ascii_lowercase(), r)))
                 .collect();
@@ -1503,6 +1475,45 @@ impl KerfApp {
             self.shot_pending = false;
             self.shot_last = Instant::now();
         }
+    }
+
+    /// Apply commands from Claude (`kerf send`) as one undoable step.
+    /// All or nothing: any failure restores the document.
+    fn run_batch(&mut self, cmds: &[String]) -> Result<Vec<String>, String> {
+        let before = self.doc.clone();
+        let mut lines = Vec::new();
+        for c in cmds {
+            let outcome = command::parse(c, &self.doc).and_then(|cmd| command::apply(cmd, &mut self.doc));
+            match outcome {
+                Ok(o) => {
+                    if let Outcome::Created(id) = &o {
+                        let obj = self.doc.get(*id).cloned();
+                        if let Some(Err(e)) = obj.as_ref().and_then(|ob| self.cache.get(ob)) {
+                            let e = e.clone();
+                            self.doc = before;
+                            return Err(format!("in `{c}`: kernel couldn't build it: {e}"));
+                        }
+                    }
+                    lines.push(match o {
+                        Outcome::Created(id) => format!("{c} -> created #{id}"),
+                        Outcome::Deleted(ids) => format!("{c} -> deleted {ids:?}"),
+                        Outcome::Changed { created, deleted } => format!("{c} -> created {created:?}, removed {deleted:?}"),
+                    });
+                }
+                Err(e) => {
+                    self.doc = before;
+                    let msg = format!("in `{c}`: {e:#}");
+                    self.say(format!("Claude's change failed: {msg}"), true);
+                    return Err(msg);
+                }
+            }
+        }
+        self.undo.push(before);
+        self.redo.clear();
+        self.cancel_draft();
+        self.changed();
+        self.say(format!("Claude made {} change(s). ⌘Z undoes them.", cmds.len()), false);
+        Ok(lines)
     }
 
     fn live_state(&mut self) -> serde_json::Value {
@@ -1549,9 +1560,9 @@ impl KerfApp {
         let annotations: Vec<_> =
             self.annotations.clone().iter().map(|a| annotate::analyze(a, &self.doc, &mut self.cache)).collect();
         let note = if self.path.is_none() {
-            Some("Document isn't saved yet, so the CLI can't edit it. Ask Justin to save (⌘S).")
+            Some("Untitled document: edit it with `kerf send` (goes to the running app), not `kerf run`.")
         } else if self.dirty {
-            Some("The app has unsaved edits. Ask Justin to save (⌘S) before editing the file with the CLI, or the app won't reload your changes.")
+            Some("The app has unsaved edits: use `kerf send` (edits the open document), not `kerf run` on the file.")
         } else {
             None
         };
@@ -1657,7 +1668,6 @@ impl eframe::App for KerfApp {
             self.left_bar(ui)
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui));
-        self.annotation_menu(&ctx);
         self.live_tick(&ctx);
 
         // Hairlines between chrome and content, as in the design.

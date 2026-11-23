@@ -45,6 +45,12 @@ enum Cmd {
     },
     /// Ask the running app for fresh screenshots of every view, then print their paths.
     Look,
+    /// Run commands in the running app's open document (works unsaved/untitled).
+    /// One undo step; all or nothing.
+    Send {
+        #[arg(required = true)]
+        commands: Vec<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -97,10 +103,11 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Live { json } => live(json)?,
         Cmd::Look => look()?,
+        Cmd::Send { commands } => send(commands)?,
         Cmd::Commands => {
             println!(
                 "line x,y x,y\npolyline x,y x,y ... [close]\nrect x,y x,y\ncircle x,y r\narc start through end\nbezier x,y x,y>hx,hy ... [close]  (>out handle, <in handle; one mirrors)\n\
-                 trim <id> x,y   (removes the piece near x,y)\njoin <id> <id> ...\nexplode <id> ...\n\
+                 trim <id> x,y   (removes the piece near x,y)\nfillet <id> radius x,y   chamfer <id> distance x,y   (corner nearest x,y)\njoin <id> <id> ...\nexplode <id> ...\n\
                  extrude <id|last> distance\ndelete <id> ...\n\npoints: x,y (z=0) or x,y,z"
             );
         }
@@ -200,4 +207,31 @@ fn look() -> anyhow::Result<()> {
     }
     let _ = std::fs::remove_file(dir.join("look-request"));
     anyhow::bail!("the Kerf app didn't answer; is it running?")
+}
+
+fn send(commands: Vec<String>) -> anyhow::Result<()> {
+    let dir = live_dir();
+    std::fs::create_dir_all(&dir)?;
+    let id = format!("{}-{}", now_ms(), std::process::id());
+    let req = serde_json::json!({ "id": id, "commands": commands });
+    let tmp = dir.join("commands.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&req)?)?;
+    std::fs::rename(&tmp, dir.join("commands.json"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let Ok(res) = read_json(&dir.join("commands-result.json")) else { continue };
+        if res["id"].as_str() != Some(id.as_str()) {
+            continue;
+        }
+        if res["ok"].as_bool() == Some(true) {
+            for line in res["results"].as_array().into_iter().flatten() {
+                println!("{}", line.as_str().unwrap_or(""));
+            }
+            return Ok(());
+        }
+        anyhow::bail!("{}", res["error"].as_str().unwrap_or("command failed"));
+    }
+    let _ = std::fs::remove_file(dir.join("commands.json"));
+    anyhow::bail!("the Kerf app didn't answer; is it running (and the new build)?")
 }

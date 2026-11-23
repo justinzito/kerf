@@ -173,7 +173,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             _ => "Click or drag the next point. Click the start to close, Enter to finish, ⌥-drag breaks a handle",
         },
         Tool::Trim => "Hover a piece of a curve to preview, click to cut it away",
-        Tool::Annotate => "Drag to mark up the view. Hold or right-click for shapes, colors and clear",
+        Tool::Annotate => "Drag to mark up the view. Shape and color are in the top bar",
         Tool::Extrude => {
             if d.extrude.is_some() {
                 "Drag to set distance, click or type it"

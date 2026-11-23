@@ -9,6 +9,8 @@
 //! arc 0,0 5,5 10,0
 //! bezier 0,0 10,0>15,5 10,10 close   (anchor[<in][>out]; one handle mirrors)
 //! trim 3 5,2            (cut curve 3 back to its crossings; removes the piece near 5,2)
+//! fillet 1 3 13,7       (round curve 1's corner nearest 13,7 with radius 3)
+//! chamfer 1 3 -14,7     (cut that corner back 3 along each side; 45° on a square corner)
 //! join 1 2 3
 //! explode 4
 //! extrude 3 20          (object id, or `last`)
@@ -29,6 +31,7 @@ pub enum Command {
     Trim { id: ObjectId, near: DVec3 },
     Join(Vec<ObjectId>),
     Explode(Vec<ObjectId>),
+    Corner { id: ObjectId, near: DVec3, op: crate::curves::CornerOp },
 }
 
 /// What a command did, for the status bar and CLI output.
@@ -40,7 +43,7 @@ pub enum Outcome {
     Changed { created: Vec<ObjectId>, deleted: Vec<ObjectId> },
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -103,6 +106,17 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             ensure!(args.len() == 2, "trim needs a curve and a point near the piece to remove: trim <id> x,y");
             Command::Trim { id: parse_id(args[0], doc)?, near: parse_point(args[1])? }
         }
+        "fillet" | "chamfer" => {
+            ensure!(args.len() == 3, "{name} needs a curve, a size and a point near the corner: {name} <id> 3 x,y");
+            let size: f64 = args[1].parse().context("size must be a number")?;
+            ensure!(size > 0.0, "size must be positive");
+            let op = if name == "fillet" {
+                crate::curves::CornerOp::Fillet(size)
+            } else {
+                crate::curves::CornerOp::Chamfer(size)
+            };
+            Command::Corner { id: parse_id(args[0], doc)?, near: parse_point(args[2])?, op }
+        }
         "join" => {
             ensure!(args.len() >= 2, "join needs at least two curves: join <id> <id> ...");
             Command::Join(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
@@ -138,6 +152,12 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             let keep = crate::curves::trim(&target, &cutters, near).map_err(|e| anyhow!(e))?;
             doc.remove(id);
             let created = keep.into_iter().map(|c| add_curve(doc, c)).collect();
+            Ok(Outcome::Changed { created, deleted: vec![id] })
+        }
+        Command::Corner { id, near, op } => {
+            let changed = crate::curves::modify_corner(curve_of(doc, id)?, near, op).map_err(|e| anyhow!(e))?;
+            doc.remove(id);
+            let created = vec![add_curve(doc, changed)];
             Ok(Outcome::Changed { created, deleted: vec![id] })
         }
         Command::Join(ids) => {
