@@ -23,10 +23,12 @@ pub enum Tool {
     Primitive(Prim),
     /// Rotate the selection around a point.
     Rotate,
+    /// Revolve curves around an axis into a solid.
+    Revolve,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 10] = [
+    pub const ALL: [Tool; 11] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -37,6 +39,7 @@ impl Tool {
         Tool::Annotate,
         Tool::Primitive(Prim::Box),
         Tool::Rotate,
+        Tool::Revolve,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -56,6 +59,7 @@ impl Tool {
             Tool::Annotate => "Annotate",
             Tool::Primitive(p) => p.name(),
             Tool::Rotate => "Rotate",
+            Tool::Revolve => "Revolve",
         }
     }
 
@@ -71,6 +75,7 @@ impl Tool {
             Tool::Annotate => Icon::Pencil,
             Tool::Primitive(p) => p.icon(),
             Tool::Rotate => Icon::Rotate,
+            Tool::Revolve => Icon::Revolve,
         }
     }
 
@@ -86,6 +91,7 @@ impl Tool {
             Tool::Annotate => 'N',
             Tool::Primitive(_) => 'G',
             Tool::Rotate => 'O',
+            Tool::Revolve => 'L',
         })
     }
 }
@@ -141,6 +147,9 @@ pub struct Draft {
     pub height_locked: Option<f64>,
     /// Rotate tool: the live angle in radians (from the cursor or typed).
     pub angle: f64,
+    /// Revolve: the curves being revolved and their shapes (for the preview).
+    pub targets: Vec<ObjectId>,
+    pub profiles: Vec<Curve>,
 }
 
 impl Draft {
@@ -197,6 +206,12 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
     let n = d.points.len();
     match tool {
         Tool::Primitive(p) => p.prompt(d),
+        Tool::Revolve if d.targets.is_empty() => "Pick the curve to revolve (or select curves first)",
+        Tool::Revolve => match n {
+            0 => "Pick the first point of the axis",
+            1 => "Pick the second point of the axis (Shift locks 45°)",
+            _ => "A full turn is shown. Type an angle for less; click or Enter to revolve",
+        },
         Tool::Rotate => match n {
             0 => "Pick the center of rotation",
             1 => "Pick a reference point (the starting direction)",
@@ -245,6 +260,22 @@ fn circle(center: DVec3, radius: f64, plane: ViewKind) -> Option<Curve> {
 pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol: f64) -> Step {
     if let Tool::Primitive(prim) = tool {
         return prim.click(d, p, view);
+    }
+    if tool == Tool::Revolve {
+        d.plane.get_or_insert(view);
+        return match d.points.len() {
+            0 => {
+                d.points.push(p);
+                Step::Continue
+            }
+            1 if p.distance(d.points[0]) < 1e-9 => Step::Invalid("The axis needs two different points".into()),
+            1 => {
+                d.points.push(p);
+                d.angle = std::f64::consts::TAU;
+                Step::Continue
+            }
+            _ => Step::Done(Command::Revolve { ids: d.targets.clone(), a: d.points[0], b: d.points[1], angle: d.angle }),
+        };
     }
     if tool == Tool::Rotate {
         let view = *d.plane.get_or_insert(view);
@@ -303,7 +334,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve => {}
     }
     Step::Continue
 }
@@ -364,6 +395,9 @@ pub fn finish(tool: Tool, d: &Draft) -> Step {
     match tool {
         Tool::Polyline if d.points.len() >= 2 => {
             Step::Done(Command::AddCurve(Curve::Polyline { points: d.points.clone(), closed: false }))
+        }
+        Tool::Revolve if d.points.len() == 2 => {
+            Step::Done(Command::Revolve { ids: d.targets.clone(), a: d.points[0], b: d.points[1], angle: d.angle })
         }
         Tool::Curve if d.nodes.len() >= 2 => {
             Step::Done(Command::AddCurve(Curve::Bezier { nodes: d.nodes.clone(), closed: false }))
@@ -532,6 +566,42 @@ pub fn rotation_angle(center: DVec3, reference: DVec3, target: DVec3, axis: DVec
 }
 
 pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> {
+    if tool == Tool::Revolve {
+        let mut out = Vec::new();
+        match d.points.as_slice() {
+            [a] => {
+                if let Some(q) = cursor {
+                    out.push(vec![*a, q]);
+                }
+            }
+            [a, b, ..] => {
+                out.push(vec![*a, *b]);
+                // The profile at a few stations around the sweep, plus the
+                // circles its control points trace.
+                let axis = *b - *a;
+                // Open curves get their imaginary closing lines to the axis.
+                let profiles: Vec<Curve> = d
+                    .profiles
+                    .iter()
+                    .map(|p| if p.is_closed() { p.clone() } else { kerf_core::command::close_on_axis(p, *a, axis).unwrap_or_else(|| p.clone()) })
+                    .collect();
+                let steps = 4;
+                for k in 0..=steps {
+                    let x = kerf_core::xform::Xform::rotation(*a, axis, d.angle * k as f64 / steps as f64);
+                    for p in &profiles {
+                        out.push(p.sample(0.05).into_iter().map(|q| x.point(q)).collect());
+                    }
+                }
+                for p in &profiles {
+                    for g in p.grips() {
+                        out.push((0..=48).map(|i| kerf_core::xform::Xform::rotation(*a, axis, d.angle * i as f64 / 48.0).point(g)).collect());
+                    }
+                }
+            }
+            _ => {}
+        }
+        return out;
+    }
     if tool == Tool::Rotate {
         // Spokes from the center: reference, and where it's swung to.
         let mut out = Vec::new();
@@ -1121,6 +1191,19 @@ mod pen_tests {
         assert_eq!(nodes.len(), 3);
         assert_eq!(nodes[0].h_out, v(0.0, -4.0));
         assert_eq!(nodes[0].h_in, v(0.0, 4.0));
+    }
+
+    #[test]
+    fn revolve_tool_steps() {
+        let mut d = Draft { targets: vec![7], ..Default::default() };
+        assert!(matches!(add_point(Tool::Revolve, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9), Step::Continue));
+        assert!(matches!(add_point(Tool::Revolve, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9), Step::Invalid(_)));
+        assert!(matches!(add_point(Tool::Revolve, &mut d, v(0.0, 10.0), ViewKind::Top, 1e-9), Step::Continue));
+        assert_eq!(d.angle, std::f64::consts::TAU, "a full turn by default");
+        let Step::Done(Command::Revolve { ids, a, b, angle }) = add_point(Tool::Revolve, &mut d, v(3.0, 3.0), ViewKind::Top, 1e-9) else {
+            panic!()
+        };
+        assert_eq!((ids, a, b, angle), (vec![7], v(0.0, 0.0), v(0.0, 10.0), std::f64::consts::TAU));
     }
 
     #[test]

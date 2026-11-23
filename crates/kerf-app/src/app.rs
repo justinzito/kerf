@@ -239,6 +239,7 @@ impl KerfApp {
             Command::Corner { .. } => "Chamfered",
             Command::Move { .. } => "Moved",
             Command::Rotate { .. } => "Rotated",
+            Command::Revolve { .. } => "Revolved",
             Command::MoveGrip { .. } => "Edited",
             Command::Copy { .. } => "Copied",
             Command::AddObjects(_) => "Pasted",
@@ -432,6 +433,13 @@ impl KerfApp {
     fn set_tool(&mut self, tool: Tool) {
         // The primitive tool always makes the toolbar's current primitive.
         let tool = if let Tool::Primitive(_) = tool { Tool::Primitive(self.prim) } else { tool };
+        if tool == Tool::Revolve {
+            self.tool = tool;
+            self.cancel_draft();
+            let selected: Vec<ObjectId> = self.selection.iter().copied().collect();
+            self.start_revolve(&selected);
+            return;
+        }
         if tool == Tool::Rotate && self.selection.is_empty() {
             self.say("Select what to rotate first, then pick Rotate", true);
             return;
@@ -472,7 +480,7 @@ impl KerfApp {
             Tool::Rectangle | Tool::Circle => !self.draft.points.is_empty(),
             Tool::Extrude => self.draft.extrude.is_some(),
             Tool::Primitive(_) => !self.draft.points.is_empty(),
-            Tool::Rotate => self.draft.points.len() == 2,
+            Tool::Rotate | Tool::Revolve => self.draft.points.len() == 2,
             _ => false,
         }
     }
@@ -507,7 +515,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate);
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve);
                 if let (true, Some(outcome)) = (one_shot, outcome) {
                     match outcome {
                         Outcome::Created(id) => self.selection = [id].into(),
@@ -674,8 +682,20 @@ impl KerfApp {
                     }));
                 }
                 // A typed value only constrains the preview; clicking places it.
+                // Revolve is the exception: Enter makes it with the typed angle.
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
-                    actions.push(Box::new(|s| s.say("Click to place it", false)));
+                    actions.push(Box::new(|s| {
+                        if s.tool == Tool::Revolve && s.draft.points.len() == 2 {
+                            if let Ok(a) = kerf_core::xform::parse_angle(&s.typed) {
+                                s.draft.angle = a;
+                            }
+                            s.typed.clear();
+                            let step = tools::finish(s.tool, &s.draft);
+                            s.handle_step(step);
+                        } else {
+                            s.say("Click to place it", false);
+                        }
+                    }));
                 }
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
                     actions.push(Box::new(|s| s.typed.clear()));
@@ -993,7 +1013,7 @@ impl KerfApp {
             tool_btn(self, ui, Tool::Rotate);
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Extrude);
-            later(ui, Icon::Revolve, "Revolve (coming later)");
+            tool_btn(self, ui, Tool::Revolve);
             widgets::hdivider(ui);
             later(ui, Icon::Union, "Union (phase 2)");
             later(ui, Icon::Subtract, "Subtract (phase 2)");
@@ -1224,6 +1244,10 @@ impl KerfApp {
                     cursor_point = Some(s.point);
                     self.cursor = Some((i, s.point, s.kind));
                 }
+                if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
+                    let typed = (!self.typed.trim().is_empty()).then(|| kerf_core::xform::parse_angle(&self.typed).ok()).flatten();
+                    self.draft.angle = typed.filter(|a| a.abs() > 1e-9).unwrap_or(std::f64::consts::TAU);
+                }
                 if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
                     let axis = self.draft.plane.unwrap_or(cam.kind).plane_normal();
                     let typed = (!self.typed.trim().is_empty()).then(|| kerf_core::xform::parse_angle(&self.typed).ok()).flatten();
@@ -1309,6 +1333,13 @@ impl KerfApp {
                         }
                         (None, false) => self.selection.clear(),
                         (None, true) => {}
+                    }
+                }
+                Tool::Revolve if self.draft.targets.is_empty() => {
+                    if let Some(id) = tools::pick(&cam, size, px, &self.doc, &mut self.cache) {
+                        let base: Vec<ObjectId> =
+                            if self.selection.contains(&id) { self.selection.iter().copied().collect() } else { vec![id] };
+                        self.start_revolve(&base);
                     }
                 }
                 Tool::Extrude => {
@@ -1618,6 +1649,8 @@ impl KerfApp {
                     let height_step = matches!(self.tool, Tool::Primitive(p) if p.stage(&self.draft) == Stage::Height);
                     if !self.typed.is_empty() {
                         tag(&painter, s, &format!("{}▏  click to place", self.typed));
+                    } else if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
+                        tag(&painter, s, &format!("{:.0}°", self.draft.angle.to_degrees()));
                     } else if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
                         tag(&painter, s, &format!("{:.1}°", self.draft.angle.to_degrees()));
                     } else if height_step {
@@ -1858,6 +1891,38 @@ impl KerfApp {
         if clicked_outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.prim_menu = None;
         }
+    }
+
+    /// Revolve targets: the given curves plus closed curves inside closed
+    /// ones (they become holes). Open curves stay in; the core closes them
+    /// along the axis if both ends sit on it.
+    fn start_revolve(&mut self, ids: &[ObjectId]) {
+        let curves: Vec<ObjectId> = ids
+            .iter()
+            .copied()
+            .filter(|id| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { .. })))
+            .collect();
+        if curves.is_empty() {
+            if !ids.is_empty() {
+                self.say("Revolve works on curves; pick a curve", true);
+            }
+            return;
+        }
+        let mut targets = tools::extrude_set(&self.doc, &curves);
+        for id in curves {
+            if !targets.contains(&id) {
+                targets.push(id);
+            }
+        }
+        self.draft.profiles = targets
+            .iter()
+            .filter_map(|id| match self.doc.get(*id).map(|o| &o.kind) {
+                Some(ObjectKind::Curve { curve }) => Some(curve.clone()),
+                _ => None,
+            })
+            .collect();
+        self.selection = targets.iter().copied().collect();
+        self.draft.targets = targets;
     }
 
     fn annotations_changed(&mut self) {

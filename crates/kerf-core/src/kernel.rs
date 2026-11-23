@@ -95,6 +95,21 @@ pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             };
             Ok(cone.translated(o(*base)))
         }
+        SolidRecipe::Revolve { profile, holes, origin, axis, angle } => {
+            anyhow::ensure!(axis.length() > 1e-12, "revolve axis can't be zero");
+            anyhow::ensure!(angle.abs() > 1e-9, "revolve angle can't be zero");
+            let n = profile.plane_normal().unwrap_or(DVec3::Z);
+            let outer = profile_wire(&wound(profile, n, true))?;
+            let face = if holes.is_empty() {
+                Face::from_wire(&outer)
+            } else {
+                let hole_wires =
+                    holes.iter().map(|h| profile_wire(&wound(h, n, false))).collect::<anyhow::Result<Vec<_>>>()?;
+                Face::from_wire_with_holes(&outer, &hole_wires)
+            };
+            let turn = angle.clamp(-std::f64::consts::TAU, std::f64::consts::TAU);
+            Ok(Shape::from(face.revolve(o(*origin), o(*axis), Some(opencascade::angle::Angle::Radians(turn)))))
+        }
         SolidRecipe::Torus { center, normal, major, minor } => {
             anyhow::ensure!(*minor > 0.0 && *major > *minor, "torus needs ring radius > tube radius > 0");
             Ok(Shape::torus().at(o(*center)).z_axis(o(normal.normalize())).radius_1(*major).radius_2(*minor).build())
@@ -112,6 +127,7 @@ pub fn tessellate(shape: &Shape, tolerance: f64) -> anyhow::Result<Tessellation>
         min: [f32::MAX; 3],
         max: [f32::MIN; 3],
     };
+    fix_poles(&mut t);
     for p in &t.positions {
         for k in 0..3 {
             t.min[k] = t.min[k].min(p[k]);
@@ -119,6 +135,81 @@ pub fn tessellate(shape: &Shape, tolerance: f64) -> anyhow::Result<Tessellation>
         }
     }
     Ok(t)
+}
+
+/// Where a revolved surface meets its axis (a cone tip, the top of a
+/// revolve), OCC's face holds several nodes at the same point and, having
+/// no surface normal there, averages each one over its part of the fan, so
+/// they lean in different directions. The outline then stops short of the
+/// tip. Give each fan triangle its own tip copies carrying the normals of
+/// its ring corners, which is what the surface does approaching the tip.
+/// Seam copies (same point, same normal) are left alone.
+fn fix_poles(t: &mut Tessellation) {
+    let n = t.positions.len();
+    // Faces don't share vertices, so connected vertices are one face.
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    for tri in t.indices.chunks_exact(3) {
+        let a = root(&mut parent, tri[0] as usize);
+        for &k in &tri[1..] {
+            let b = root(&mut parent, k as usize);
+            parent[b] = a;
+        }
+    }
+    let key = |p: &[f32; 3]| p.map(|c| (c * 1e4).round() as i64);
+    let mut groups: std::collections::HashMap<(usize, [i64; 3]), Vec<usize>> = Default::default();
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        groups.entry((r, key(&t.positions[i]))).or_default().push(i);
+    }
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut pole = vec![false; n];
+    for g in groups.values().filter(|g| g.len() > 1) {
+        if g.iter().any(|&i| dot(t.normals[i], t.normals[g[0]]) < 0.9998) {
+            g.iter().for_each(|&i| pole[i] = true);
+        }
+    }
+    if !pole.iter().any(|&p| p) {
+        return;
+    }
+    let mut slivers = Vec::new();
+    for c in 0..t.indices.len() / 3 {
+        for k in 0..3 {
+            let v = t.indices[c * 3 + k] as usize;
+            if !pole[v] {
+                continue;
+            }
+            let (a, b) = (t.indices[c * 3 + (k + 1) % 3] as usize, t.indices[c * 3 + (k + 2) % 3] as usize);
+            if pole[a] || pole[b] {
+                // Two tip copies: a zero-area sliver, dropped below.
+                continue;
+            }
+            // The triangle stands for a thin wedge of surface whose normal
+            // runs unchanged from each ring corner up to the tip: give the
+            // tip a's normal here, plus a zero-width sliver (tip_a, b, tip_b)
+            // so the outline can follow b's side into the tip too.
+            let tip = t.positions[v];
+            t.positions.extend([tip, tip]);
+            t.normals.extend([t.normals[a], t.normals[b]]);
+            let (ta, tb) = ((t.positions.len() - 2) as u32, (t.positions.len() - 1) as u32);
+            t.indices[c * 3 + k] = ta;
+            slivers.extend([ta, b as u32, tb]);
+        }
+    }
+    t.indices.extend(slivers);
+    let idx = std::mem::take(&mut t.indices);
+    t.indices = idx
+        .chunks_exact(3)
+        .filter(|tri| tri.iter().filter(|&&i| (i as usize) < n && pole[i as usize]).count() < 2)
+        .flatten()
+        .copied()
+        .collect();
 }
 
 type EdgeKey = ([i64; 3], [i64; 3], [i64; 3]);
@@ -306,6 +397,50 @@ mod tests {
     }
 
     #[test]
+    fn revolve_rectangle_makes_a_tube() {
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        // Rectangle from radius 3 to 5, height 4, in the XY plane; revolve about Y.
+        let profile = Curve::Polyline { points: vec![v(3.0, 0.0), v(5.0, 0.0), v(5.0, 4.0), v(3.0, 4.0)], closed: true };
+        let r = SolidRecipe::Revolve { profile, holes: vec![], origin: DVec3::ZERO, axis: DVec3::Y, angle: std::f64::consts::TAU };
+        let t = tessellate_recipe(&r).unwrap();
+        assert!((t.max[0] - 5.0).abs() < 0.05 && (t.min[2] + 5.0).abs() < 0.05, "{:?} {:?}", t.min, t.max);
+        assert!((t.max[1] - 4.0).abs() < 1e-3);
+        // Half a turn only reaches one side.
+        let half = SolidRecipe::Revolve {
+            profile: Curve::Polyline { points: vec![v(3.0, 0.0), v(5.0, 0.0), v(5.0, 4.0), v(3.0, 4.0)], closed: true },
+            holes: vec![],
+            origin: DVec3::ZERO,
+            axis: DVec3::Y,
+            angle: std::f64::consts::PI,
+        };
+        let t = tessellate_recipe(&half).unwrap();
+        assert!(t.max[2] < 0.05 || t.min[2] > -0.05, "half turn stays on one side of z: {:?} {:?}", t.min, t.max);
+    }
+
+    #[test]
+    fn revolve_tip_normals_follow_the_surface() {
+        // A pointed top: the profile meets the axis at an angle.
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        let profile = Curve::Polyline { points: vec![v(0.0, 0.0), v(5.0, 0.0), v(4.0, 3.0), v(0.0, 4.0)], closed: true };
+        let r = SolidRecipe::Revolve { profile, holes: vec![], origin: DVec3::ZERO, axis: DVec3::Y, angle: std::f64::consts::TAU };
+        let t = tessellate_recipe(&r).unwrap();
+        let mut seen = 0;
+        for tri in t.indices.chunks_exact(3) {
+            for k in 0..3 {
+                let p = t.positions[tri[k] as usize];
+                if p[0].abs() < 1e-5 && p[2].abs() < 1e-5 && (p[1] - 4.0).abs() < 1e-5 {
+                    seen += 1;
+                    let n = t.normals[tri[k] as usize];
+                    let m = t.normals[tri[(k + 1) % 3] as usize];
+                    let d = n[0] * m[0] + n[1] * m[1] + n[2] * m[2];
+                    assert!(d > 0.99, "tip normal {n:?} vs neighbour {m:?}");
+                }
+            }
+        }
+        assert!(seen > 8);
+    }
+
+    #[test]
     fn extruded_circle_is_a_cylinder() {
         let profile = Curve::Circle { center: DVec3::ZERO, normal: DVec3::Z, radius: 2.0 };
         let t = tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * 4.0 }).unwrap();
@@ -313,3 +448,4 @@ mod tests {
         assert!((t.max[0] - 2.0).abs() < 1e-2);
     }
 }
+

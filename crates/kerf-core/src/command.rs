@@ -15,6 +15,9 @@
 //! copy 1 0,20           (duplicate objects with an offset)
 //! rotate 1 2 0,0 90     (objects, center, angle: degrees, or 1.5rad / pi/2;
 //!                        optional axis x|y|z, default z)
+//! revolve 1 0,0 0,10 [180]   (curves, two axis points, angle: default a full turn;
+//!                        open curves are closed with straight lines to the axis;
+//!                        the curves are kept)
 //! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
@@ -47,6 +50,8 @@ pub enum Command {
     Move { ids: Vec<ObjectId>, delta: DVec3 },
     Copy { ids: Vec<ObjectId>, delta: DVec3 },
     MoveGrip { id: ObjectId, index: usize, to: DVec3 },
+    /// Revolve curves around the axis through `a` and `b` by `angle` radians.
+    Revolve { ids: Vec<ObjectId>, a: DVec3, b: DVec3, angle: f64 },
     /// Rotate objects by `angle` radians about the line through `center` along `axis`.
     Rotate { ids: Vec<ObjectId>, center: DVec3, axis: DVec3, angle: f64 },
     /// Paste: add these objects as new ones.
@@ -66,7 +71,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "revolve", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -145,6 +150,18 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             let delta = parse_point(args[args.len() - 1])?;
             let ids = args[..args.len() - 1].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
             if name == "move" { Command::Move { ids, delta } } else { Command::Copy { ids, delta } }
+        }
+        "revolve" => {
+            // revolve <id> ... ax,ay bx,by [angle]
+            let pts_at = args.iter().position(|a| a.contains(',')).ok_or_else(|| anyhow!("revolve needs curves and two axis points: revolve <id> x,y x,y [angle]"))?;
+            ensure!(pts_at >= 1 && args.len() >= pts_at + 2, "revolve needs curves and two axis points: revolve <id> x,y x,y [angle]");
+            let ids = args[..pts_at].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            let (a, b) = (parse_point(args[pts_at])?, parse_point(args[pts_at + 1])?);
+            let angle = match args.get(pts_at + 2) {
+                Some(t) => crate::xform::parse_angle(t)?,
+                None => std::f64::consts::TAU,
+            };
+            Command::Revolve { ids, a, b, angle }
         }
         "rotate" => {
             let axis = match args.last().map(|a| a.to_ascii_lowercase()) {
@@ -288,6 +305,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Cone { top_radius, .. } if *top_radius > 0.0 => "Truncated cone",
                 SolidRecipe::Cone { .. } => "Cone",
                 SolidRecipe::Torus { .. } => "Torus",
+                SolidRecipe::Revolve { .. } => "Revolve",
             };
             Ok(Outcome::Created(doc.add(prefix, ObjectKind::Solid { recipe })))
         }
@@ -301,6 +319,37 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 })
                 .collect();
             Ok(Outcome::Changed { created, deleted: vec![] })
+        }
+        Command::Revolve { ids, a, b, angle } => {
+            let dir = b - a;
+            ensure!(dir.length() > 1e-9, "the two axis points are the same");
+            ensure!(angle.abs() > 1e-9, "revolve angle can't be zero");
+            let mut curves = Vec::new();
+            for id in &ids {
+                let c = curve_of(doc, *id)?;
+                let c = if c.is_closed() {
+                    c.clone()
+                } else {
+                    close_on_axis(c, a, dir).ok_or_else(|| anyhow!("object {id} can't be closed against that axis"))?
+                };
+                check_revolve_profile(&c, a, dir).map_err(|e| anyhow!("object {id}: {e}"))?;
+                curves.push(c);
+            }
+            let planes = crate::regions::regions(&curves).map_err(|e| anyhow!(e))?;
+            let mut recipes = Vec::new();
+            for (_, regions) in planes {
+                for r in regions {
+                    let recipe = SolidRecipe::Revolve { profile: r.outer, holes: r.holes, origin: a, axis: dir.normalize(), angle };
+                    crate::kernel::build(&recipe).map_err(|e| anyhow!("kernel couldn't revolve it: {e}"))?;
+                    recipes.push(recipe);
+                }
+            }
+            // The profile curves stay, so the revolve can be redone or tweaked.
+            let created = recipes.into_iter().map(|r| doc.add("Revolve", ObjectKind::Solid { recipe: r })).collect::<Vec<_>>();
+            Ok(match created.as_slice() {
+                [one] => Outcome::Created(*one),
+                _ => Outcome::Changed { created, deleted: vec![] },
+            })
         }
         Command::Rotate { ids, center, axis, angle } => {
             ensure!(axis.length() > 1e-12, "rotation axis can't be zero");
@@ -380,6 +429,53 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             Ok(Outcome::Deleted(ids))
         }
     }
+}
+
+/// Distance from `p` to the line through `a` along `dir`.
+fn axis_distance(p: DVec3, a: DVec3, dir: DVec3) -> f64 {
+    let d = dir.normalize();
+    let v = p - a;
+    (v - d * v.dot(d)).length()
+}
+
+/// An open curve closed against the axis: straight lines from each end
+/// square to the axis, joined along it. Ends already on the axis just get
+/// the stretch of axis between them (a vase or bottle half-section).
+pub fn close_on_axis(c: &Curve, a: DVec3, dir: DVec3) -> Option<Curve> {
+    let segs = crate::curves::segments(c);
+    let (start, end) = (segs.first()?.start(), segs.last()?.end());
+    let d = dir.normalize();
+    let foot = |p: DVec3| a + d * (p - a).dot(d);
+    let mut segs = segs;
+    let mut push = |from: DVec3, to: DVec3| {
+        if from.distance(to) > 1e-9 {
+            segs.push(crate::curves::Seg::Line { a: from, b: to });
+        }
+    };
+    let (fe, fs) = (foot(end), foot(start));
+    push(end, fe);
+    push(fe, fs);
+    push(fs, start);
+    let closed = crate::curves::from_segments(segs)?;
+    (closed.is_closed() && axis_distance(start, a, dir) + axis_distance(end, a, dir) + fe.distance(fs) > 1e-9).then_some(closed)
+}
+
+/// The axis must lie in the profile's plane, and the profile must stay on one
+/// side of it (touching is fine).
+pub fn check_revolve_profile(c: &Curve, a: DVec3, dir: DVec3) -> Result<(), String> {
+    let n = c.plane_normal().ok_or("it isn't planar")?;
+    let d = dir.normalize();
+    let p0 = c.sample(0.5)[0];
+    if n.dot(d).abs() > 1e-6 || n.dot(a - p0).abs() > 1e-4 {
+        return Err("the axis must lie in the curve's plane (draw it in the same view)".into());
+    }
+    let side = |p: DVec3| (p - a).cross(d).dot(n);
+    let s: Vec<f64> = c.sample(0.02).into_iter().map(side).collect();
+    let tol = 1e-6 * (1.0 + s.iter().fold(0.0f64, |m, v| m.max(v.abs())));
+    if s.iter().any(|v| *v > tol) && s.iter().any(|v| *v < -tol) {
+        return Err("it crosses the axis; move the axis to one side of the profile".into());
+    }
+    Ok(())
 }
 
 fn curve_of(doc: &Document, id: ObjectId) -> anyhow::Result<&Curve> {
@@ -577,6 +673,28 @@ mod tests {
         run(&mut d, "rotate 3 0,0 pi/2 x").unwrap();
         let ObjectKind::Curve { curve: Curve::Circle { center, normal, .. } } = &d.get(3).unwrap().kind else { panic!() };
         assert!(center.distance(DVec3::new(0.0, 0.0, 15.0)) < 1e-9 && normal.distance(DVec3::NEG_Y) < 1e-9);
+    }
+
+    #[test]
+    fn revolve_command() {
+        let mut d = Document::new();
+        run(&mut d, "rect 3,0 5,4").unwrap();
+        assert!(matches!(run(&mut d, "revolve 1 0,0 0,10").unwrap(), Outcome::Created(_)));
+        // Open half-section with both ends on the axis closes itself.
+        run(&mut d, "polyline 0,0 4,0 4,6 0,9").unwrap();
+        let id = d.last_id().unwrap();
+        assert!(run(&mut d, &format!("revolve {id} 0,0 0,10 180")).is_ok());
+        // An open arc off the axis: closed with lines square to the axis.
+        run(&mut d, "arc 8,2 10,5 8,8").unwrap();
+        let id = d.last_id().unwrap();
+        assert!(matches!(run(&mut d, &format!("revolve {id} 0,0 0,10")).unwrap(), Outcome::Created(_)));
+        assert!(d.get(id).is_some(), "profile curve kept");
+        // Crossing the axis is refused.
+        run(&mut d, "rect -2,0 2,3").unwrap();
+        let id = d.last_id().unwrap();
+        assert!(run(&mut d, &format!("revolve {id} 0,0 0,10")).unwrap_err().to_string().contains("crosses the axis"));
+        // Axis out of the curve's plane is refused.
+        assert!(run(&mut d, &format!("revolve {id} 10,0,0 10,0,5")).is_err());
     }
 
     #[test]

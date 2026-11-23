@@ -77,6 +77,13 @@ impl SolidRecipe {
             SolidRecipe::Torus { center, normal, major, minor } => {
                 SolidRecipe::Torus { center: x.point(*center), normal: x.vector(*normal), major: *major, minor: *minor }
             }
+            SolidRecipe::Revolve { profile, holes, origin, axis, angle } => SolidRecipe::Revolve {
+                profile: profile.transformed(x),
+                holes: holes.iter().map(|h| h.transformed(x)).collect(),
+                origin: x.point(*origin),
+                axis: x.vector(*axis),
+                angle: *angle,
+            },
         }
     }
 }

@@ -61,6 +61,16 @@ pub enum SolidRecipe {
         /// Tube radius.
         minor: f64,
     },
+    /// A closed profile (with holes) swept around an axis in its plane.
+    Revolve {
+        profile: Curve,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<Curve>,
+        origin: DVec3,
+        axis: DVec3,
+        /// Radians; a full turn is 2*pi.
+        angle: f64,
+    },
 }
 
 impl ObjectKind {
@@ -87,6 +97,13 @@ impl SolidRecipe {
             SolidRecipe::Torus { center, normal, major, minor } => {
                 SolidRecipe::Torus { center: *center + d, normal: *normal, major: *major, minor: *minor }
             }
+            SolidRecipe::Revolve { profile, holes, origin, axis, angle } => SolidRecipe::Revolve {
+                profile: profile.translated(d),
+                holes: holes.iter().map(|h| h.translated(d)).collect(),
+                origin: *origin + d,
+                axis: *axis,
+                angle: *angle,
+            },
         }
     }
 }
