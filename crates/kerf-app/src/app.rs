@@ -35,7 +35,15 @@ enum Snap {
 #[derive(Clone, Debug)]
 enum Drag {
     /// Moving the selection on the view's plane through the grab point.
-    Move { pane: usize, ids: BTreeSet<ObjectId>, origin: DVec3, delta: DVec3 },
+    Move {
+        pane: usize,
+        ids: BTreeSet<ObjectId>,
+        origin: DVec3,
+        delta: DVec3,
+        /// Shift lock: the axis chosen by the first movement while Shift is
+        /// held (true = the view's horizontal axis), until Shift is released.
+        axis: Option<bool>,
+    },
     /// Dragging a curve's control point.
     Grip { pane: usize, id: ObjectId, index: usize, start: DVec3, to: DVec3, original: kerf_core::Curve, current: kerf_core::Curve },
     /// Window selection: a rectangle in pane pixels; selects what's fully inside.
@@ -859,9 +867,6 @@ impl KerfApp {
                 if IconButton::new(Icon::Ortho, "Ortho: lock to plane axes").active(self.snaps.ortho).show(ui).clicked() {
                     self.snaps.ortho = !self.snaps.ortho;
                 }
-                if IconButton::new(Icon::Snap, "Object snaps").active(self.snaps.osnap).show(ui).clicked() {
-                    self.snaps.osnap = !self.snaps.osnap;
-                }
                 if IconButton::new(Icon::Grid, "Show grid").active(self.show_grid).show(ui).clicked() {
                     self.show_grid = !self.show_grid;
                 }
@@ -1033,13 +1038,15 @@ impl KerfApp {
                         }
                     });
                     widgets::chip(ui, "Int", false, false);
-                    if widgets::chip(ui, "Cen", self.snaps.cen, self.snaps.osnap) {
+                    // Object snaps live here only; hold ⌥ while placing a point to skip them.
+                    let tip = "Object snap. Hold ⌥ to ignore object snaps for a click";
+                    if widgets::chip_response(ui, "Cen", self.snaps.cen, true).on_hover_text(tip).clicked() {
                         self.snaps.cen = !self.snaps.cen;
                     }
-                    if widgets::chip(ui, "Mid", self.snaps.mid, self.snaps.osnap) {
+                    if widgets::chip_response(ui, "Mid", self.snaps.mid, true).on_hover_text(tip).clicked() {
                         self.snaps.mid = !self.snaps.mid;
                     }
-                    if widgets::chip(ui, "End", self.snaps.end, self.snaps.osnap) {
+                    if widgets::chip_response(ui, "End", self.snaps.end, true).on_hover_text(tip).clicked() {
                         self.snaps.end = !self.snaps.end;
                     }
                 });
@@ -1171,7 +1178,8 @@ impl KerfApp {
         let step = scene::grid_step(&cam, size, self.grid);
         if self.drag.as_ref().is_some_and(|dr| dr.pane() == i) {
             if let (true, Some(pp)) = (resp.dragged_by(egui::PointerButton::Primary), pointer) {
-                self.update_drag(&cam, size, local(pp), step);
+                let alt = ui.input(|inp| inp.modifiers.alt);
+                self.update_drag(&cam, size, local(pp), step, alt, shift);
             }
             if resp.drag_stopped() {
                 self.finish_drag();
@@ -1183,7 +1191,9 @@ impl KerfApp {
             let drawing = !self.tool.picks();
             if drawing {
                 let extra: Vec<DVec3> = self.draft.first_point().into_iter().collect();
-                let snaps = Snaps { angle_lock: shift, ..self.snaps.clone() };
+                // ⌥ held: ignore object snaps for this point (grid/ortho/Shift still apply).
+                let alt = ui.input(|inp| inp.modifiers.alt);
+                let snaps = Snaps { angle_lock: shift, osnap: self.snaps.osnap && !alt, ..self.snaps.clone() };
                 if let Some(s) = tools::snap(
                     &cam,
                     size,
@@ -2143,19 +2153,24 @@ impl KerfApp {
             .filter(|h| self.selection.contains(&h.0))
             .map(|h| h.1)
             .or_else(|| cam.plane_point(px, size))?;
-        Some(Drag::Move { pane, ids: self.selection.clone(), origin, delta: DVec3::ZERO })
+        Some(Drag::Move { pane, ids: self.selection.clone(), origin, delta: DVec3::ZERO, axis: None })
     }
 
-    fn update_drag(&mut self, cam: &Camera, size: DVec2, px: DVec2, step: f64) {
+    fn update_drag(&mut self, cam: &Camera, size: DVec2, px: DVec2, step: f64, alt: bool, shift: bool) {
         let (r, u) = cam.kind.plane_axes();
-        let snaps = self.snaps.clone();
+        let snaps = Snaps { osnap: self.snaps.osnap && !alt, ..self.snaps.clone() };
         match self.drag.as_mut() {
-            Some(Drag::Move { origin, delta, .. }) => {
+            Some(Drag::Move { origin, delta, axis, .. }) => {
                 let Some(p) = cam.plane_point_at(px, size, *origin) else { return };
                 let mut d = p - *origin;
                 let (mut dr, mut du) = (d.dot(r), d.dot(u));
-                if snaps.ortho {
-                    if dr.abs() >= du.abs() { du = 0.0 } else { dr = 0.0 }
+                if shift {
+                    (dr, du) = tools::shift_axis_lock((dr, du), (delta.dot(r), delta.dot(u)), axis, cam.units_per_pixel(size) * 4.0);
+                } else {
+                    *axis = None;
+                    if snaps.ortho {
+                        if dr.abs() >= du.abs() { du = 0.0 } else { dr = 0.0 }
+                    }
                 }
                 if snaps.grid {
                     dr = (dr / step).round() * step;

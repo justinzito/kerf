@@ -189,7 +189,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
     let n = d.points.len();
     match tool {
         Tool::Primitive(p) => p.prompt(d),
-        Tool::Select => "Click to select, Shift adds. Drag a box to select what's fully inside (⌘-drag in Perspective). Drag objects to move.",
+        Tool::Select => "Click to select, Shift adds. Drag a box to select what's fully inside (⌘-drag in Perspective). Drag objects to move, Shift keeps it on one axis.",
         Tool::Polyline => match n {
             0 => "Pick start point",
             1 => "Pick next point, or type a length (or x,y) and click",
@@ -690,6 +690,25 @@ pub struct SnapResult {
     pub kind: Option<SnapKind>,
 }
 
+/// Shift while moving: keep to the axis of the first movement after Shift
+/// went down. `now` is the free offset (horizontal, vertical) on the view
+/// plane, `base` the offset when the lock started; `axis` remembers the
+/// choice (true = horizontal) until Shift is released. Below `threshold`
+/// nothing moves yet, so a jittery start doesn't pick the wrong axis.
+pub fn shift_axis_lock(now: (f64, f64), base: (f64, f64), axis: &mut Option<bool>, threshold: f64) -> (f64, f64) {
+    if axis.is_none() {
+        let (mr, mu) = (now.0 - base.0, now.1 - base.1);
+        if mr.abs().max(mu.abs()) <= threshold {
+            return base;
+        }
+        *axis = Some(mr.abs() >= mu.abs());
+    }
+    match *axis {
+        Some(true) => (now.0, base.1),
+        _ => (base.0, now.1),
+    }
+}
+
 /// `p` swung onto the nearest 45° direction from `origin` in the view's
 /// plane (keeping its reach along that direction). With `step` (grid snap),
 /// the end lands on the nearest grid line it crosses: a horizontal move ends
@@ -1008,6 +1027,22 @@ mod pen_tests {
         assert_eq!(nodes.len(), 3);
         assert_eq!(nodes[0].h_out, v(0.0, -4.0));
         assert_eq!(nodes[0].h_in, v(0.0, 4.0));
+    }
+
+    #[test]
+    fn shift_move_keeps_the_first_axis() {
+        let mut axis = None;
+        // Small jitter: nothing decided, nothing moves.
+        assert_eq!(shift_axis_lock((0.1, 0.2), (0.0, 0.0), &mut axis, 1.0), (0.0, 0.0));
+        assert!(axis.is_none());
+        // First real movement is upward: locked vertical.
+        assert_eq!(shift_axis_lock((0.5, 3.0), (0.0, 0.0), &mut axis, 1.0), (0.0, 3.0));
+        assert_eq!(axis, Some(false));
+        // Later sideways movement doesn't switch axes while Shift is held.
+        assert_eq!(shift_axis_lock((20.0, 4.0), (0.0, 0.0), &mut axis, 1.0), (0.0, 4.0));
+        // Shift pressed mid-drag at (5, 2): the other axis stays where it was.
+        let mut axis = None;
+        assert_eq!(shift_axis_lock((9.0, 2.5), (5.0, 2.0), &mut axis, 1.0), (9.0, 2.0));
     }
 
     #[test]
