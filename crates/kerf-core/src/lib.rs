@@ -1,0 +1,13 @@
+//! Kerf core: document model, curve math, text commands and the geometry
+//! kernel wrapper. Everything above this crate talks in Kerf types; OpenCascade
+//! stays inside `kernel`.
+
+pub mod command;
+pub mod curves;
+pub mod doc;
+pub mod geom;
+pub mod kernel;
+
+pub use command::{Command, Outcome};
+pub use doc::{Document, Object, ObjectId, ObjectKind, SolidRecipe};
+pub use geom::Curve;

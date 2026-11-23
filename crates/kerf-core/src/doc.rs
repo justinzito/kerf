@@ -1,0 +1,80 @@
+//! The document: a flat list of objects. Plain data, cheap to clone, so undo
+//! is a snapshot and the file format is just this struct as JSON.
+
+use crate::geom::Curve;
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+
+pub type ObjectId = u64;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Document {
+    pub version: u32,
+    pub next_id: ObjectId,
+    pub objects: Vec<Object>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Object {
+    pub id: ObjectId,
+    pub name: String,
+    pub kind: ObjectKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObjectKind {
+    Curve { curve: Curve },
+    Solid { recipe: SolidRecipe },
+}
+
+/// How a solid was built. The kernel rebuilds B-rep from this on load, so the
+/// file stays small and readable. Kerf is direct-modeling: once a solid is
+/// made its inputs are gone from the document; the recipe is just storage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SolidRecipe {
+    Extrude { profile: Curve, direction: DVec3 },
+}
+
+pub const FILE_VERSION: u32 = 1;
+
+impl Document {
+    pub fn new() -> Self {
+        Self { version: FILE_VERSION, next_id: 1, objects: Vec::new() }
+    }
+
+    pub fn add(&mut self, prefix: &str, kind: ObjectKind) -> ObjectId {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        self.objects.push(Object { id, name: format!("{prefix} {id}"), kind });
+        id
+    }
+
+    pub fn get(&self, id: ObjectId) -> Option<&Object> {
+        self.objects.iter().find(|o| o.id == id)
+    }
+
+    pub fn remove(&mut self, id: ObjectId) -> Option<Object> {
+        let i = self.objects.iter().position(|o| o.id == id)?;
+        Some(self.objects.remove(i))
+    }
+
+    pub fn last_id(&self) -> Option<ObjectId> {
+        self.objects.last().map(|o| o.id)
+    }
+
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let doc: Document = serde_json::from_str(&text)?;
+        anyhow::ensure!(doc.version <= FILE_VERSION, "file version {} is newer than this kerf", doc.version);
+        Ok(doc)
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let tmp = path.with_extension("kerf.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+}

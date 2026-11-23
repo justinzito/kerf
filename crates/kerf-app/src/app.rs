@@ -1,0 +1,1345 @@
+//! Top-level app state and layout: toolbar, tool bar, panes, status bar.
+
+use crate::camera::{Camera, ViewKind};
+use crate::icons::{self, Icon};
+use crate::render::{self, DisplayMode, PaneFrame, Renderer, Segment};
+use crate::scene::{self, TessCache};
+use crate::theme;
+use crate::tools::{self, Draft, SnapKind, Snaps, Step, Tool};
+use crate::widgets::{self, IconButton, SegItem};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, vec2};
+use glam::{DVec2, DVec3};
+use kerf_core::command::{self, Command, Outcome};
+use kerf_core::{Document, ObjectId, ObjectKind};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Four,
+    Single(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nav {
+    None,
+    Pan,
+    Orbit,
+    Zoom,
+}
+
+struct Message {
+    text: String,
+    error: bool,
+    at: Instant,
+}
+
+pub struct KerfApp {
+    render_state: egui_wgpu::RenderState,
+    renderer: Renderer,
+
+    doc: Document,
+    path: Option<PathBuf>,
+    disk_mtime: Option<SystemTime>,
+    last_disk_check: Instant,
+    dirty: bool,
+    undo: Vec<Document>,
+    redo: Vec<Document>,
+    revision: u64,
+    cache: TessCache,
+    selection: BTreeSet<ObjectId>,
+    hover: Option<ObjectId>,
+    scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>)>,
+
+    cameras: [Camera; 4],
+    layout: Layout,
+    active: usize,
+    mode: DisplayMode,
+    show_grid: bool,
+    snaps: Snaps,
+    nav: Nav,
+    frame_keys: [u64; 4],
+
+    tool: Tool,
+    draft: Draft,
+    cursor: Option<(usize, DVec3, Option<SnapKind>)>,
+
+    command_text: String,
+    focus_command: bool,
+    message: Option<Message>,
+    fit_pending: bool,
+    frames: u64,
+    /// Trim tool hover: (pane, curve, point near the piece, piece to remove).
+    trim_preview: Option<(usize, ObjectId, DVec3, Vec<DVec3>)>,
+}
+
+impl KerfApp {
+    pub fn new(cc: &eframe::CreationContext, path: Option<PathBuf>) -> anyhow::Result<Self> {
+        theme::install(&cc.egui_ctx);
+        let render_state = cc.wgpu_render_state.clone().ok_or_else(|| anyhow::anyhow!("wgpu is required"))?;
+        let renderer = Renderer::new(&render_state.device);
+        let mut app = Self {
+            render_state,
+            renderer,
+            doc: Document::new(),
+            path: None,
+            disk_mtime: None,
+            last_disk_check: Instant::now(),
+            dirty: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            revision: 1,
+            cache: TessCache::default(),
+            selection: BTreeSet::new(),
+            hover: None,
+            scene_key: None,
+            cameras: ViewKind::ALL.map(Camera::new),
+            layout: Layout::Four,
+            active: 3,
+            mode: DisplayMode::Shaded,
+            show_grid: true,
+            snaps: Snaps::default(),
+            nav: Nav::None,
+            frame_keys: [0; 4],
+            tool: Tool::Select,
+            draft: Draft::default(),
+            cursor: None,
+            command_text: String::new(),
+            focus_command: false,
+            message: None,
+            fit_pending: false,
+            frames: 0,
+            trim_preview: None,
+        };
+        if let Some(p) = path {
+            if p.exists() {
+                app.open(p);
+            } else {
+                app.path = Some(p);
+            }
+        }
+        Ok(app)
+    }
+
+    // ---- document ------------------------------------------------------
+
+    fn say(&mut self, text: impl Into<String>, error: bool) {
+        self.message = Some(Message { text: text.into(), error, at: Instant::now() });
+    }
+
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.dirty = true;
+        self.selection.retain(|id| self.doc.get(*id).is_some());
+        self.cache.retain(&self.doc);
+    }
+
+    /// Run a command with undo. Solids are built right away so kernel
+    /// failures roll back instead of leaving a broken object.
+    fn run(&mut self, cmd: Command) -> Option<Outcome> {
+        let verb = match &cmd {
+            Command::Trim { .. } => "Trimmed",
+            Command::Join(_) => "Joined",
+            Command::Explode(_) => "Exploded",
+            _ => "Changed",
+        };
+        let before = self.doc.clone();
+        match command::apply(cmd, &mut self.doc) {
+            Ok(outcome) => {
+                if let Outcome::Created(id) = &outcome {
+                    let id = *id;
+                    let obj = self.doc.get(id).cloned();
+                    if let Some(obj) = obj {
+                        if let Some(Err(e)) = self.cache.get(&obj) {
+                            let e = e.clone();
+                            self.doc = before;
+                            self.say(format!("Kernel couldn't build that: {e}"), true);
+                            return None;
+                        }
+                        self.say(format!("Created {}", obj.name), false);
+                    }
+                }
+                if let Outcome::Deleted(ids) = &outcome {
+                    self.say(format!("Deleted {} object(s)", ids.len()), false);
+                }
+                if let Outcome::Changed { created, deleted } = &outcome {
+                    let msg = match (verb, created.len()) {
+                        ("Trimmed", 0) => "Trimmed: curve removed (no crossings)".to_string(),
+                        ("Joined", n) => format!("Joined {} curves into {n}", deleted.len()),
+                        ("Exploded", n) => format!("Exploded into {n} curves"),
+                        (v, n) => format!("{v}: {n} curve(s) left"),
+                    };
+                    self.say(msg, false);
+                }
+                self.undo.push(before);
+                self.redo.clear();
+                self.changed();
+                Some(outcome)
+            }
+            Err(e) => {
+                self.say(format!("{e:#}"), true);
+                None
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.doc, prev));
+            self.cancel_draft();
+            self.changed();
+            self.say("Undo", false);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.doc, next));
+            self.cancel_draft();
+            self.changed();
+            self.say("Redo", false);
+        }
+    }
+
+    fn open(&mut self, p: PathBuf) {
+        match Document::load(&p) {
+            Ok(doc) => {
+                self.doc = doc;
+                self.undo.clear();
+                self.redo.clear();
+                self.selection.clear();
+                self.disk_mtime = mtime(&p);
+                self.say(format!("Opened {}", file_name(&p)), false);
+                self.path = Some(p);
+                self.changed();
+                self.dirty = false;
+                self.fit_pending = true;
+            }
+            Err(e) => self.say(format!("Couldn't open {}: {e:#}", p.display()), true),
+        }
+    }
+
+    fn save(&mut self, save_as: bool) {
+        let path = match (&self.path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => match rfd::FileDialog::new().add_filter("Kerf", &["kerf"]).set_file_name("untitled.kerf").save_file() {
+                Some(p) => p,
+                None => return,
+            },
+        };
+        match self.doc.save(&path) {
+            Ok(()) => {
+                self.disk_mtime = mtime(&path);
+                self.dirty = false;
+                self.say(format!("Saved {}", file_name(&path)), false);
+                self.path = Some(path);
+            }
+            Err(e) => self.say(format!("Save failed: {e:#}"), true),
+        }
+    }
+
+    fn export(&mut self, ext: &str) {
+        let name = self.path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("untitled");
+        let Some(out) = rfd::FileDialog::new().add_filter(ext, &[ext]).set_file_name(format!("{name}.{ext}")).save_file()
+        else {
+            return;
+        };
+        match kerf_core::kernel::export(&self.doc, &out) {
+            Ok(n) => self.say(format!("Exported {n} solid(s) to {}", out.display()), false),
+            Err(e) => self.say(format!("Export failed: {e:#}"), true),
+        }
+    }
+
+    /// Reload when another process (the CLI, Claude) changes the file.
+    fn watch_disk(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.path.clone() else { return };
+        ctx.request_repaint_after(Duration::from_millis(400));
+        if self.last_disk_check.elapsed() < Duration::from_millis(350) {
+            return;
+        }
+        self.last_disk_check = Instant::now();
+        let now = mtime(&path);
+        if now.is_some() && now != self.disk_mtime {
+            if self.dirty {
+                self.disk_mtime = now;
+                self.say("File changed on disk; you have unsaved edits, so it wasn't reloaded", true);
+                return;
+            }
+            match Document::load(&path) {
+                Ok(doc) => {
+                    self.undo.push(std::mem::replace(&mut self.doc, doc));
+                    self.redo.clear();
+                    self.disk_mtime = now;
+                    self.cancel_draft();
+                    self.changed();
+                    self.dirty = false;
+                    self.say("Reloaded: file changed on disk", false);
+                }
+                Err(_) => {} // mid-write; try again next tick
+            }
+        }
+    }
+
+    // ---- tools ---------------------------------------------------------
+
+    fn set_tool(&mut self, tool: Tool) {
+        self.tool = tool;
+        self.cancel_draft();
+        if tool == Tool::Extrude {
+            // A selected closed curve skips the pick step.
+            if let Some(&id) = self.selection.iter().next() {
+                if let Ok(e) = tools::start_extrude(&self.doc, id) {
+                    self.draft.extrude = Some(e);
+                }
+            }
+        }
+    }
+
+    fn cancel_draft(&mut self) {
+        self.draft = Draft::default();
+    }
+
+    fn handle_step(&mut self, step: Step) {
+        match step {
+            Step::Continue => {}
+            Step::Done(cmd) => {
+                let was_extrude = matches!(cmd, Command::Extrude { .. });
+                if self.run(cmd).is_some() && was_extrude {
+                    self.selection.clear();
+                }
+                self.cancel_draft();
+                if was_extrude {
+                    self.tool = Tool::Select;
+                }
+            }
+            Step::Invalid(msg) => self.say(msg, true),
+        }
+    }
+
+    fn submit_command(&mut self) {
+        let text = std::mem::take(&mut self.command_text);
+        let t = text.trim();
+        if t.is_empty() {
+            let step = tools::finish(self.tool, &self.draft);
+            self.handle_step(step);
+            return;
+        }
+        let lower = t.to_ascii_lowercase();
+        // Typed input for the active tool.
+        if self.tool != Tool::Select {
+            if let Ok(v) = t.parse::<f64>() {
+                if let Some(step) = tools::typed_number(self.tool, &mut self.draft, v) {
+                    self.handle_step(step);
+                    return;
+                }
+            }
+            if let Ok(p) = command::parse_point(t) {
+                let view = self.cameras[self.active].kind;
+                let step = tools::add_point(self.tool, &mut self.draft, p, view, 1e-9);
+                self.handle_step(step);
+                return;
+            }
+        }
+        let tool = Tool::ALL
+            .into_iter()
+            .find(|tl| tl.name().eq_ignore_ascii_case(&lower) || (lower == "rect" && *tl == Tool::Rectangle));
+        if let Some(tool) = tool {
+            self.set_tool(tool);
+            return;
+        }
+        match lower.as_str() {
+            "undo" => return self.undo(),
+            "redo" => return self.redo(),
+            "zoom" | "zoom extents" | "ze" => {
+                self.fit_pending = true;
+                return;
+            }
+            "save" => return self.save(false),
+            _ => {}
+        }
+        match command::parse(t, &self.doc) {
+            Ok(cmd) => {
+                self.run(cmd);
+            }
+            Err(e) => self.say(format!("{e:#}"), true),
+        }
+    }
+
+    fn selected_curves(&self) -> Vec<ObjectId> {
+        self.selection
+            .iter()
+            .copied()
+            .filter(|id| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { .. })))
+            .collect()
+    }
+
+    fn join_selection(&mut self) {
+        let ids = self.selected_curves();
+        if ids.len() < 2 {
+            return self.say("Select two or more curves to join", true);
+        }
+        if let Some(Outcome::Changed { created, .. }) = self.run(Command::Join(ids)) {
+            self.selection = created.into_iter().collect();
+        }
+    }
+
+    fn explode_selection(&mut self) {
+        let ids = self.selected_curves();
+        if ids.is_empty() {
+            return self.say("Select curves to explode", true);
+        }
+        if let Some(Outcome::Changed { created, .. }) = self.run(Command::Explode(ids)) {
+            self.selection = created.into_iter().collect();
+        }
+    }
+
+    fn delete_selection(&mut self) {
+        if !self.selection.is_empty() {
+            let ids: Vec<_> = self.selection.iter().copied().collect();
+            self.run(Command::Delete(ids));
+            self.selection.clear();
+        }
+    }
+
+    // ---- input -----------------------------------------------------------
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let typing = ctx.egui_wants_keyboard_input();
+        let cmd = Modifiers::COMMAND;
+        let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
+        let mut actions: Vec<Box<dyn FnOnce(&mut Self)>> = Vec::new();
+        ctx.input_mut(|i| {
+            if i.consume_key(cmd, Key::K) {
+                actions.push(Box::new(|s| s.focus_command = true));
+            }
+            if i.consume_key(shift_cmd, Key::Z) {
+                actions.push(Box::new(|s| s.redo()));
+            }
+            if i.consume_key(cmd, Key::Z) {
+                actions.push(Box::new(|s| s.undo()));
+            }
+            if i.consume_key(shift_cmd, Key::S) {
+                actions.push(Box::new(|s| s.save(true)));
+            }
+            if i.consume_key(cmd, Key::S) {
+                actions.push(Box::new(|s| s.save(false)));
+            }
+            if i.consume_key(cmd, Key::O) {
+                actions.push(Box::new(|s| {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Kerf", &["kerf"]).pick_file() {
+                        s.open(p);
+                    }
+                }));
+            }
+            if i.consume_key(cmd, Key::A) && !typing {
+                actions.push(Box::new(|s| s.selection = s.doc.objects.iter().map(|o| o.id).collect()));
+            }
+            if typing {
+                return;
+            }
+            if i.consume_key(Modifiers::NONE, Key::Escape) {
+                actions.push(Box::new(|s| {
+                    if !s.draft.is_empty() {
+                        s.cancel_draft();
+                    } else if s.tool != Tool::Select {
+                        s.tool = Tool::Select;
+                    } else {
+                        s.selection.clear();
+                    }
+                    s.nav = Nav::None;
+                }));
+            }
+            if i.consume_key(Modifiers::NONE, Key::Enter) {
+                actions.push(Box::new(|s| {
+                    let step = tools::finish(s.tool, &s.draft);
+                    s.handle_step(step);
+                }));
+            }
+            if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
+                actions.push(Box::new(|s| {
+                    // While drawing, Delete takes back the last point.
+                    if !s.draft.pop() {
+                        s.delete_selection();
+                    }
+                }));
+            }
+            if i.consume_key(Modifiers::NONE, Key::J) {
+                actions.push(Box::new(|s| s.join_selection()));
+            }
+            if i.consume_key(Modifiers::NONE, Key::X) {
+                actions.push(Box::new(|s| s.explode_selection()));
+            }
+            if i.consume_key(Modifiers::NONE, Key::F) {
+                actions.push(Box::new(|s| s.fit_pending = true));
+            }
+            for tool in Tool::ALL {
+                let key = tool.shortcut().and_then(|c| Key::from_name(&c.to_string()));
+                if let Some(key) = key {
+                    if i.consume_key(Modifiers::NONE, key) {
+                        actions.push(Box::new(move |s| s.set_tool(tool)));
+                    }
+                }
+            }
+            // Typing a number or coordinate starts the command box with it.
+            for e in &i.events {
+                if let egui::Event::Text(t) = e {
+                    if t.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.') && !t.is_empty() {
+                        let t = t.clone();
+                        actions.push(Box::new(move |s| {
+                            s.command_text = t;
+                            s.focus_command = true;
+                        }));
+                    }
+                }
+            }
+        });
+        for a in actions {
+            a(self);
+        }
+    }
+
+    fn fit_all(&mut self, sizes: &[DVec2; 4]) {
+        let b = scene::bounds(&self.doc, &mut self.cache);
+        for (i, cam) in self.cameras.iter_mut().enumerate() {
+            match b {
+                Some((min, max)) => cam.fit(min, max, sizes[i]),
+                None => {
+                    let kind = cam.kind;
+                    *cam = Camera::new(kind);
+                }
+            }
+        }
+    }
+
+    // ---- layout ----------------------------------------------------------
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let bar = ui.max_rect();
+        // Empty bar space drags the window (the title bar is hidden).
+        let drag = ui.interact(bar, ui.scope_id().with("titlebar"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked() {
+            let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
+
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add_space(78.0); // macOS traffic lights
+
+            let menu_btn = ui.add(
+                egui::Button::new(egui::RichText::new("Kerf").font(FontId::new(12.0, theme::semibold())))
+                    .frame(false)
+                    .min_size(vec2(0.0, 32.0)),
+            );
+            egui::Popup::menu(&menu_btn).show(|ui| {
+                ui.set_min_width(180.0);
+                if ui.button("New").clicked() {
+                    self.undo.push(std::mem::replace(&mut self.doc, Document::new()));
+                    self.path = None;
+                    self.changed();
+                    self.dirty = false;
+                }
+                if ui.button("Open…            ⌘O").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Kerf", &["kerf"]).pick_file() {
+                        self.open(p);
+                    }
+                }
+                if ui.button("Save               ⌘S").clicked() {
+                    self.save(false);
+                }
+                if ui.button("Save As…        ⇧⌘S").clicked() {
+                    self.save(true);
+                }
+                ui.separator();
+                if ui.button("Export STEP…").clicked() {
+                    self.export("step");
+                }
+                if ui.button("Export STL…").clicked() {
+                    self.export("stl");
+                }
+            });
+
+            let title = self
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("Untitled")
+                .to_string();
+            ui.label(egui::RichText::new(title).font(FontId::new(12.0, theme::medium())));
+            if self.dirty {
+                ui.label(egui::RichText::new("· Edited").color(theme::MUTED));
+            }
+            widgets::divider(ui);
+
+            if IconButton::new(Icon::Undo, "Undo  ⌘Z").enabled(!self.undo.is_empty()).show(ui).clicked() {
+                self.undo();
+            }
+            if IconButton::new(Icon::Redo, "Redo  ⇧⌘Z").enabled(!self.redo.is_empty()).show(ui).clicked() {
+                self.redo();
+            }
+            widgets::divider(ui);
+
+            for (nav, icon, tip) in [
+                (Nav::Pan, Icon::Pan, "Pan (left-drag pans; right-drag always pans)"),
+                (Nav::Orbit, Icon::Orbit, "Orbit (left-drag orbits Perspective; on by default there)"),
+                (Nav::Zoom, Icon::Zoom, "Zoom (left-drag zooms; scroll or pinch anywhere)"),
+            ] {
+                if IconButton::new(icon, tip).active(self.nav == nav).show(ui).clicked() {
+                    self.nav = if self.nav == nav { Nav::None } else { nav };
+                }
+            }
+            if IconButton::new(Icon::ZoomExtents, "Zoom extents  F").show(ui).clicked() {
+                self.fit_pending = true;
+            }
+            widgets::divider(ui);
+
+            let modes = [DisplayMode::Wireframe, DisplayMode::Shaded, DisplayMode::XRay];
+            let sel = modes.iter().position(|m| *m == self.mode).unwrap_or(1);
+            if let Some(i) =
+                widgets::segmented(ui, &[SegItem::Text("Wireframe"), SegItem::Text("Shaded"), SegItem::Text("X-ray")], sel)
+            {
+                self.mode = modes[i];
+            }
+
+            // Right cluster, laid out right-to-left; the command box takes the middle.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                let settings = IconButton::new(Icon::Settings, "Settings").show(ui);
+                egui::Popup::menu(&settings).show(|ui| {
+                    ui.set_min_width(200.0);
+                    ui.label(egui::RichText::new("Kerf 0.1").font(FontId::new(12.0, theme::semibold())));
+                    ui.label(egui::RichText::new("Units are millimeters for now.").color(theme::MUTED));
+                });
+                ui.label(egui::RichText::new("mm").color(theme::MUTED));
+                ui.add_space(4.0);
+                let sel = if self.layout == Layout::Four { 0 } else { 1 };
+                if let Some(i) = widgets::segmented(
+                    ui,
+                    &[SegItem::Icon(Icon::OnePane, "Single viewport"), SegItem::Icon(Icon::FourPanes, "Four viewports")],
+                    1 - sel,
+                ) {
+                    self.layout = if i == 1 { Layout::Four } else { Layout::Single(self.active) };
+                }
+                widgets::divider(ui);
+                if IconButton::new(Icon::Ortho, "Ortho: lock to plane axes").active(self.snaps.ortho).show(ui).clicked() {
+                    self.snaps.ortho = !self.snaps.ortho;
+                }
+                if IconButton::new(Icon::Snap, "Object snaps").active(self.snaps.osnap).show(ui).clicked() {
+                    self.snaps.osnap = !self.snaps.osnap;
+                }
+                if IconButton::new(Icon::Grid, "Show grid").active(self.show_grid).show(ui).clicked() {
+                    self.show_grid = !self.show_grid;
+                }
+
+                ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                    self.command_box(ui);
+                });
+            });
+        });
+    }
+
+    fn command_box(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width().min(340.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+        ui.painter().rect_filled(rect, 7, theme::FIELD);
+        let icon_rect = Rect::from_center_size(rect.left_center() + vec2(17.0, 0.0), vec2(14.0, 14.0));
+        icons::paint(ui.painter(), icon_rect, Icon::Search, theme::MUTED, 2.0);
+
+        let chip_w = 26.0;
+        let chip = Rect::from_min_size(rect.right_center() + vec2(-chip_w - 10.0, -9.0), vec2(chip_w, 18.0));
+        ui.painter().rect_stroke(chip, 4, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+        ui.painter().text(chip.center(), Align2::CENTER_CENTER, "⌘K", FontId::proportional(11.0), theme::MUTED);
+
+        let edit_rect = Rect::from_min_max(rect.min + vec2(32.0, 0.0), Pos2::new(chip.min.x - 6.0, rect.max.y));
+        let id = ui.scope_id().with("command");
+        let resp = ui.put(
+            edit_rect,
+            egui::TextEdit::singleline(&mut self.command_text)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .hint_text(egui::RichText::new("Type a command").color(theme::MUTED))
+                .align(Align2::LEFT_CENTER)
+                .margin(egui::Margin::ZERO),
+        );
+        if self.focus_command {
+            resp.request_focus();
+            // Put the caret after any seeded text.
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                let end = egui::text::CCursor::new(self.command_text.chars().count());
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.store(ui.ctx(), id);
+            }
+            self.focus_command = false;
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            self.submit_command();
+            resp.request_focus();
+        }
+        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.command_text.clear();
+            resp.surrender_focus();
+        }
+
+        // Suggestions while typing a command name.
+        let word = self.command_text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        if resp.has_focus() && !word.is_empty() && !self.command_text.contains(' ') {
+            let matches: Vec<&str> = command::COMMAND_NAMES.iter().copied().filter(|c| c.starts_with(&word)).collect();
+            if !matches.is_empty() && !(matches.len() == 1 && matches[0] == word) {
+                egui::Area::new(id.with("suggest"))
+                    .fixed_pos(rect.left_bottom() + vec2(0.0, 4.0))
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(width - 16.0);
+                            for m in matches {
+                                ui.label(egui::RichText::new(command_hint(m)).font(FontId::monospace(11.5)));
+                            }
+                        });
+                    });
+            }
+        }
+    }
+
+    fn left_bar(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(8.0);
+            let tool_btn = |s: &mut Self, ui: &mut egui::Ui, tool: Tool| {
+                let tip = format!("{}  {}", tool.name(), tool.shortcut().unwrap_or(' '));
+                if IconButton::new(tool.icon(), tip).tool().strong(s.tool == tool).show(ui).clicked() {
+                    s.set_tool(tool);
+                }
+            };
+            let later = |ui: &mut egui::Ui, icon: Icon, tip: &str| {
+                IconButton::new(icon, tip).tool().enabled(false).show(ui);
+            };
+            tool_btn(self, ui, Tool::Select);
+            widgets::hdivider(ui);
+            for t in [Tool::Polyline, Tool::Arc, Tool::Circle, Tool::Rectangle, Tool::Curve] {
+                tool_btn(self, ui, t);
+            }
+            widgets::hdivider(ui);
+            tool_btn(self, ui, Tool::Trim);
+            if IconButton::new(Icon::Join, "Join selected curves  J").tool().show(ui).clicked() {
+                self.join_selection();
+            }
+            if IconButton::new(Icon::Explode, "Explode selected curves  X").tool().show(ui).clicked() {
+                self.explode_selection();
+            }
+            widgets::hdivider(ui);
+            tool_btn(self, ui, Tool::Extrude);
+            later(ui, Icon::Revolve, "Revolve (coming later)");
+            widgets::hdivider(ui);
+            later(ui, Icon::Union, "Union (phase 2)");
+            later(ui, Icon::Subtract, "Subtract (phase 2)");
+            later(ui, Icon::Intersect, "Intersect (phase 2)");
+            widgets::hdivider(ui);
+            later(ui, Icon::Fillet, "Fillet (phase 3)");
+            later(ui, Icon::Chamfer, "Chamfer (phase 3)");
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(self.tool.name()).font(FontId::new(11.5, theme::medium())));
+            let fresh = self.message.as_ref().filter(|m| m.at.elapsed() < Duration::from_secs(if m.error { 8 } else { 3 }));
+            match fresh {
+                Some(m) => {
+                    let color = if m.error { theme::ERROR } else { theme::MUTED };
+                    ui.label(egui::RichText::new(&m.text).size(11.5).color(color));
+                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                }
+                None => {
+                    ui.label(egui::RichText::new(tools::prompt(self.tool, &self.draft)).size(11.5).color(theme::MUTED));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                let coords = match self.cursor {
+                    Some((_, p, _)) => format!("x {:.3}  y {:.3}  z {:.3}", p.x, p.y, p.z),
+                    None => "x –  y –  z –".to_string(),
+                };
+                ui.label(egui::RichText::new(coords).font(FontId::monospace(11.5)).color(theme::MUTED));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    // Right-to-left, so in reverse visual order.
+                    if widgets::chip(ui, "Grid", self.snaps.grid, true) {
+                        self.snaps.grid = !self.snaps.grid;
+                    }
+                    widgets::chip(ui, "Int", false, false);
+                    if widgets::chip(ui, "Cen", self.snaps.cen, self.snaps.osnap) {
+                        self.snaps.cen = !self.snaps.cen;
+                    }
+                    if widgets::chip(ui, "Mid", self.snaps.mid, self.snaps.osnap) {
+                        self.snaps.mid = !self.snaps.mid;
+                    }
+                    if widgets::chip(ui, "End", self.snaps.end, self.snaps.osnap) {
+                        self.snaps.end = !self.snaps.end;
+                    }
+                });
+            });
+        });
+    }
+
+    fn panes(&mut self, ui: &mut egui::Ui) {
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0, theme::DIVIDER);
+        let gap = 4.0;
+        let rects: Vec<(usize, Rect)> = match self.layout {
+            Layout::Single(i) => vec![(i, full)],
+            Layout::Four => {
+                let w = (full.width() - gap) / 2.0;
+                let h = (full.height() - gap) / 2.0;
+                // Top | Perspective / Front | Right, as in the design.
+                let cell = |c: f32, r: f32| {
+                    Rect::from_min_size(full.min + vec2(c * (w + gap), r * (h + gap)), vec2(w, h))
+                };
+                vec![(0, cell(0.0, 0.0)), (3, cell(1.0, 0.0)), (1, cell(0.0, 1.0)), (2, cell(1.0, 1.0))]
+            }
+        };
+
+        if self.fit_pending {
+            let mut sizes = [DVec2::new(full.width() as f64, full.height() as f64); 4];
+            for (i, r) in &rects {
+                sizes[*i] = DVec2::new(r.width() as f64, r.height() as f64);
+            }
+            self.fit_all(&sizes);
+            self.fit_pending = false;
+        }
+
+        // Scene geometry is shared by every pane.
+        let key = (self.revision, self.selection.clone(), self.hover);
+        if self.scene_key.as_ref() != Some(&key) {
+            let (data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover);
+            self.renderer.set_scene(&self.render_state.device, &data);
+            if let Some(e) = errors.first() {
+                self.say(e.clone(), true);
+            }
+            self.scene_key = Some(key);
+            self.frame_keys = [0; 4];
+        }
+
+        let mut any_hover = false;
+        for (i, rect) in rects {
+            any_hover |= self.pane(ui, i, rect);
+        }
+        if !any_hover {
+            self.cursor = None;
+            self.trim_preview = None;
+            if self.hover.is_some() {
+                self.hover = None;
+            }
+        }
+    }
+
+    /// One viewport. Returns true if the pointer is over it.
+    fn pane(&mut self, ui: &mut egui::Ui, i: usize, rect: Rect) -> bool {
+        let ppp = ui.ctx().pixels_per_point();
+        let size = DVec2::new(rect.width() as f64, rect.height() as f64);
+        let id = ui.scope_id().with(("pane", i));
+        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        let pointer = ui.input(|inp| inp.pointer.hover_pos());
+        let hovered = pointer.is_some_and(|p| rect.contains(p)) && resp.hovered();
+        let local = |p: Pos2| DVec2::new((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
+
+        // --- navigation
+        let (scroll, zoom, shift) = ui.input(|inp| (inp.smooth_scroll_delta, inp.zoom_delta(), inp.modifiers.shift));
+        if hovered {
+            let px = pointer.map(local).unwrap_or(size * 0.5);
+            let factor = (scroll.y as f64 * 0.004).exp() * zoom as f64;
+            if (factor - 1.0).abs() > 1e-4 {
+                self.cameras[i].zoom_at(factor, px, size);
+            }
+        }
+        let delta = resp.drag_delta();
+        let d = DVec2::new(delta.x as f64, delta.y as f64);
+        let cam = &mut self.cameras[i];
+        // Right or middle drag pans in every view. In Perspective a left drag
+        // orbits (clicks still select and draw), except while the pen is
+        // pulling Bezier handles.
+        if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
+            cam.pan_pixels(d, size);
+        } else if resp.dragged_by(egui::PointerButton::Primary) {
+            match self.nav {
+                Nav::Pan => cam.pan_pixels(d, size),
+                Nav::Orbit if !cam.is_ortho() => cam.orbit(d),
+                Nav::Orbit => cam.pan_pixels(d, size),
+                Nav::Zoom => cam.zoom_at((-d.y * 0.01).exp(), size * 0.5, size),
+                Nav::None if !cam.is_ortho() && self.tool != Tool::Curve => {
+                    if shift { cam.pan_pixels(d, size) } else { cam.orbit(d) }
+                }
+                Nav::None => {}
+            }
+        }
+        if resp.drag_started() || resp.clicked() || resp.secondary_clicked() {
+            self.active = i;
+        }
+
+        // --- cursor and snapping
+        let cam = self.cameras[i].clone();
+        let step = scene::grid_step(&cam, size);
+        let mut cursor_point = None;
+        if hovered && !resp.dragged() {
+            let px = local(pointer.unwrap());
+            let drawing = !self.tool.picks();
+            if drawing {
+                let extra: Vec<DVec3> = self.draft.first_point().into_iter().collect();
+                if let Some(s) = tools::snap(
+                    &cam,
+                    size,
+                    px,
+                    &self.doc,
+                    &mut self.cache,
+                    &self.snaps,
+                    step,
+                    self.draft.last_point(),
+                    &extra,
+                ) {
+                    cursor_point = Some(s.point);
+                    self.cursor = Some((i, s.point, s.kind));
+                }
+            } else {
+                let p = cam.plane_point(px, size);
+                self.cursor = p.map(|p| (i, p, None));
+                let over = tools::pick(&cam, size, px, &self.doc, &mut self.cache);
+                let over = match self.tool {
+                    Tool::Extrude if self.draft.extrude.is_none() => over.filter(|id| {
+                        matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { curve }) if curve.is_closed())
+                    }),
+                    Tool::Extrude => None,
+                    Tool::Trim => over.filter(|id| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { .. }))),
+                    _ => over,
+                };
+                if self.hover != over {
+                    self.hover = over;
+                }
+                if self.tool == Tool::Trim {
+                    self.trim_preview = over.and_then(|id| self.trim_at(id, &cam, size, px)).map(|(id, near, pts)| (i, id, near, pts));
+                }
+                if let Some(e) = self.draft.extrude.as_mut() {
+                    if let Some(t) = tools::extrude_distance(e, cam.ray(px, size)) {
+                        let t = if self.snaps.grid { (t / step).round() * step } else { t };
+                        e.distance = t;
+                    }
+                }
+            }
+        }
+
+        // --- clicks
+        if resp.clicked_by(egui::PointerButton::Primary) && self.nav == Nav::None {
+            let px = local(resp.interact_pointer_pos().unwrap_or(rect.center()));
+            match self.tool {
+                Tool::Select => {
+                    let hit = tools::pick(&cam, size, px, &self.doc, &mut self.cache);
+                    match (hit, shift) {
+                        (Some(id), true) => {
+                            if !self.selection.remove(&id) {
+                                self.selection.insert(id);
+                            }
+                        }
+                        (Some(id), false) => {
+                            self.selection.clear();
+                            self.selection.insert(id);
+                        }
+                        (None, false) => self.selection.clear(),
+                        (None, true) => {}
+                    }
+                }
+                Tool::Extrude => {
+                    if self.draft.extrude.is_some() {
+                        let step = tools::finish(Tool::Extrude, &self.draft);
+                        self.handle_step(step);
+                    } else if let Some(id) = tools::pick(&cam, size, px, &self.doc, &mut self.cache) {
+                        match tools::start_extrude(&self.doc, id) {
+                            Ok(e) => {
+                                self.selection = [id].into();
+                                self.draft.extrude = Some(e);
+                            }
+                            Err(msg) => self.say(msg, true),
+                        }
+                    }
+                }
+                Tool::Curve => {} // handled by the pen below (press/drag/release)
+                Tool::Trim => {
+                    if let Some((_, id, near, _)) = self.trim_preview.take() {
+                        self.run(Command::Trim { id, near });
+                        self.hover = None;
+                    }
+                }
+                tool => {
+                    if let Some(p) = cursor_point {
+                        let close_tol = cam.units_per_pixel(size) * 10.0;
+                        let step = tools::add_point(tool, &mut self.draft, p, cam.kind, close_tol);
+                        self.handle_step(step);
+                    }
+                }
+            }
+        }
+        if resp.secondary_clicked() {
+            let step = tools::finish(self.tool, &self.draft);
+            self.handle_step(step);
+        }
+
+        // --- pen (Curve tool): press places an anchor, dragging pulls its handles
+        if self.tool == Tool::Curve && self.nav == Nav::None {
+            let (pressed, down, released, alt, ppos) = ui.input(|inp| {
+                (
+                    inp.pointer.primary_pressed(),
+                    inp.pointer.primary_down(),
+                    inp.pointer.primary_released(),
+                    inp.modifiers.alt,
+                    inp.pointer.interact_pos(),
+                )
+            });
+            if pressed && hovered && self.draft.pen.is_none() {
+                if let Some(p) = cursor_point {
+                    let px = local(ppos.unwrap_or(rect.center()));
+                    let near = |q: Option<DVec3>| q.and_then(|q| cam.project(q, size)).is_some_and(|s| s.distance(px) < 10.0);
+                    let action = if self.draft.nodes.len() >= 2 && near(self.draft.first_point()) {
+                        tools::PenAction::Close
+                    } else if near(self.draft.last_point()) {
+                        tools::PenAction::EditLastOut
+                    } else {
+                        tools::PenAction::New
+                    };
+                    tools::pen_press(&mut self.draft, p, cam.kind, i, px, action);
+                }
+            }
+            if let Some(pen) = self.draft.pen.clone().filter(|p| p.pane == i) {
+                if let (true, Some(pp)) = (down, ppos) {
+                    let px = local(pp);
+                    let anchor = self.draft.active_node().map(|n| n.p).unwrap_or_default();
+                    let h = if px.distance(pen.press_px) < 3.0 { None } else { cam.plane_point_at(px, size, anchor) };
+                    tools::pen_drag(&mut self.draft, h, alt);
+                }
+                if released || !down {
+                    let step = tools::pen_release(&mut self.draft);
+                    self.handle_step(step);
+                }
+            }
+        }
+
+        // --- render
+        let grid = scene::grid(&cam, size, self.show_grid);
+        let mut overlay: Vec<Segment> = Vec::new();
+        let cursor_here = self.cursor.filter(|c| c.0 == i).map(|c| c.1);
+        if let Some((pi, _, _, pts)) = &self.trim_preview {
+            if *pi == i && self.tool == Tool::Trim {
+                let pts: Vec<[f32; 3]> = pts.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
+                render::polyline(&mut overlay, &pts, theme::AXIS_X, 1.5);
+            }
+        }
+        for pl in tools::preview(self.tool, &self.draft, cursor_here.or(cursor_point)) {
+            let pts: Vec<[f32; 3]> = pl.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
+            render::polyline(&mut overlay, &pts, theme::PREVIEW, 0.75);
+        }
+        let vp = cam.view_proj_f32(size);
+        let eye = if cam.is_ortho() {
+            let b = cam.back();
+            [b.x as f32, b.y as f32, b.z as f32, 0.0]
+        } else {
+            let e = cam.eye();
+            [e.x as f32, e.y as f32, e.z as f32, 1.0]
+        };
+        let size_px = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
+
+        // Skip GPU work when nothing in this pane changed.
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytemuck::cast_slice::<f32, u8>(&vp.to_cols_array()).hash(&mut h);
+            size_px.hash(&mut h);
+            (self.mode as u8).hash(&mut h);
+            bytemuck::cast_slice::<Segment, u8>(&grid).hash(&mut h);
+            bytemuck::cast_slice::<Segment, u8>(&overlay).hash(&mut h);
+            h.finish().max(1)
+        };
+        let tex = {
+            let rs = &self.render_state;
+            let mut egui_renderer = rs.renderer.write();
+            let frame = PaneFrame {
+                size_px,
+                pixels_per_point: ppp,
+                view_proj: vp,
+                eye,
+                mode: self.mode,
+                grid: &grid,
+                overlay: &overlay,
+            };
+            if self.frame_keys[i] == key {
+                self.renderer.texture_for(i)
+            } else {
+                self.frame_keys[i] = key;
+                Some(self.renderer.render_pane(&rs.device, &rs.queue, &mut egui_renderer, i, &frame))
+            }
+        };
+        if let Some(tex) = tex {
+            ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+
+        self.pane_overlays(ui, i, rect, &cam, size);
+        hovered
+    }
+
+    fn pane_overlays(&mut self, ui: &mut egui::Ui, i: usize, rect: Rect, cam: &Camera, size: DVec2) {
+        let painter = ui.painter_at(rect);
+        let to_screen = |p: DVec3| cam.project(p, size).map(|s| rect.min + vec2(s.x as f32, s.y as f32));
+
+        // Grips on selected curves.
+        for id in &self.selection {
+            if let Some(ObjectKind::Curve { curve }) = self.doc.get(*id).map(|o| &o.kind) {
+                for g in curve.grips() {
+                    if let Some(s) = to_screen(g) {
+                        let r = Rect::from_center_size(s, vec2(7.0, 7.0));
+                        painter.rect(r, 0, Color32::WHITE, Stroke::new(1.5, theme::ACCENT), StrokeKind::Middle);
+                    }
+                }
+            }
+        }
+        // Picked points of the current draft.
+        for p in &self.draft.points {
+            if let Some(s) = to_screen(*p) {
+                painter.circle_filled(s, 3.5, theme::TEXT);
+            }
+        }
+        // Pen anchors as squares (the active one solid), handles on the active anchor.
+        let active = self.draft.active_node().copied();
+        if let Some(n) = active {
+            if let Some(a) = to_screen(n.p) {
+                for h in [n.h_in, n.h_out] {
+                    if h.distance(n.p) > 1e-9 {
+                        if let Some(hs) = to_screen(h) {
+                            painter.line_segment([a, hs], Stroke::new(1.0, theme::ACCENT));
+                            painter.circle_filled(hs, 3.5, theme::ACCENT);
+                        }
+                    }
+                }
+            }
+        }
+        for n in &self.draft.nodes {
+            if let Some(s) = to_screen(n.p) {
+                let r = Rect::from_center_size(s, vec2(7.0, 7.0));
+                let fill = if active.is_some_and(|a| a.p == n.p) { theme::ACCENT } else { Color32::WHITE };
+                painter.rect(r, 0, fill, Stroke::new(1.25, theme::ACCENT), StrokeKind::Middle);
+            }
+        }
+        // Snap marker and live measurement.
+        if let Some((ci, p, kind)) = self.cursor {
+            if ci == i && !self.tool.picks() {
+                if let Some(s) = to_screen(p) {
+                    match kind {
+                        Some(SnapKind::Grid) | None => {
+                            painter.circle_stroke(s, 3.0, Stroke::new(1.5, theme::ACCENT));
+                        }
+                        Some(k) => {
+                            let r = Rect::from_center_size(s, vec2(12.0, 12.0));
+                            painter.rect(r, 0, Color32::WHITE, Stroke::new(2.0, theme::ACCENT), StrokeKind::Middle);
+                            let lr = Rect::from_min_size(s + vec2(10.0, 8.0), vec2(30.0, 17.0));
+                            painter.rect_filled(lr, 4, theme::ACCENT_SOFT);
+                            painter.text(lr.center(), Align2::CENTER_CENTER, k.label(), FontId::proportional(10.5), theme::ACCENT_TEXT);
+                        }
+                    }
+                    if let Some(last) = self.draft.last_point().as_ref() {
+                        let len = match self.tool {
+                            Tool::Circle => last.distance(p),
+                            Tool::Rectangle => {
+                                let (r, u) = self.draft.plane.unwrap_or(cam.kind).plane_axes();
+                                let d = p - *last;
+                                return tag(&painter, s, &format!("{:.2} × {:.2}", d.dot(r).abs(), d.dot(u).abs()));
+                            }
+                            _ => last.distance(p),
+                        };
+                        tag(&painter, s, &format!("{len:.2}"));
+                    }
+                }
+            }
+        }
+        if let Some(e) = &self.draft.extrude {
+            if let Some(s) = to_screen(e.origin + e.normal * e.distance) {
+                tag(&painter, s, &format!("{:.2}", e.distance));
+            }
+        }
+
+        // Axis triad in Perspective.
+        if !cam.is_ortho() {
+            let c = rect.left_bottom() + vec2(40.0, -38.0);
+            let (r, u) = cam.screen_axes();
+            for (axis, color, label) in [
+                (DVec3::X, theme::LABEL_X, "X"),
+                (DVec3::Y, theme::LABEL_Y, "Y"),
+                (DVec3::Z, theme::LABEL_Z, "Z"),
+            ] {
+                let v = vec2(axis.dot(r) as f32, -axis.dot(u) as f32) * 18.0;
+                painter.line_segment([c, c + v], Stroke::new(1.5, color));
+                painter.text(c + v * 1.35, Align2::CENTER_CENTER, label, FontId::new(9.0, theme::semibold()), color);
+            }
+        }
+
+        // Pane label (switch view) and maximize.
+        let font = FontId::new(12.0, theme::medium());
+        let label = cam.kind.label();
+        let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::TEXT).size().x;
+        let lrect = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(text_w + 33.0, 26.0));
+        // The active viewport is marked by its label, not a border.
+        let active = i == self.active && self.layout == Layout::Four;
+        let lresp = widgets::pane_button_styled(ui, lrect, ui.scope_id().with(("label", i)), active);
+        let (text_color, chev_color) = if active { (theme::ACCENT_INK, theme::ACCENT_TEXT) } else { (theme::TEXT, theme::MUTED) };
+        ui.painter().text(lrect.left_center() + vec2(9.0, 0.0), Align2::LEFT_CENTER, label, font, text_color);
+        let chev = Rect::from_center_size(lrect.right_center() - vec2(13.0, 0.0), vec2(9.0, 9.0));
+        icons::paint(ui.painter(), chev, Icon::Chevron, chev_color, 2.5);
+        egui::Popup::menu(&lresp).show(|ui| {
+            for kind in ViewKind::ALL {
+                if ui.selectable_label(kind == cam.kind, kind.label()).clicked() {
+                    let mut c = Camera::new(kind);
+                    c.target = self.cameras[i].target;
+                    self.cameras[i] = c;
+                    self.fit_pending = self.doc.objects.is_empty();
+                }
+            }
+        });
+        if lresp.double_clicked() {
+            self.toggle_max(i);
+        }
+
+        let mrect = Rect::from_min_size(rect.right_top() + vec2(-36.0, 10.0), vec2(26.0, 26.0));
+        let maximized = matches!(self.layout, Layout::Single(_));
+        let mresp = widgets::pane_button(ui, mrect, ui.scope_id().with(("max", i)))
+            .on_hover_text(if maximized { "Back to four views" } else { "Maximize this view" });
+        let icon = if maximized { Icon::Restore } else { Icon::Maximize };
+        icons::paint(ui.painter(), Rect::from_center_size(mrect.center(), vec2(12.0, 12.0)), icon, theme::MUTED, 1.8);
+        if mresp.clicked() {
+            self.toggle_max(i);
+        }
+
+    }
+
+    /// The piece of curve `id` a trim at pixel `px` would remove.
+    fn trim_at(&self, id: ObjectId, cam: &Camera, size: DVec2, px: DVec2) -> Option<(ObjectId, DVec3, Vec<DVec3>)> {
+        let ObjectKind::Curve { curve } = &self.doc.get(id)?.kind else { return None };
+        // Nearest point on the curve to the cursor, measured on screen.
+        let near = curve
+            .sample(0.01)
+            .into_iter()
+            .filter_map(|p| cam.project(p, size).map(|s| (s.distance(px), p)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?
+            .1;
+        let cutters: Vec<_> = self
+            .doc
+            .objects
+            .iter()
+            .filter(|o| o.id != id)
+            .filter_map(|o| match &o.kind {
+                ObjectKind::Curve { curve } => Some(curve.clone()),
+                _ => None,
+            })
+            .collect();
+        let split = kerf_core::curves::trim_split(curve, &cutters, near).ok()?;
+        let mut pts: Vec<DVec3> = split.removed.first().map(|s| s.start()).into_iter().collect();
+        for sg in &split.removed {
+            pts.extend(sg.sample(0.01).into_iter().skip(1).map(|(_, p)| p));
+        }
+        Some((id, near, pts))
+    }
+
+    fn toggle_max(&mut self, i: usize) {
+        self.layout = match self.layout {
+            Layout::Single(_) => Layout::Four,
+            Layout::Four => Layout::Single(i),
+        };
+        self.active = i;
+    }
+}
+
+fn tag(painter: &egui::Painter, at: Pos2, text: &str) {
+    let font = FontId::monospace(12.0);
+    let galley = painter.layout_no_wrap(text.to_string(), font, Color32::WHITE);
+    let r = Rect::from_min_size(at + vec2(14.0, -34.0), galley.size() + vec2(16.0, 8.0));
+    painter.rect_filled(r, 6, theme::TEXT);
+    painter.galley(r.min + vec2(8.0, 4.0), galley, Color32::WHITE);
+}
+
+fn command_hint(name: &str) -> &'static str {
+    match name {
+        "line" => "line x,y x,y",
+        "polyline" => "polyline x,y x,y … [close]",
+        "rect" => "rect x,y x,y",
+        "circle" => "circle x,y radius",
+        "arc" => "arc start through end",
+        "extrude" => "extrude <id|last> distance",
+        "delete" => "delete <id> …",
+        _ => "",
+    }
+}
+
+/// `KERF_SCREENSHOT=out.png` saves the window after startup, so scripts (and
+/// Claude) can see the GUI. `KERF_SCREENSHOT_EXIT=1` quits after saving.
+fn screenshot_hook(ctx: &egui::Context, frame: u64) {
+    let Some(path) = std::env::var_os("KERF_SCREENSHOT").map(PathBuf::from) else { return };
+    if frame < 12 {
+        ctx.request_repaint();
+    }
+    if frame != 12 {
+        return;
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+        let save = || -> anyhow::Result<()> {
+            let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            let mut enc = png::Encoder::new(file, img.size[0] as u32, img.size[1] as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header()?;
+            w.write_image_data(bytemuck::cast_slice(&img.pixels))?;
+            Ok(())
+        };
+        match save() {
+            Ok(()) => eprintln!("kerf: saved screenshot to {}", path.display()),
+            Err(e) => eprintln!("kerf: screenshot failed: {e:#}"),
+        }
+        if std::env::var_os("KERF_SCREENSHOT_EXIT").is_some() {
+            std::process::exit(0);
+        }
+    })));
+}
+
+fn file_name(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn mtime(p: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+impl eframe::App for KerfApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.frames += 1;
+        screenshot_hook(&ctx, self.frames);
+        self.watch_disk(&ctx);
+        self.shortcuts(&ctx);
+
+        let bar = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(0, 6));
+        egui::Panel::top("top").exact_size(44.0).frame(bar).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status").exact_size(28.0).frame(egui::Frame::new().fill(theme::BG)).show_separator_line(false).show(ui, |ui| {
+            self.status_bar(ui)
+        });
+        egui::Panel::left("tools").exact_size(52.0).resizable(false).frame(egui::Frame::new().fill(theme::BG)).show_separator_line(false).show(ui, |ui| {
+            self.left_bar(ui)
+        });
+        egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui));
+
+        // Hairlines between chrome and content, as in the design.
+        let r = ctx.content_rect();
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("chrome-lines")));
+        let line = Stroke::new(1.0, theme::BORDER);
+        p.hline(r.x_range(), r.min.y + 44.0, line);
+        p.hline(r.x_range(), r.max.y - 28.0, line);
+        p.vline(r.min.x + 52.0, (r.min.y + 44.0)..=(r.max.y - 28.0), line);
+    }
+}

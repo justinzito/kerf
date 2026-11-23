@@ -1,0 +1,317 @@
+//! Text commands. The same grammar drives the GUI command box and the CLI,
+//! so anything you can click, Claude can type.
+//!
+//! ```text
+//! line 0,0 10,0
+//! polyline 0,0 10,0 10,5 0,5 close
+//! rect 0,0 10,5
+//! circle 0,0 4
+//! arc 0,0 5,5 10,0
+//! bezier 0,0 10,0>15,5 10,10 close   (anchor[<in][>out]; one handle mirrors)
+//! trim 3 5,2            (cut curve 3 back to its crossings; removes the piece near 5,2)
+//! join 1 2 3
+//! explode 4
+//! extrude 3 20          (object id, or `last`)
+//! delete 3 4
+//! ```
+//! Points are `x,y` (z = 0, the Top construction plane) or `x,y,z`.
+
+use crate::doc::{Document, ObjectId, ObjectKind, SolidRecipe};
+use crate::geom::{BezierNode, Curve};
+use anyhow::{Context, anyhow, bail, ensure};
+use glam::DVec3;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    AddCurve(Curve),
+    Extrude { id: ObjectId, distance: f64 },
+    Delete(Vec<ObjectId>),
+    Trim { id: ObjectId, near: DVec3 },
+    Join(Vec<ObjectId>),
+    Explode(Vec<ObjectId>),
+}
+
+/// What a command did, for the status bar and CLI output.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Created(ObjectId),
+    Deleted(Vec<ObjectId>),
+    /// Objects replaced by others (trim, join, explode).
+    Changed { created: Vec<ObjectId>, deleted: Vec<ObjectId> },
+}
+
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "extrude", "delete"];
+
+pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
+    let mut words = input.split_whitespace();
+    let name = words.next().ok_or_else(|| anyhow!("empty command"))?.to_ascii_lowercase();
+    let args: Vec<&str> = words.collect();
+    let pts = |args: &[&str]| args.iter().map(|a| parse_point(a)).collect::<anyhow::Result<Vec<_>>>();
+
+    Ok(match name.as_str() {
+        "line" => {
+            let p = pts(&args)?;
+            ensure!(p.len() == 2, "line needs 2 points: line x,y x,y");
+            Command::AddCurve(Curve::Line { a: p[0], b: p[1] })
+        }
+        "polyline" | "pl" => {
+            let closed = args.last().is_some_and(|a| a.eq_ignore_ascii_case("close"));
+            let p = pts(if closed { &args[..args.len() - 1] } else { &args })?;
+            ensure!(p.len() >= 2, "polyline needs at least 2 points");
+            ensure!(!closed || p.len() >= 3, "a closed polyline needs at least 3 points");
+            Command::AddCurve(Curve::Polyline { points: p, closed })
+        }
+        "rect" | "rectangle" => {
+            let p = pts(&args)?;
+            ensure!(p.len() == 2, "rect needs 2 opposite corners: rect x,y x,y");
+            ensure!((p[0].z - p[1].z).abs() < 1e-12, "rect corners must share a z (draw on the Top plane)");
+            let (a, c) = (p[0], p[1]);
+            ensure!((a.x - c.x).abs() > 1e-12 && (a.y - c.y).abs() > 1e-12, "rect has zero width or height");
+            Command::AddCurve(Curve::Polyline {
+                points: vec![a, DVec3::new(c.x, a.y, a.z), c, DVec3::new(a.x, c.y, a.z)],
+                closed: true,
+            })
+        }
+        "circle" => {
+            ensure!(args.len() == 2, "circle needs a center and radius: circle x,y r");
+            let center = parse_point(args[0])?;
+            let radius: f64 = args[1].parse().context("radius must be a number")?;
+            ensure!(radius > 0.0, "radius must be positive");
+            Command::AddCurve(Curve::Circle { center, normal: DVec3::Z, radius })
+        }
+        "arc" => {
+            let p = pts(&args)?;
+            ensure!(p.len() == 3, "arc needs start, point on arc, end: arc x,y x,y x,y");
+            ensure!(crate::geom::arc_frame(p[0], p[1], p[2]).is_some(), "arc points are collinear");
+            Command::AddCurve(Curve::Arc { start: p[0], mid: p[1], end: p[2] })
+        }
+        "bezier" | "curve" => {
+            let closed = args.last().is_some_and(|a| a.eq_ignore_ascii_case("close"));
+            let toks = if closed { &args[..args.len() - 1] } else { &args[..] };
+            let nodes = toks.iter().map(|t| parse_node(t)).collect::<anyhow::Result<Vec<_>>>()?;
+            ensure!(nodes.len() >= 2, "bezier needs at least 2 anchors");
+            Command::AddCurve(Curve::Bezier { nodes, closed })
+        }
+        "extrude" | "ext" => {
+            ensure!(args.len() == 2, "extrude needs an object and distance: extrude <id|last> 10");
+            let id = parse_id(args[0], doc)?;
+            let distance: f64 = args[1].parse().context("distance must be a number")?;
+            ensure!(distance.abs() > 1e-9, "distance can't be zero");
+            Command::Extrude { id, distance }
+        }
+        "trim" => {
+            ensure!(args.len() == 2, "trim needs a curve and a point near the piece to remove: trim <id> x,y");
+            Command::Trim { id: parse_id(args[0], doc)?, near: parse_point(args[1])? }
+        }
+        "join" => {
+            ensure!(args.len() >= 2, "join needs at least two curves: join <id> <id> ...");
+            Command::Join(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
+        }
+        "explode" => {
+            ensure!(!args.is_empty(), "explode needs at least one curve");
+            Command::Explode(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
+        }
+        "delete" | "del" => {
+            ensure!(!args.is_empty(), "delete needs at least one object id");
+            Command::Delete(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
+        }
+        other => bail!("unknown command `{other}`. Try: {}", COMMAND_NAMES.join(", ")),
+    })
+}
+
+/// Apply a command. Validates against the document; the kernel isn't touched
+/// here, so a bad profile is caught when the solid is built and shown.
+pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
+    match cmd {
+        Command::AddCurve(curve) => Ok(Outcome::Created(add_curve(doc, curve))),
+        Command::Trim { id, near } => {
+            let target = curve_of(doc, id)?.clone();
+            let cutters: Vec<Curve> = doc
+                .objects
+                .iter()
+                .filter(|o| o.id != id)
+                .filter_map(|o| match &o.kind {
+                    ObjectKind::Curve { curve } => Some(curve.clone()),
+                    _ => None,
+                })
+                .collect();
+            let keep = crate::curves::trim(&target, &cutters, near).map_err(|e| anyhow!(e))?;
+            doc.remove(id);
+            let created = keep.into_iter().map(|c| add_curve(doc, c)).collect();
+            Ok(Outcome::Changed { created, deleted: vec![id] })
+        }
+        Command::Join(ids) => {
+            let curves = ids.iter().map(|id| curve_of(doc, *id).cloned()).collect::<anyhow::Result<Vec<_>>>()?;
+            let joined = crate::curves::join(&curves);
+            ensure!(joined.len() < curves.len(), "nothing to join: none of those curves' ends touch");
+            for id in &ids {
+                doc.remove(*id);
+            }
+            let created = joined.into_iter().map(|c| add_curve(doc, c)).collect();
+            Ok(Outcome::Changed { created, deleted: ids })
+        }
+        Command::Explode(ids) => {
+            let mut created = Vec::new();
+            let mut deleted = Vec::new();
+            for id in ids {
+                if let Some(parts) = crate::curves::explode(curve_of(doc, id)?) {
+                    doc.remove(id);
+                    deleted.push(id);
+                    created.extend(parts.into_iter().map(|c| add_curve(doc, c)));
+                }
+            }
+            ensure!(!deleted.is_empty(), "nothing to explode: those curves are already single segments");
+            Ok(Outcome::Changed { created, deleted })
+        }
+        Command::Extrude { id, distance } => {
+            let obj = doc.get(id).ok_or_else(|| anyhow!("no object {id}"))?;
+            let ObjectKind::Curve { curve } = &obj.kind else { bail!("object {id} is not a curve") };
+            ensure!(curve.is_closed(), "object {id} is an open curve; extrude needs a closed one");
+            let normal = extrude_normal(curve).ok_or_else(|| anyhow!("object {id} isn't planar"))?;
+            let recipe = SolidRecipe::Extrude { profile: curve.clone(), direction: normal * distance };
+            doc.remove(id);
+            Ok(Outcome::Created(doc.add("Solid", ObjectKind::Solid { recipe })))
+        }
+        Command::Delete(ids) => {
+            for id in &ids {
+                ensure!(doc.get(*id).is_some(), "no object {id}");
+            }
+            for id in &ids {
+                doc.remove(*id);
+            }
+            Ok(Outcome::Deleted(ids))
+        }
+    }
+}
+
+fn curve_of(doc: &Document, id: ObjectId) -> anyhow::Result<&Curve> {
+    match doc.get(id).map(|o| &o.kind) {
+        Some(ObjectKind::Curve { curve }) => Ok(curve),
+        Some(_) => bail!("object {id} is not a curve"),
+        None => bail!("no object {id}"),
+    }
+}
+
+fn add_curve(doc: &mut Document, curve: Curve) -> ObjectId {
+    let prefix = match &curve {
+        Curve::Line { .. } => "Line",
+        Curve::Arc { .. } => "Arc",
+        Curve::Circle { .. } => "Circle",
+        Curve::Polyline { .. } => "Polyline",
+        Curve::Bezier { .. } => "Curve",
+        Curve::PolyCurve { .. } => "Polycurve",
+    };
+    doc.add(prefix, ObjectKind::Curve { curve })
+}
+
+/// Direction a positive extrude distance goes: the profile's plane normal,
+/// flipped so it points up (+Z, else +Y, else +X) regardless of winding.
+pub fn extrude_normal(curve: &Curve) -> Option<DVec3> {
+    let n = curve.plane_normal()?;
+    let key = if n.z.abs() > 1e-9 { n.z } else if n.y.abs() > 1e-9 { n.y } else { n.x };
+    Some(if key < 0.0 { -n } else { n })
+}
+
+pub fn parse_point(s: &str) -> anyhow::Result<DVec3> {
+    let v: Vec<f64> = s
+        .split(',')
+        .map(|c| c.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("`{s}` is not a point (use x,y or x,y,z)"))?;
+    match v[..] {
+        [x, y] => Ok(DVec3::new(x, y, 0.0)),
+        [x, y, z] => Ok(DVec3::new(x, y, z)),
+        _ => bail!("`{s}` is not a point (use x,y or x,y,z)"),
+    }
+}
+
+/// `x,y` corner; `x,y>ox,oy` out handle (in mirrors); `x,y<ix,iy` in handle
+/// (out mirrors); `x,y<ix,iy>ox,oy` both, independent.
+pub fn parse_node(s: &str) -> anyhow::Result<BezierNode> {
+    let (head, out) = match s.split_once('>') {
+        Some((h, o)) => (h, Some(parse_point(o)?)),
+        None => (s, None),
+    };
+    let (anchor, inn) = match head.split_once('<') {
+        Some((a, i)) => (a, Some(parse_point(i)?)),
+        None => (head, None),
+    };
+    let p = parse_point(anchor)?;
+    let mirror = |h: DVec3| p * 2.0 - h;
+    let (h_in, h_out) = match (inn, out) {
+        (Some(i), Some(o)) => (i, o),
+        (Some(i), None) => (i, mirror(i)),
+        (None, Some(o)) => (mirror(o), o),
+        (None, None) => (p, p),
+    };
+    Ok(BezierNode { p, h_in, h_out })
+}
+
+fn parse_id(s: &str, doc: &Document) -> anyhow::Result<ObjectId> {
+    if s.eq_ignore_ascii_case("last") {
+        return doc.last_id().ok_or_else(|| anyhow!("document is empty"));
+    }
+    s.trim_start_matches('#').parse().with_context(|| format!("`{s}` is not an object id"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(doc: &mut Document, s: &str) -> anyhow::Result<Outcome> {
+        let c = parse(s, doc)?;
+        apply(c, doc)
+    }
+
+    #[test]
+    fn rect_then_extrude() {
+        let mut d = Document::new();
+        assert_eq!(run(&mut d, "rect 0,0 10,5").unwrap(), Outcome::Created(1));
+        assert_eq!(run(&mut d, "extrude last 3").unwrap(), Outcome::Created(2));
+        assert_eq!(d.objects.len(), 1);
+        let ObjectKind::Solid { recipe: SolidRecipe::Extrude { direction, .. } } = &d.objects[0].kind else {
+            panic!()
+        };
+        assert!((*direction - DVec3::new(0.0, 0.0, 3.0)).length() < 1e-9);
+    }
+
+    #[test]
+    fn bezier_command_mirrors_handles() {
+        let mut d = Document::new();
+        run(&mut d, "bezier 0,0 10,0>15,5 10,10 close").unwrap();
+        let ObjectKind::Curve { curve: Curve::Bezier { nodes, closed } } = &d.objects[0].kind else { panic!() };
+        assert!(*closed);
+        assert_eq!(nodes[1].h_in, DVec3::new(5.0, -5.0, 0.0));
+        assert_eq!(nodes[0].h_in, nodes[0].p);
+        assert_eq!(run(&mut d, "extrude last 4").unwrap(), Outcome::Created(2));
+    }
+
+    #[test]
+    fn trim_join_explode_commands() {
+        let mut d = Document::new();
+        run(&mut d, "line 0,0 10,0").unwrap();
+        run(&mut d, "line 5,-5 5,5").unwrap();
+        let Outcome::Changed { created, deleted } = run(&mut d, "trim 1 8,0").unwrap() else { panic!() };
+        assert_eq!((created.len(), deleted), (1, vec![1]));
+        run(&mut d, "line 5,0 5,8").unwrap();
+        assert!(run(&mut d, "join 3 2").is_err(), "line 2 crosses but its ends don't touch line 3's");
+        run(&mut d, "join 3 4").unwrap();
+        let Outcome::Changed { created, .. } = run(&mut d, "explode last").unwrap() else { panic!() };
+        assert_eq!(created.len(), 2);
+    }
+
+    #[test]
+    fn open_curve_cannot_extrude() {
+        let mut d = Document::new();
+        run(&mut d, "line 0,0 1,0").unwrap();
+        assert!(run(&mut d, "extrude 1 2").is_err());
+    }
+
+    #[test]
+    fn bad_input_errors() {
+        let d = Document::new();
+        assert!(parse("circle 0,0 -1", &d).is_err());
+        assert!(parse("arc 0,0 1,0 2,0", &d).is_err());
+        assert!(parse("frobnicate", &d).is_err());
+    }
+}

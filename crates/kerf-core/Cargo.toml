@@ -1,0 +1,14 @@
+[package]
+name = "kerf-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+opencascade = "0.3"
+# opencascade 0.3 is pinned to glam 0.24; converted at the kernel boundary.
+glam_occ = { package = "glam", version = "0.24" }

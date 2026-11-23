@@ -1,0 +1,784 @@
+//! Interactive drawing tools, object snaps and picking.
+
+use crate::camera::{Camera, ViewKind};
+use crate::icons::Icon;
+use crate::scene::TessCache;
+use glam::{DVec2, DVec3};
+use kerf_core::command::{Command, extrude_normal};
+use kerf_core::geom::{BezierNode, Curve, arc_frame, bezier_segments, cubic};
+use kerf_core::{Document, ObjectId, ObjectKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Polyline,
+    Arc,
+    Circle,
+    Rectangle,
+    Curve,
+    Trim,
+    Extrude,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 8] =
+        [Tool::Select, Tool::Polyline, Tool::Arc, Tool::Circle, Tool::Rectangle, Tool::Curve, Tool::Trim, Tool::Extrude];
+
+    /// Tools that pick existing objects instead of placing new points.
+    pub fn picks(self) -> bool {
+        matches!(self, Tool::Select | Tool::Extrude | Tool::Trim)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Polyline => "Polyline",
+            Tool::Arc => "Arc",
+            Tool::Circle => "Circle",
+            Tool::Rectangle => "Rectangle",
+            Tool::Curve => "Curve",
+            Tool::Trim => "Trim",
+            Tool::Extrude => "Extrude",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Tool::Select => Icon::Select,
+            Tool::Polyline => Icon::Polyline,
+            Tool::Arc => Icon::Arc,
+            Tool::Circle => Icon::Circle,
+            Tool::Rectangle => Icon::Rectangle,
+            Tool::Curve => Icon::Curve,
+            Tool::Trim => Icon::Trim,
+            Tool::Extrude => Icon::Extrude,
+        }
+    }
+
+    pub fn shortcut(self) -> Option<char> {
+        Some(match self {
+            Tool::Select => 'V',
+            Tool::Polyline => 'P',
+            Tool::Arc => 'A',
+            Tool::Circle => 'C',
+            Tool::Rectangle => 'R',
+            Tool::Curve => 'B',
+            Tool::Trim => 'T',
+            Tool::Extrude => 'E',
+        })
+    }
+}
+
+/// Extrude in progress: the profile picked and the live distance.
+#[derive(Clone, Debug)]
+pub struct ExtrudeDraft {
+    pub id: ObjectId,
+    pub profile: Curve,
+    pub normal: DVec3,
+    pub origin: DVec3,
+    pub distance: f64,
+}
+
+/// What a pen press is doing until the button comes up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PenAction {
+    /// Placing a new anchor; dragging pulls symmetric handles.
+    New,
+    /// Pressed on the start anchor: closing the path; dragging shapes it.
+    Close,
+    /// Pressed on the last anchor: re-pull (or, with a click, remove) its out handle.
+    EditLastOut,
+}
+
+#[derive(Clone, Debug)]
+pub struct PenDrag {
+    pub pane: usize,
+    pub action: PenAction,
+    pub press_px: DVec2,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Draft {
+    pub points: Vec<DVec3>,
+    /// Anchors of a Bezier being drawn with the pen (Curve tool).
+    pub nodes: Vec<BezierNode>,
+    pub pen: Option<PenDrag>,
+    /// The view whose construction plane this draft lives on.
+    pub plane: Option<ViewKind>,
+    pub extrude: Option<ExtrudeDraft>,
+}
+
+impl Draft {
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty() && self.nodes.is_empty() && self.extrude.is_none()
+    }
+
+    pub fn last_point(&self) -> Option<DVec3> {
+        self.nodes.last().map(|n| n.p).or_else(|| self.points.last().copied())
+    }
+
+    pub fn first_point(&self) -> Option<DVec3> {
+        self.nodes.first().map(|n| n.p).or_else(|| self.points.first().copied())
+    }
+
+    /// Undo the last picked point (Delete while drawing).
+    pub fn pop(&mut self) -> bool {
+        self.pen = None;
+        self.nodes.pop().is_some() || self.points.pop().is_some()
+    }
+
+    /// The anchor whose handles are shown: the one being placed or edited.
+    pub fn active_node(&self) -> Option<&BezierNode> {
+        match self.pen.as_ref().map(|p| p.action) {
+            Some(PenAction::Close) => self.nodes.first(),
+            _ => self.nodes.last(),
+        }
+    }
+}
+
+pub enum Step {
+    Continue,
+    Done(Command),
+    Invalid(String),
+}
+
+pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
+    let n = d.points.len();
+    match tool {
+        Tool::Select => "Click to select, Shift to add. Delete removes.",
+        Tool::Polyline => match n {
+            0 => "Pick start point",
+            1 => "Pick next point",
+            _ => "Pick next point, click the start to close, Enter to finish",
+        },
+        Tool::Arc => ["Pick start point", "Pick end point", "Pick a point on the arc"][n.min(2)],
+        Tool::Circle => ["Pick center", "Pick radius, or type it"][n.min(1)],
+        Tool::Rectangle => ["Pick first corner", "Pick opposite corner"][n.min(1)],
+        Tool::Curve => match d.nodes.len() {
+            0 => "Click for a corner point, drag for a smooth point",
+            1 => "Click or drag the next point",
+            _ => "Click or drag the next point. Click the start to close, Enter to finish, ⌥-drag breaks a handle",
+        },
+        Tool::Trim => "Hover a piece of a curve to preview, click to cut it away",
+        Tool::Extrude => {
+            if d.extrude.is_some() {
+                "Drag to set distance, click or type it"
+            } else {
+                "Pick a closed curve to extrude"
+            }
+        }
+    }
+}
+
+pub fn rect(a: DVec3, c: DVec3, plane: ViewKind) -> Option<Curve> {
+    let (r, u) = plane.plane_axes();
+    let d = c - a;
+    let (w, h) = (d.dot(r), d.dot(u));
+    if w.abs() < 1e-9 || h.abs() < 1e-9 {
+        return None;
+    }
+    Some(Curve::Polyline { points: vec![a, a + r * w, a + r * w + u * h, a + u * h], closed: true })
+}
+
+fn circle(center: DVec3, radius: f64, plane: ViewKind) -> Option<Curve> {
+    (radius > 1e-9).then(|| Curve::Circle { center, normal: plane.plane_normal().abs(), radius })
+}
+
+/// Add a clicked point. Returns a command when the tool has what it needs.
+pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol: f64) -> Step {
+    let plane = *d.plane.get_or_insert(view);
+    match tool {
+        Tool::Polyline => {
+            if d.points.len() >= 3 && p.distance(d.points[0]) < close_tol {
+                return Step::Done(Command::AddCurve(Curve::Polyline { points: d.points.clone(), closed: true }));
+            }
+            if d.points.last().is_some_and(|l| l.distance(p) < 1e-9) {
+                return Step::Continue;
+            }
+            d.points.push(p);
+        }
+        Tool::Arc => {
+            d.points.push(p);
+            if d.points.len() == 3 {
+                // Picked as start, end, through; stored as start, through, end.
+                let (s, e, m) = (d.points[0], d.points[1], d.points[2]);
+                if arc_frame(s, m, e).is_none() {
+                    d.points.pop();
+                    return Step::Invalid("Arc points are in a line".into());
+                }
+                return Step::Done(Command::AddCurve(Curve::Arc { start: s, mid: m, end: e }));
+            }
+        }
+        Tool::Circle => {
+            d.points.push(p);
+            if d.points.len() == 2 {
+                let c = circle(d.points[0], d.points[0].distance(p), plane);
+                return match c {
+                    Some(c) => Step::Done(Command::AddCurve(c)),
+                    None => {
+                        d.points.pop();
+                        Step::Invalid("Radius can't be zero".into())
+                    }
+                };
+            }
+        }
+        Tool::Rectangle => {
+            d.points.push(p);
+            if d.points.len() == 2 {
+                return match rect(d.points[0], p, plane) {
+                    Some(c) => Step::Done(Command::AddCurve(c)),
+                    None => {
+                        d.points.pop();
+                        Step::Invalid("Rectangle has zero width or height".into())
+                    }
+                };
+            }
+        }
+        Tool::Curve => {
+            // Typed coordinates add corner anchors.
+            d.nodes.push(BezierNode::corner(p));
+        }
+        Tool::Select | Tool::Extrude | Tool::Trim => {}
+    }
+    Step::Continue
+}
+
+/// Pen press: start an anchor, close the path, or edit the last anchor.
+pub fn pen_press(d: &mut Draft, p: DVec3, view: ViewKind, pane: usize, press_px: DVec2, action: PenAction) {
+    d.plane.get_or_insert(view);
+    if action == PenAction::New {
+        d.nodes.push(BezierNode::corner(p));
+    }
+    d.pen = Some(PenDrag { pane, action, press_px });
+}
+
+/// Pen drag: `h` is the handle point under the cursor, or None while the
+/// pointer is still within a few pixels of the press (a plain click).
+pub fn pen_drag(d: &mut Draft, h: Option<DVec3>, alt: bool) {
+    let Some(pen) = d.pen.clone() else { return };
+    let idx = match pen.action {
+        PenAction::Close => 0,
+        _ => d.nodes.len().saturating_sub(1),
+    };
+    let Some(n) = d.nodes.get_mut(idx) else { return };
+    let mirror = |n: &BezierNode, h: DVec3| n.p * 2.0 - h;
+    match (pen.action, h) {
+        (PenAction::New, None) => {
+            n.h_out = n.p;
+            n.h_in = n.p;
+        }
+        (PenAction::New, Some(h)) => {
+            // Drag points the way the path is heading; ⌥ leaves the in handle where it was.
+            if !alt {
+                n.h_in = mirror(n, h);
+            }
+            n.h_out = h;
+        }
+        (PenAction::Close, Some(h)) => {
+            n.h_in = mirror(n, h);
+            if !alt {
+                n.h_out = h;
+            }
+        }
+        (PenAction::Close, None) => {}
+        (PenAction::EditLastOut, h) => n.h_out = h.unwrap_or(n.p),
+    }
+}
+
+pub fn pen_release(d: &mut Draft) -> Step {
+    match d.pen.take().map(|p| p.action) {
+        Some(PenAction::Close) if d.nodes.len() >= 2 => {
+            Step::Done(Command::AddCurve(Curve::Bezier { nodes: d.nodes.clone(), closed: true }))
+        }
+        _ => Step::Continue,
+    }
+}
+
+/// Enter / right-click: finish what can be finished.
+pub fn finish(tool: Tool, d: &Draft) -> Step {
+    match tool {
+        Tool::Polyline if d.points.len() >= 2 => {
+            Step::Done(Command::AddCurve(Curve::Polyline { points: d.points.clone(), closed: false }))
+        }
+        Tool::Curve if d.nodes.len() >= 2 => {
+            Step::Done(Command::AddCurve(Curve::Bezier { nodes: d.nodes.clone(), closed: false }))
+        }
+        Tool::Extrude => match &d.extrude {
+            Some(e) if e.distance.abs() > 1e-9 => Step::Done(Command::Extrude { id: e.id, distance: e.distance }),
+            Some(_) => Step::Invalid("Distance can't be zero".into()),
+            None => Step::Continue,
+        },
+        _ => Step::Continue,
+    }
+}
+
+/// A typed number while drawing: radius for circles, distance for extrude.
+pub fn typed_number(tool: Tool, d: &mut Draft, v: f64) -> Option<Step> {
+    match tool {
+        Tool::Circle if d.points.len() == 1 => {
+            let plane = d.plane.unwrap_or(ViewKind::Top);
+            Some(match circle(d.points[0], v, plane) {
+                Some(c) => Step::Done(Command::AddCurve(c)),
+                None => Step::Invalid("Radius must be positive".into()),
+            })
+        }
+        Tool::Extrude => {
+            let e = d.extrude.as_mut()?;
+            e.distance = v;
+            Some(finish(tool, d))
+        }
+        _ => None,
+    }
+}
+
+pub fn start_extrude(doc: &Document, id: ObjectId) -> Result<ExtrudeDraft, String> {
+    let obj = doc.get(id).ok_or("No such object")?;
+    let ObjectKind::Curve { curve } = &obj.kind else { return Err("Pick a curve, not a solid".into()) };
+    if !curve.is_closed() {
+        return Err("That curve is open; extrude needs a closed curve".into());
+    }
+    let normal = extrude_normal(curve).ok_or("That curve isn't planar")?;
+    let pts = curve.sample(0.05);
+    let origin = pts.iter().copied().sum::<DVec3>() / pts.len() as f64;
+    Ok(ExtrudeDraft { id, profile: curve.clone(), normal, origin, distance: 0.0 })
+}
+
+/// Distance along the extrude axis closest to the cursor ray.
+pub fn extrude_distance(e: &ExtrudeDraft, ray: (DVec3, DVec3)) -> Option<f64> {
+    let (o, d) = ray;
+    let w0 = e.origin - o;
+    let (a, b, c) = (e.normal.dot(e.normal), e.normal.dot(d), d.dot(d));
+    let (dd, ee) = (e.normal.dot(w0), d.dot(w0));
+    let den = a * c - b * b;
+    if den.abs() < 1e-9 {
+        return None; // looking straight down the axis
+    }
+    Some((b * ee - c * dd) / den)
+}
+
+/// Rubber-band preview polylines for the current draft.
+pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> {
+    let mut out = Vec::new();
+    let plane = d.plane.unwrap_or(ViewKind::Top);
+    if let Some(e) = &d.extrude {
+        let off = e.normal * e.distance;
+        let base = e.profile.sample(0.02);
+        out.push(base.iter().map(|p| *p + off).collect());
+        let rails: Vec<DVec3> = match &e.profile {
+            Curve::Circle { center, normal, radius } => {
+                let (u, v) = kerf_core::geom::basis(*normal);
+                vec![*center + u * *radius, *center - u * *radius, *center + v * *radius, *center - v * *radius]
+            }
+            c => c.grips(),
+        };
+        for r in rails {
+            out.push(vec![r, r + off]);
+        }
+        return out;
+    }
+    if tool == Tool::Curve {
+        if d.nodes.is_empty() {
+            return out;
+        }
+        let closing = d.pen.as_ref().is_some_and(|p| p.action == PenAction::Close);
+        let mut nodes = d.nodes.clone();
+        // Rubber band to the cursor only between presses.
+        if let (None, Some(c)) = (&d.pen, cursor) {
+            nodes.push(BezierNode::corner(c));
+        }
+        out.push(Curve::Bezier { nodes, closed: closing }.sample(0.01));
+        return out;
+    }
+    let Some(c) = cursor else {
+        if d.points.len() > 1 {
+            out.push(d.points.clone());
+        }
+        return out;
+    };
+    let pts = &d.points;
+    match tool {
+        Tool::Polyline if !pts.is_empty() => {
+            let mut v = pts.clone();
+            v.push(c);
+            out.push(v);
+        }
+        Tool::Rectangle if pts.len() == 1 => {
+            if let Some(r) = rect(pts[0], c, plane) {
+                out.push(r.sample(0.0));
+            }
+        }
+        Tool::Circle if pts.len() == 1 => {
+            if let Some(ci) = circle(pts[0], pts[0].distance(c), plane) {
+                out.push(ci.sample(0.01));
+            }
+            out.push(vec![pts[0], c]);
+        }
+        Tool::Arc => match pts.len() {
+            1 => out.push(vec![pts[0], c]),
+            2 => match arc_frame(pts[0], c, pts[1]) {
+                Some(_) => out.push(Curve::Arc { start: pts[0], mid: c, end: pts[1] }.sample(0.01)),
+                None => out.push(vec![pts[0], pts[1]]),
+            },
+            _ => {}
+        },
+        _ => {}
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapKind {
+    End,
+    Mid,
+    Cen,
+    Grid,
+}
+
+impl SnapKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SnapKind::End => "End",
+            SnapKind::Mid => "Mid",
+            SnapKind::Cen => "Cen",
+            SnapKind::Grid => "Grid",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Snaps {
+    /// Object snaps master toggle (toolbar).
+    pub osnap: bool,
+    pub end: bool,
+    pub mid: bool,
+    pub cen: bool,
+    pub grid: bool,
+    pub ortho: bool,
+}
+
+impl Default for Snaps {
+    fn default() -> Self {
+        Self { osnap: true, end: true, mid: false, cen: true, grid: true, ortho: false }
+    }
+}
+
+/// Snap candidates from every object, tagged by kind.
+fn candidates(doc: &Document, cache: &mut TessCache, s: &Snaps) -> Vec<(DVec3, SnapKind)> {
+    let mut out = Vec::new();
+    let seg = |out: &mut Vec<_>, a: DVec3, b: DVec3| {
+        if s.end {
+            out.push((a, SnapKind::End));
+            out.push((b, SnapKind::End));
+        }
+        if s.mid {
+            out.push(((a + b) * 0.5, SnapKind::Mid));
+        }
+    };
+    for obj in &doc.objects {
+        match &obj.kind {
+            ObjectKind::Curve { curve } => match curve {
+                Curve::Line { a, b } => seg(&mut out, *a, *b),
+                Curve::Polyline { points, closed } => {
+                    for w in points.windows(2) {
+                        seg(&mut out, w[0], w[1]);
+                    }
+                    if *closed && points.len() > 2 {
+                        seg(&mut out, *points.last().unwrap(), points[0]);
+                    }
+                }
+                Curve::Arc { start, mid, end } => {
+                    if s.end {
+                        out.push((*start, SnapKind::End));
+                        out.push((*end, SnapKind::End));
+                    }
+                    if s.mid {
+                        out.push((*mid, SnapKind::Mid));
+                    }
+                    if s.cen {
+                        if let Some(f) = arc_frame(*start, *mid, *end) {
+                            out.push((f.center, SnapKind::Cen));
+                        }
+                    }
+                }
+                Curve::Circle { center, .. } => {
+                    if s.cen {
+                        out.push((*center, SnapKind::Cen));
+                    }
+                }
+                Curve::PolyCurve { segs } => {
+                    use kerf_core::curves::Seg;
+                    for sg in segs {
+                        if s.end {
+                            out.push((sg.start(), SnapKind::End));
+                            out.push((sg.end(), SnapKind::End));
+                        }
+                        if s.mid {
+                            out.push((sg.eval(0.5), SnapKind::Mid));
+                        }
+                        if s.cen {
+                            if let Seg::Arc { start, mid, end } = *sg {
+                                if let Some(f) = arc_frame(start, mid, end) {
+                                    out.push((f.center, SnapKind::Cen));
+                                }
+                            }
+                        }
+                    }
+                }
+                Curve::Bezier { nodes, closed } => {
+                    if s.end {
+                        out.extend(nodes.iter().map(|n| (n.p, SnapKind::End)));
+                    }
+                    if s.mid {
+                        out.extend(bezier_segments(nodes, *closed).iter().map(|c| (cubic(c, 0.5), SnapKind::Mid)));
+                    }
+                }
+            },
+            ObjectKind::Solid { .. } => {
+                if let Some(Ok(t)) = cache.get(obj) {
+                    for e in &t.edges {
+                        if let (Some(a), Some(b)) = (e.first(), e.last()) {
+                            let (a, b) = (DVec3::from(a.map(f64::from)), DVec3::from(b.map(f64::from)));
+                            if a.distance(b) > 1e-9 {
+                                seg(&mut out, a, b);
+                            } else if s.end {
+                                out.push((a, SnapKind::End));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct SnapResult {
+    pub point: DVec3,
+    pub kind: Option<SnapKind>,
+}
+
+/// Resolve the cursor to a model point: object snaps, then ortho, then grid.
+#[allow(clippy::too_many_arguments)]
+pub fn snap(
+    cam: &Camera,
+    size: DVec2,
+    px: DVec2,
+    doc: &Document,
+    cache: &mut TessCache,
+    s: &Snaps,
+    grid_step: f64,
+    last: Option<DVec3>,
+    extra: &[DVec3],
+) -> Option<SnapResult> {
+    const RADIUS: f64 = 10.0;
+    if s.osnap {
+        let mut best: Option<(f64, DVec3, SnapKind)> = None;
+        let mut cands = candidates(doc, cache, s);
+        // Points of the curve being drawn snap too (to close a polyline).
+        cands.extend(extra.iter().map(|p| (*p, SnapKind::End)));
+        for (p, kind) in cands {
+            if let Some(sp) = cam.project(p, size) {
+                let dist = sp.distance(px);
+                if dist < RADIUS && best.is_none_or(|b| dist < b.0) {
+                    best = Some((dist, p, kind));
+                }
+            }
+        }
+        if let Some((_, p, kind)) = best {
+            return Some(SnapResult { point: p, kind: Some(kind) });
+        }
+    }
+
+    let mut p = cam.plane_point(px, size)?;
+    let view = cam.kind;
+    let (r, u) = view.plane_axes();
+    let mut kind = None;
+    if s.ortho {
+        if let Some(l) = last {
+            let d = p - l;
+            p = if d.dot(r).abs() >= d.dot(u).abs() { l + r * d.dot(r) } else { l + u * d.dot(u) };
+        }
+    }
+    if s.grid {
+        let q = |v: f64| (v / grid_step).round() * grid_step;
+        let n = view.plane_normal().abs();
+        let snapped = r * q(p.dot(r)) + u * q(p.dot(u)) + n * p.dot(n);
+        // With ortho on, only snap along the free axis.
+        p = if s.ortho && last.is_some() {
+            let l = last.unwrap();
+            let d = p - l;
+            if d.dot(r).abs() >= d.dot(u).abs() {
+                l + r * (q(p.dot(r)) - l.dot(r))
+            } else {
+                l + u * (q(p.dot(u)) - l.dot(u))
+            }
+        } else {
+            snapped
+        };
+        kind = Some(SnapKind::Grid);
+    }
+    Some(SnapResult { point: p, kind })
+}
+
+fn seg_dist(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+/// Object under the cursor: nearest curve/edge within a few pixels, else the
+/// frontmost solid face hit by the ray.
+pub fn pick(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut TessCache) -> Option<ObjectId> {
+    const RADIUS: f64 = 6.0;
+    let mut best: Option<(f64, ObjectId)> = None;
+    let consider = |pts: &mut dyn Iterator<Item = DVec3>, id: ObjectId, best: &mut Option<(f64, ObjectId)>| {
+        let proj: Vec<Option<DVec2>> = pts.map(|p| cam.project(p, size)).collect();
+        for w in proj.windows(2) {
+            if let (Some(a), Some(b)) = (w[0], w[1]) {
+                let d = seg_dist(px, a, b);
+                if d < RADIUS && best.is_none_or(|b| d < b.0) {
+                    *best = Some((d, id));
+                }
+            }
+        }
+    };
+    for obj in &doc.objects {
+        match &obj.kind {
+            ObjectKind::Curve { curve } => consider(&mut curve.sample(0.05).into_iter(), obj.id, &mut best),
+            ObjectKind::Solid { .. } => {
+                if let Some(Ok(t)) = cache.get(obj) {
+                    for e in &t.edges {
+                        consider(&mut e.iter().map(|p| DVec3::from(p.map(f64::from))), obj.id, &mut best);
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, id)) = best {
+        return Some(id);
+    }
+
+    let (o, d) = cam.ray(px, size);
+    let mut hit: Option<(f64, ObjectId)> = None;
+    for obj in &doc.objects {
+        if let Some(Ok(t)) = cache.get(obj) {
+            let v = |i: u32| DVec3::from(t.positions[i as usize].map(f64::from));
+            for tri in t.indices.chunks_exact(3) {
+                if let Some(dist) = ray_tri(o, d, v(tri[0]), v(tri[1]), v(tri[2])) {
+                    if hit.is_none_or(|h| dist < h.0) {
+                        hit = Some((dist, obj.id));
+                    }
+                }
+            }
+        }
+    }
+    hit.map(|h| h.1)
+}
+
+fn ray_tri(o: DVec3, d: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
+    let (e1, e2) = (b - a, c - a);
+    let p = d.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = o - a;
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = d.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    (t > 0.0).then_some(t)
+}
+
+#[cfg(test)]
+mod pen_tests {
+    use super::*;
+
+    fn v(x: f64, y: f64) -> DVec3 {
+        DVec3::new(x, y, 0.0)
+    }
+
+    fn press(d: &mut Draft, p: DVec3, action: PenAction) {
+        pen_press(d, p, ViewKind::Top, 0, DVec2::ZERO, action);
+    }
+
+    #[test]
+    fn click_is_corner_drag_is_smooth() {
+        let mut d = Draft::default();
+        press(&mut d, v(0.0, 0.0), PenAction::New);
+        pen_drag(&mut d, None, false);
+        assert!(matches!(pen_release(&mut d), Step::Continue));
+        assert_eq!(d.nodes[0], BezierNode::corner(v(0.0, 0.0)));
+
+        press(&mut d, v(10.0, 0.0), PenAction::New);
+        pen_drag(&mut d, Some(v(14.0, 3.0)), false);
+        pen_release(&mut d);
+        assert_eq!(d.nodes[1].h_out, v(14.0, 3.0));
+        assert_eq!(d.nodes[1].h_in, v(6.0, -3.0), "in handle mirrors the drag");
+    }
+
+    #[test]
+    fn alt_breaks_the_handle() {
+        let mut d = Draft::default();
+        press(&mut d, v(0.0, 0.0), PenAction::New);
+        pen_drag(&mut d, Some(v(2.0, 2.0)), false);
+        pen_drag(&mut d, Some(v(5.0, 0.0)), true);
+        assert_eq!(d.nodes[0].h_out, v(5.0, 0.0));
+        assert_eq!(d.nodes[0].h_in, v(-2.0, -2.0), "in handle stays put while ⌥ is held");
+    }
+
+    #[test]
+    fn click_on_last_anchor_removes_out_handle() {
+        let mut d = Draft::default();
+        press(&mut d, v(0.0, 0.0), PenAction::New);
+        pen_drag(&mut d, Some(v(3.0, 3.0)), false);
+        pen_release(&mut d);
+        press(&mut d, v(0.0, 0.0), PenAction::EditLastOut);
+        pen_drag(&mut d, None, false);
+        pen_release(&mut d);
+        assert_eq!(d.nodes.len(), 1);
+        assert_eq!(d.nodes[0].h_out, v(0.0, 0.0));
+        assert_eq!(d.nodes[0].h_in, v(-3.0, -3.0));
+    }
+
+    #[test]
+    fn pressing_start_closes_the_path() {
+        let mut d = Draft::default();
+        for p in [v(0.0, 0.0), v(10.0, 0.0), v(5.0, 8.0)] {
+            press(&mut d, p, PenAction::New);
+            pen_release(&mut d);
+        }
+        press(&mut d, v(0.0, 0.0), PenAction::Close);
+        pen_drag(&mut d, Some(v(0.0, -4.0)), false);
+        let Step::Done(Command::AddCurve(Curve::Bezier { nodes, closed })) = pen_release(&mut d) else {
+            panic!("expected a closed curve")
+        };
+        assert!(closed);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].h_out, v(0.0, -4.0));
+        assert_eq!(nodes[0].h_in, v(0.0, 4.0));
+    }
+
+    #[test]
+    fn enter_finishes_open_and_delete_pops() {
+        let mut d = Draft::default();
+        press(&mut d, v(0.0, 0.0), PenAction::New);
+        pen_release(&mut d);
+        assert!(matches!(finish(Tool::Curve, &d), Step::Continue), "one anchor isn't a curve yet");
+        press(&mut d, v(5.0, 0.0), PenAction::New);
+        pen_release(&mut d);
+        press(&mut d, v(9.0, 2.0), PenAction::New);
+        pen_release(&mut d);
+        assert!(d.pop());
+        let Step::Done(Command::AddCurve(Curve::Bezier { nodes, closed })) = finish(Tool::Curve, &d) else { panic!() };
+        assert!(!closed);
+        assert_eq!(nodes.len(), 2);
+    }
+}
