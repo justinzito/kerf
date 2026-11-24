@@ -53,7 +53,7 @@ fn profile_wire(curve: &Curve) -> anyhow::Result<Wire> {
 /// raw results: merging (healing) before another boolean can break it.
 fn boolean_raw(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
     use crate::doc::BoolOp;
-    let SolidRecipe::Boolean { operation, target, tools } = recipe else { return build(recipe) };
+    let SolidRecipe::Boolean { operation, target, tools, piece } = recipe else { return build(recipe) };
     anyhow::ensure!(!tools.is_empty(), "a boolean needs at least two solids");
     let mut shape = boolean_raw(target)?;
     for t in tools {
@@ -64,7 +64,28 @@ fn boolean_raw(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             BoolOp::Intersect => shape.intersect(&other).shape,
         };
     }
-    Ok(shape)
+    match piece {
+        // One of several separate solids: the one whose centroid is nearest.
+        Some(at) => shape
+            .solids()
+            .into_iter()
+            .map(|s| (o2d(s.volume_centroid()).distance(*at), s))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, s)| s)
+            .ok_or_else(|| anyhow!("that piece of the boolean is gone")),
+        None => Ok(shape),
+    }
+}
+
+fn o2d(v: OVec3) -> DVec3 {
+    DVec3::new(v.x, v.y, v.z)
+}
+
+/// The separate solids a boolean recipe (without a piece) leaves, as
+/// centroids. More than one means the result fell apart.
+pub fn boolean_pieces(recipe: &SolidRecipe) -> anyhow::Result<Vec<DVec3>> {
+    let shape = boolean_raw(recipe)?;
+    Ok(shape.solids().iter().map(|s| o2d(s.volume_centroid())).collect())
 }
 
 /// The curve wound so its normal points along `dir` (`along`) or against it.
@@ -691,7 +712,7 @@ mod tests {
     #[test]
     fn intersected_spheres_can_be_drawn() {
         let s = |x: f64| SolidRecipe::Sphere { center: DVec3::new(x, 10.0, 0.0), radius: 3.0 };
-        let r = SolidRecipe::Boolean { operation: crate::doc::BoolOp::Intersect, target: Box::new(s(0.0)), tools: vec![s(3.0)] };
+        let r = SolidRecipe::Boolean { operation: crate::doc::BoolOp::Intersect, target: Box::new(s(0.0)), tools: vec![s(3.0)], piece: None };
         let t = tessellate_recipe(&r).unwrap();
         assert!(!t.indices.is_empty() && (t.min[0] - 0.0).abs() < 0.05 && (t.max[0] - 3.0).abs() < 0.05, "{:?} {:?}", t.min, t.max);
         // Only the rim where the two spheres meet (the circle at x = 1.5,

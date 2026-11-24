@@ -23,7 +23,9 @@
 //!                        optional x|y|z picks the view plane's normal, default z)
 //! union 1 2 3         (solids merged into one)
 //! subtract 1 2 3      (cut 2 and 3 out of 1; `subtract 1 4 / 2 3` cuts from both 1 and 4)
-//! intersect 1 2       (keep only what all of them share)
+//! intersect 1 2       (keep only what all of them share; a result that falls
+//!                        apart becomes one object per separate solid)
+//! split 4             (break an older boolean result that fell apart into its pieces)
 //! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
@@ -61,6 +63,8 @@ pub enum Command {
     /// Union or intersect `targets` and `tools` together, or cut all the
     /// tools out of each target. Baked: the inputs are removed.
     Boolean { op: BoolOp, targets: Vec<ObjectId>, tools: Vec<ObjectId> },
+    /// Break boolean results made of separate solids into one object each.
+    Split(Vec<ObjectId>),
     /// Mirror objects across the line `a`-`b` in the plane with this normal.
     /// `keep` leaves the originals and adds mirrored copies.
     Mirror { ids: Vec<ObjectId>, a: DVec3, b: DVec3, normal: DVec3, keep: bool },
@@ -83,7 +87,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -186,6 +190,10 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 }
             };
             Command::Boolean { op, targets, tools }
+        }
+        "split" => {
+            ensure!(!args.is_empty(), "split needs objects: split <id> ...");
+            Command::Split(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?)
         }
         "mirror" => {
             let mut args: Vec<&str> = args.to_vec();
@@ -415,16 +423,32 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             let mut results = Vec::new();
             if op == BoolOp::Subtract {
                 for id in &targets {
-                    let r = SolidRecipe::Boolean { operation: op, target: Box::new(recipe_of(id)?), tools: tool_recipes.clone() };
+                    let r = SolidRecipe::Boolean { operation: op, target: Box::new(recipe_of(id)?), tools: tool_recipes.clone(), piece: None };
                     let name = doc.get(*id).map(|o| o.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string());
                     results.push((r, name.filter(|n| !n.is_empty()).unwrap_or_else(|| "Solid".into())));
                 }
             } else {
                 let mut rest = targets[1..].iter().map(recipe_of).collect::<anyhow::Result<Vec<_>>>()?;
                 rest.extend(tool_recipes);
-                let r = SolidRecipe::Boolean { operation: op, target: Box::new(recipe_of(&targets[0])?), tools: rest };
+                let r = SolidRecipe::Boolean { operation: op, target: Box::new(recipe_of(&targets[0])?), tools: rest, piece: None };
                 results.push((r, if op == BoolOp::Union { "Union".into() } else { "Intersection".into() }));
             }
+            // A result that fell apart (a slot cut right through) becomes one
+            // object per separate solid, each keeping the whole history.
+            let mut split = Vec::new();
+            for (r, name) in results {
+                let pieces = crate::kernel::boolean_pieces(&r).map_err(|e| anyhow!("{} failed: {e}", op.name().to_lowercase()))?;
+                if pieces.len() > 1 {
+                    for c in pieces {
+                        let SolidRecipe::Boolean { operation, target, tools, .. } = &r else { unreachable!() };
+                        let p = SolidRecipe::Boolean { operation: *operation, target: target.clone(), tools: tools.clone(), piece: Some(c) };
+                        split.push((p, name.clone()));
+                    }
+                } else {
+                    split.push((r, name));
+                }
+            }
+            let results = split;
             for (r, _) in &results {
                 crate::kernel::build(r).map_err(|e| anyhow!("{} failed: {e}", op.name().to_lowercase()))?;
             }
@@ -433,6 +457,26 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             }
             let created = results.into_iter().map(|(r, name)| doc.add(&name, ObjectKind::Solid { recipe: r })).collect();
             Ok(Outcome::Changed { created, deleted: all })
+        }
+        Command::Split(ids) => {
+            let (mut created, mut deleted) = (Vec::new(), Vec::new());
+            for id in ids {
+                let obj = doc.get(id).ok_or_else(|| anyhow!("no object {id}"))?.clone();
+                let ObjectKind::Solid { recipe: SolidRecipe::Boolean { operation, target, tools, piece: None } } = &obj.kind else { continue };
+                let pieces = crate::kernel::boolean_pieces(&obj_recipe(&obj)).map_err(|e| anyhow!("{e}"))?;
+                if pieces.len() < 2 {
+                    continue;
+                }
+                let prefix = obj.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string();
+                doc.remove(id);
+                deleted.push(id);
+                for c in pieces {
+                    let r = SolidRecipe::Boolean { operation: *operation, target: target.clone(), tools: tools.clone(), piece: Some(c) };
+                    created.push(doc.add(if prefix.is_empty() { "Solid" } else { &prefix }, ObjectKind::Solid { recipe: r }));
+                }
+            }
+            ensure!(!created.is_empty(), "nothing to split: those are already single solids");
+            Ok(Outcome::Changed { created, deleted })
         }
         Command::Mirror { ids, a, b, normal, keep } => {
             ensure!(!ids.is_empty(), "nothing to mirror");
@@ -593,6 +637,13 @@ pub fn check_revolve_profile(c: &Curve, a: DVec3, dir: DVec3) -> Result<(), Stri
         return Err("it crosses the axis; move the axis to one side of the profile".into());
     }
     Ok(())
+}
+
+fn obj_recipe(obj: &crate::doc::Object) -> SolidRecipe {
+    match &obj.kind {
+        ObjectKind::Solid { recipe } => recipe.clone(),
+        ObjectKind::Curve { .. } => unreachable!("only called on solids"),
+    }
 }
 
 fn curve_of(doc: &Document, id: ObjectId) -> anyhow::Result<&Curve> {
@@ -837,6 +888,68 @@ mod tests {
         let circle = d.last_id().unwrap();
         assert!(run(&mut d, &format!("union {far} {circle}")).unwrap_err().to_string().contains("curve"));
         assert_eq!(d.objects.len(), n + 1);
+    }
+
+    #[test]
+    fn cut_through_splits_into_separate_solids() {
+        use crate::kernel::tessellate_recipe;
+        let mut d = Document::new();
+        run(&mut d, "box 0,0 10,4 3").unwrap();
+        run(&mut d, "box 4.5,-1 5.5,5 5").unwrap();
+        let Outcome::Changed { created, .. } = run(&mut d, "subtract 1 2").unwrap() else { panic!() };
+        assert_eq!(created.len(), 2, "two halves");
+        let spans: Vec<(f32, f32)> = created
+            .iter()
+            .map(|id| match &d.get(*id).unwrap().kind {
+                ObjectKind::Solid { recipe } => {
+                    let t = tessellate_recipe(recipe).unwrap();
+                    (t.min[0], t.max[0])
+                }
+                _ => panic!(),
+            })
+            .collect();
+        let mut spans = spans;
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!((spans[0].0 - 0.0).abs() < 1e-3 && (spans[0].1 - 4.5).abs() < 1e-3, "{spans:?}");
+        assert!((spans[1].0 - 5.5).abs() < 1e-3 && (spans[1].1 - 10.0).abs() < 1e-3, "{spans:?}");
+        // Each half still knows which it is after moving and mirroring.
+        let right = created.iter().find(|id| match &d.get(**id).unwrap().kind {
+            ObjectKind::Solid { recipe } => tessellate_recipe(recipe).unwrap().min[0] > 5.0,
+            _ => false,
+        });
+        let right = *right.unwrap();
+        run(&mut d, &format!("move {right} 0,20")).unwrap();
+        run(&mut d, &format!("mirror {right} 20,0 20,10 delete")).unwrap();
+        let ObjectKind::Solid { recipe } = &d.get(right).unwrap().kind else { panic!() };
+        let t = tessellate_recipe(recipe).unwrap();
+        // x 5.5..10 mirrored across x = 20 -> 30..34.5, moved up 20.
+        assert!((t.min[0] - 30.0).abs() < 1e-3 && (t.max[0] - 34.5).abs() < 1e-3 && t.min[1] > 19.0, "{:?} {:?}", t.min, t.max);
+        // `split` breaks up an older result made before this rule.
+        let mut old = Document::new();
+        run(&mut old, "box 0,0 10,4 3").unwrap();
+        let solid = |op, t: &str, c: &str| {
+            let (mut tmp, mut q) = (Document::new(), Vec::new());
+            run(&mut tmp, t).unwrap();
+            run(&mut tmp, c).unwrap();
+            for o in &tmp.objects {
+                if let ObjectKind::Solid { recipe } = &o.kind {
+                    q.push(recipe.clone());
+                }
+            }
+            SolidRecipe::Boolean { operation: op, target: Box::new(q[0].clone()), tools: vec![q[1].clone()], piece: None }
+        };
+        old.add("Box", ObjectKind::Solid { recipe: solid(BoolOp::Subtract, "box 0,0 10,4 3", "box 4.5,-1 5.5,5 5") });
+        let id = old.last_id().unwrap();
+        let Outcome::Changed { created, deleted } = run(&mut old, &format!("split {id}")).unwrap() else { panic!() };
+        assert_eq!((created.len(), deleted), (2, vec![id]));
+        assert!(run(&mut old, "split 1").is_err());
+        // A cut that doesn't go through stays one object.
+        run(&mut d, "box 0,10 10,14 3").unwrap();
+        let b = d.last_id().unwrap();
+        run(&mut d, "box 4.5,12 5.5,15 5").unwrap();
+        let c = d.last_id().unwrap();
+        let Outcome::Changed { created, .. } = run(&mut d, &format!("subtract {b} {c}")).unwrap() else { panic!() };
+        assert_eq!(created.len(), 1);
     }
 
     #[test]

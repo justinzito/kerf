@@ -8,3 +8,6 @@ workspace Cargo.toml. Changes, all in `src/mesh.rs`:
   that face's Geom surface type name.
 
 Kerf uses these to draw isocurves at fixed parameter spacing.
+
+- `Shape::solids()` and `Shape::volume_centroid()` (src/primitives/shape.rs):
+  split a boolean result into its separate solids, in a stable order.

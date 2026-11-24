@@ -784,6 +784,25 @@ impl Shape {
         EdgeIterator { explorer }
     }
 
+    /// Kerf: the solids in this shape (a boolean can leave several separate ones).
+    pub fn solids(&self) -> Vec<Shape> {
+        let mut explorer = ffi::top_exp::TopExp_Explorer_new(&self.inner, ffi::top_abs::TopAbs_ShapeEnum::TopAbs_SOLID);
+        let mut out = Vec::new();
+        while explorer.More() {
+            out.push(Self::from_shape(explorer.Current()));
+            explorer.pin_mut().Next();
+        }
+        out
+    }
+
+    /// Kerf: center of mass of the shape's volume.
+    pub fn volume_centroid(&self) -> DVec3 {
+        let mut props = ffi::g_prop::GProps_new();
+        ffi::b_rep_g_prop::BRepGProp::VolumeProperties(&self.inner, props.pin_mut(), false, false, false);
+        let c = ffi::g_prop::GProp_GProps_CentreOfMass(&props);
+        dvec3(c.X(), c.Y(), c.Z())
+    }
+
     pub fn faces(&self) -> FaceIterator {
         let explorer = ffi::top_exp::TopExp_Explorer_new(
             &self.inner,

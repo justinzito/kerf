@@ -84,6 +84,11 @@ pub enum SolidRecipe {
         operation: BoolOp,
         target: Box<SolidRecipe>,
         tools: Vec<SolidRecipe>,
+        /// When the result falls apart into separate solids, each becomes
+        /// its own object: this is the centroid of the one it keeps (the
+        /// nearest solid is taken, so it survives moves and rotations).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        piece: Option<DVec3>,
     },
 }
 
@@ -138,10 +143,11 @@ impl SolidRecipe {
                 axis: *axis,
                 angle: *angle,
             },
-            SolidRecipe::Boolean { operation, target, tools } => SolidRecipe::Boolean {
+            SolidRecipe::Boolean { operation, target, tools, piece } => SolidRecipe::Boolean {
                 operation: *operation,
                 target: Box::new(target.translated(d)),
                 tools: tools.iter().map(|t| t.translated(d)).collect(),
+                piece: piece.map(|p| p + d),
             },
         }
     }
