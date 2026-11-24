@@ -25,10 +25,12 @@ pub enum Tool {
     Rotate,
     /// Revolve curves around an axis into a solid.
     Revolve,
+    /// Mirror the selection across a line.
+    Mirror,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 11] = [
+    pub const ALL: [Tool; 12] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -40,6 +42,7 @@ impl Tool {
         Tool::Primitive(Prim::Box),
         Tool::Rotate,
         Tool::Revolve,
+        Tool::Mirror,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -60,6 +63,7 @@ impl Tool {
             Tool::Primitive(p) => p.name(),
             Tool::Rotate => "Rotate",
             Tool::Revolve => "Revolve",
+            Tool::Mirror => "Mirror",
         }
     }
 
@@ -76,6 +80,7 @@ impl Tool {
             Tool::Primitive(p) => p.icon(),
             Tool::Rotate => Icon::Rotate,
             Tool::Revolve => Icon::Revolve,
+            Tool::Mirror => Icon::Mirror,
         }
     }
 
@@ -92,6 +97,7 @@ impl Tool {
             Tool::Primitive(_) => 'G',
             Tool::Rotate => 'O',
             Tool::Revolve => 'W',
+            Tool::Mirror => 'M',
         })
     }
 }
@@ -150,6 +156,8 @@ pub struct Draft {
     /// Revolve: the curves being revolved and their shapes (for the preview).
     pub targets: Vec<ObjectId>,
     pub profiles: Vec<Curve>,
+    /// Mirror: replace the originals instead of keeping them (Tab toggles).
+    pub mirror_delete: bool,
 }
 
 impl Draft {
@@ -211,6 +219,12 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             0 => "Pick the first point of the axis",
             1 => "Pick the second point of the axis (Shift locks 45°)",
             _ => "A full turn is shown. Type an angle for less; click or Enter to revolve",
+        },
+        Tool::Mirror => match (n, d.mirror_delete) {
+            (0, false) => "Pick the first point of the mirror line. Tab: delete the original (now keeping it)",
+            (0, true) => "Pick the first point of the mirror line. Tab: keep the original (now deleting it)",
+            (_, false) => "Pick the second point (Shift: vertical, horizontal or 45°). Tab: delete the original",
+            (_, true) => "Pick the second point (Shift: vertical, horizontal or 45°). Tab: keep the original",
         },
         Tool::Rotate => match n {
             0 => "Pick the center of rotation",
@@ -277,6 +291,18 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             _ => Step::Done(Command::Revolve { ids: d.targets.clone(), a: d.points[0], b: d.points[1], angle: d.angle }),
         };
     }
+    if tool == Tool::Mirror {
+        let view = *d.plane.get_or_insert(view);
+        return match d.points.len() {
+            0 => {
+                d.points.push(p);
+                Step::Continue
+            }
+            _ if p.distance(d.points[0]) < 1e-9 => Step::Invalid("The mirror line needs two different points".into()),
+            // ids are filled in from the selection by the app.
+            _ => Step::Done(Command::Mirror { ids: vec![], a: d.points[0], b: p, normal: view.plane_normal(), keep: !d.mirror_delete }),
+        };
+    }
     if tool == Tool::Rotate {
         let view = *d.plane.get_or_insert(view);
         return match d.points.len() {
@@ -334,7 +360,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror => {}
     }
     Step::Continue
 }
@@ -601,6 +627,16 @@ pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> 
             _ => {}
         }
         return out;
+    }
+    if tool == Tool::Mirror {
+        // The mirror line, run long past both points so it reads as a line.
+        return match (d.points.first(), cursor) {
+            (Some(&a), Some(b)) if a.distance(b) > 1e-9 => {
+                let dir = (b - a).normalize() * (a.distance(b).max(10.0) * 2.0);
+                vec![vec![a - dir, b + dir]]
+            }
+            _ => vec![],
+        };
     }
     if tool == Tool::Rotate {
         // Spokes from the center: reference, and where it's swung to.
@@ -1204,6 +1240,24 @@ mod pen_tests {
             panic!()
         };
         assert_eq!((ids, a, b, angle), (vec![7], v(0.0, 0.0), v(0.0, 10.0), std::f64::consts::TAU));
+    }
+
+    #[test]
+    fn mirror_takes_two_points() {
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        let mut d = Draft::default();
+        assert!(matches!(add_point(Tool::Mirror, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9), Step::Continue));
+        assert!(matches!(add_point(Tool::Mirror, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9), Step::Invalid(_)));
+        let Step::Done(Command::Mirror { keep, normal, b, .. }) = add_point(Tool::Mirror, &mut d, v(0.0, 5.0), ViewKind::Top, 1e-9) else {
+            panic!()
+        };
+        assert!(keep && normal == DVec3::Z && b == v(0.0, 5.0));
+        let mut d = Draft { mirror_delete: true, ..Draft::default() };
+        add_point(Tool::Mirror, &mut d, v(0.0, 0.0), ViewKind::Front, 1e-9);
+        let Step::Done(Command::Mirror { keep, .. }) = add_point(Tool::Mirror, &mut d, DVec3::new(0.0, 0.0, 5.0), ViewKind::Front, 1e-9) else {
+            panic!()
+        };
+        assert!(!keep);
     }
 
     #[test]

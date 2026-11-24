@@ -1,4 +1,4 @@
-//! Rigid transforms of curves and solids (rotate now, mirror next): an
+//! Rigid transforms of curves and solids (rotate and mirror): an
 //! affine map p -> M p + t, with directions mapped by M alone.
 
 use crate::curves::Seg;
@@ -19,6 +19,19 @@ impl Xform {
     pub fn rotation(center: DVec3, axis: DVec3, angle: f64) -> Self {
         let m = DMat3::from_quat(DQuat::from_axis_angle(axis.normalize(), angle));
         Self { m, t: center - m * center }
+    }
+
+    /// Reflection across the plane through the line `a`-`b` that contains
+    /// `normal` (the view's plane normal): mirror across a line drawn in a view.
+    pub fn reflection(a: DVec3, b: DVec3, normal: DVec3) -> Option<Self> {
+        let n = (b - a).cross(normal).try_normalize()?;
+        let m = DMat3::IDENTITY - 2.0 * DMat3::from_cols(n * n.x, n * n.y, n * n.z);
+        Some(Self { m, t: 2.0 * n * n.dot(a) })
+    }
+
+    /// True for a reflection (it turns right-handed into left-handed).
+    pub fn flips(&self) -> bool {
+        self.m.determinant() < 0.0
     }
 
     pub fn point(&self, p: DVec3) -> DVec3 {
@@ -82,7 +95,8 @@ impl SolidRecipe {
                 holes: holes.iter().map(|h| h.transformed(x)).collect(),
                 origin: x.point(*origin),
                 axis: x.vector(*axis),
-                angle: *angle,
+                // A mirrored turn runs the other way about the mirrored axis.
+                angle: if x.flips() { -*angle } else { *angle },
             },
         }
     }
@@ -140,6 +154,18 @@ mod tests {
         assert!((parse_angle("-3pi/4").unwrap() + 3.0 * PI / 4.0).abs() < 1e-12);
         assert!((parse_angle("2pi").unwrap() - 2.0 * PI).abs() < 1e-12);
         assert!(parse_angle("abc").is_err());
+    }
+
+    #[test]
+    fn reflection_across_a_line() {
+        // The vertical line x = 5 in the Top view.
+        let x = Xform::reflection(DVec3::new(5.0, 0.0, 0.0), DVec3::new(5.0, 10.0, 0.0), DVec3::Z).unwrap();
+        assert!(x.flips());
+        assert!(x.point(DVec3::new(8.0, 3.0, 2.0)).distance(DVec3::new(2.0, 3.0, 2.0)) < 1e-12);
+        // A 45° line through the origin swaps x and y.
+        let d = Xform::reflection(DVec3::ZERO, DVec3::new(1.0, 1.0, 0.0), DVec3::Z).unwrap();
+        assert!(d.point(DVec3::new(3.0, 1.0, 0.0)).distance(DVec3::new(1.0, 3.0, 0.0)) < 1e-12);
+        assert!(Xform::reflection(DVec3::ZERO, DVec3::ZERO, DVec3::Z).is_none());
     }
 
     #[test]

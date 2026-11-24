@@ -99,6 +99,8 @@ pub struct KerfApp {
     /// Display mode per pane (Top, Front, Right, Perspective by index).
     modes: [DisplayMode; 4],
     show_grid: bool,
+    /// Show (and allow dragging) control points on selected curves.
+    show_points: bool,
     grid: GridSpec,
     snaps: Snaps,
     frame_keys: [u64; 4],
@@ -172,6 +174,7 @@ impl KerfApp {
             active: 3,
             modes: [DisplayMode::Wireframe, DisplayMode::Wireframe, DisplayMode::Wireframe, DisplayMode::Shaded],
             show_grid: true,
+            show_points: false,
             grid: GridSpec::default(),
             snaps: Snaps::default(),
             frame_keys: [0; 4],
@@ -239,6 +242,8 @@ impl KerfApp {
             Command::Corner { .. } => "Chamfered",
             Command::Move { .. } => "Moved",
             Command::Rotate { .. } => "Rotated",
+            Command::Mirror { keep: true, .. } => "Mirrored a copy of",
+            Command::Mirror { .. } => "Mirrored",
             Command::Revolve { .. } => "Revolved",
             Command::MoveGrip { .. } => "Edited",
             Command::Copy { .. } => "Copied",
@@ -444,6 +449,10 @@ impl KerfApp {
             self.say("Select what to rotate first, then pick Rotate", true);
             return;
         }
+        if tool == Tool::Mirror && self.selection.is_empty() {
+            self.say("Select what to mirror first, then pick Mirror", true);
+            return;
+        }
         self.tool = tool;
         self.cancel_draft();
         if tool == Tool::Extrude {
@@ -503,6 +512,9 @@ impl KerfApp {
             Step::Done(Command::Rotate { ids, center, axis, angle }) if ids.is_empty() => {
                 Step::Done(Command::Rotate { ids: self.selection.iter().copied().collect(), center, axis, angle })
             }
+            Step::Done(Command::Mirror { ids, a, b, normal, keep }) if ids.is_empty() => {
+                Step::Done(Command::Mirror { ids: self.selection.iter().copied().collect(), a, b, normal, keep })
+            }
             s => s,
         };
         match step {
@@ -515,7 +527,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve);
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror);
                 if let (true, Some(outcome)) = (one_shot, outcome) {
                     match outcome {
                         Outcome::Created(id) => self.selection = [id].into(),
@@ -748,6 +760,9 @@ impl KerfApp {
             if has_typed || angle_input {
                 return;
             }
+            if self.tool == Tool::Mirror && i.consume_key(Modifiers::NONE, Key::Tab) {
+                actions.push(Box::new(|s| s.draft.mirror_delete = !s.draft.mirror_delete));
+            }
             if i.consume_key(Modifiers::NONE, Key::J) {
                 actions.push(Box::new(|s| s.join_selection()));
             }
@@ -919,6 +934,9 @@ impl KerfApp {
                 if IconButton::new(Icon::Grid, "Show grid").active(self.show_grid).show(ui).clicked() {
                     self.show_grid = !self.show_grid;
                 }
+                if IconButton::new(Icon::Points, "Control points on selected curves").active(self.show_points).show(ui).clicked() {
+                    self.show_points = !self.show_points;
+                }
 
                 if SHOW_COMMAND_BAR {
                     ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
@@ -1027,6 +1045,7 @@ impl KerfApp {
             }
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Rotate);
+            tool_btn(self, ui, Tool::Mirror);
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Extrude);
             tool_btn(self, ui, Tool::Revolve);
@@ -1579,7 +1598,7 @@ impl KerfApp {
         // stalks for Bezier handles. They follow live moves and edits.
         let preview = self.preview();
         let pointer_px = ui.input(|inp| inp.pointer.hover_pos());
-        for id in &self.selection {
+        for id in self.selection.iter().filter(|_| self.show_points) {
             let Some(ObjectKind::Curve { curve }) = self.doc.get(*id).map(|o| &o.kind) else { continue };
             let curve = match &preview.replace {
                 Some((rid, c)) if rid == id => c,
@@ -1669,6 +1688,8 @@ impl KerfApp {
                         tag(&painter, s, &format!("{:.0}°", self.draft.angle.to_degrees()));
                     } else if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
                         tag(&painter, s, &format!("{:.1}°", self.draft.angle.to_degrees()));
+                    } else if self.tool == Tool::Mirror && self.draft.points.len() == 1 {
+                        tag(&painter, s, if self.draft.mirror_delete { "delete original  ⇥" } else { "keep original  ⇥" });
                     } else if height_step {
                         tag(&painter, s, &format!("h {:.2}", self.draft.height));
                     } else if let Some(last) = self.draft.last_point().as_ref() {
@@ -2239,6 +2260,14 @@ impl KerfApp {
                 let x = kerf_core::xform::Xform::rotation(self.draft.points[0], axis, self.draft.angle);
                 Preview { xform: Some((self.selection.clone(), x)), ..Preview::default() }
             }
+            Some(Drag::Box { .. }) | None if self.tool == Tool::Mirror && self.draft.points.len() == 1 => {
+                let normal = self.draft.plane.unwrap_or(ViewKind::Top).plane_normal();
+                let x = self.cursor.and_then(|c| kerf_core::xform::Xform::reflection(self.draft.points[0], c.1, normal));
+                match x {
+                    Some(x) => Preview { xform: Some((self.selection.clone(), x)), copy: !self.draft.mirror_delete, ..Preview::default() },
+                    None => Preview::default(),
+                }
+            }
             Some(Drag::Box { .. }) | None => Preview::default(),
         }
     }
@@ -2247,7 +2276,7 @@ impl KerfApp {
     /// if needed). Empty space starts a selection box in flat views, or in
     /// Perspective with ⌘ held (a plain drag there orbits).
     fn start_drag(&mut self, pane: usize, cam: &Camera, size: DVec2, px: DVec2, shift: bool, cmd: bool) -> Option<Drag> {
-        for id in self.selection.clone() {
+        for id in self.selection.clone().into_iter().filter(|_| self.show_points) {
             let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| o.kind.clone()) else { continue };
             for (index, g) in kerf_core::curves::grips(&curve).into_iter().enumerate() {
                 if cam.project(g.pos, size).is_some_and(|s| s.distance(px) < 8.0) {

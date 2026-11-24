@@ -21,6 +21,8 @@ pub enum Icon {
     Curve,
     Extrude,
     Revolve,
+    Mirror,
+    Points,
     Union,
     Subtract,
     Intersect,
@@ -58,6 +60,8 @@ fn prims(icon: Icon) -> &'static [Prim] {
         Icon::Redo => &[Path("M15 14l5-5-5-5", false), Path("M20 9H10a6 6 0 0 0 0 12h3", false)],
         Icon::ZoomExtents => &[Path("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5", false), Rect(9.0, 9.0, 6.0, 6.0)],
         Icon::Grid => &[Path("M4 4h16v16H4zM4 9.33h16M4 14.67h16M9.33 4v16M14.67 4v16", false)],
+        // A line with one square control point on it.
+        Icon::Points => &[Path("M3 12h6M15 12h6", false), Rect(9.0, 9.0, 6.0, 6.0)],
         Icon::Ortho => &[Path("M5 4v15h15", false), Path("M5 12h4v7", false)],
         Icon::FourPanes => &[Rect(3.0, 3.0, 18.0, 18.0), Path("M12 3v18M3 12h18", false)],
         Icon::OnePane => &[Rect(3.0, 3.0, 18.0, 18.0)],
@@ -85,7 +89,15 @@ fn prims(icon: Icon) -> &'static [Prim] {
             Rect(18.6, 4.6, 2.8, 2.8),
         ],
         Icon::Extrude => &[Path("M12 3l8 4.5v9L12 21l-8-4.5v-9z", false), Path("M4 7.5l8 4.5 8-4.5M12 12v9", false)],
-        Icon::Revolve => &[Path("M12 3v18", true), Path("M8 6c-3 2-3 10 0 12M16 6c3 2 3 10 0 12", false)],
+        // Mirror: a curve and its reflection across a dashed line.
+        Icon::Mirror => &[Path("M12 3v18", true), Path("M8 6c-3 2-3 10 0 12M16 6c3 2 3 10 0 12", false)],
+        // Revolve: an oval turn arrow around a dashed axis, its head
+        // pointing right across the front.
+        Icon::Revolve => &[
+            Path("M12 2v20", true),
+            Path("M14 16.9A9 4 0 1 0 10.3 16.94", false),
+            Path("M8.4 15.1l2 1.84-2 1.86", false),
+        ],
         Icon::Union => &[Path("M12 7.6a5.5 5.5 0 1 0 0 8.8a5.5 5.5 0 1 0 0-8.8z", false)],
         Icon::Subtract => &[
             Path("M12 7.6a5.5 5.5 0 1 0 0 8.8a5.5 5.5 0 0 1 0-8.8z", false),

@@ -18,6 +18,9 @@
 //! revolve 1 0,0 0,10 [180]   (curves, two axis points, angle: default a full turn;
 //!                        open curves are closed with straight lines to the axis;
 //!                        the curves are kept)
+//! mirror 1 2 0,0 0,10 [delete]   (objects, two points on the mirror line; copies by
+//!                        default, `delete` moves the originals instead;
+//!                        optional x|y|z picks the view plane's normal, default z)
 //! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
@@ -52,6 +55,9 @@ pub enum Command {
     MoveGrip { id: ObjectId, index: usize, to: DVec3 },
     /// Revolve curves around the axis through `a` and `b` by `angle` radians.
     Revolve { ids: Vec<ObjectId>, a: DVec3, b: DVec3, angle: f64 },
+    /// Mirror objects across the line `a`-`b` in the plane with this normal.
+    /// `keep` leaves the originals and adds mirrored copies.
+    Mirror { ids: Vec<ObjectId>, a: DVec3, b: DVec3, normal: DVec3, keep: bool },
     /// Rotate objects by `angle` radians about the line through `center` along `axis`.
     Rotate { ids: Vec<ObjectId>, center: DVec3, axis: DVec3, angle: f64 },
     /// Paste: add these objects as new ones.
@@ -71,7 +77,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "revolve", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -162,6 +168,26 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 None => std::f64::consts::TAU,
             };
             Command::Revolve { ids, a, b, angle }
+        }
+        "mirror" => {
+            let mut args: Vec<&str> = args.to_vec();
+            let mut keep = true;
+            let mut normal = DVec3::Z;
+            while let Some(last) = args.last().map(|a| a.to_ascii_lowercase()) {
+                match last.as_str() {
+                    "delete" => keep = false,
+                    "keep" => keep = true,
+                    "x" => normal = DVec3::X,
+                    "y" => normal = DVec3::Y,
+                    "z" => normal = DVec3::Z,
+                    _ => break,
+                }
+                args.pop();
+            }
+            ensure!(args.len() >= 3, "mirror needs objects and two points on the line: mirror <id> ... x,y x,y [delete]");
+            let (a, b) = (parse_point(args[args.len() - 2])?, parse_point(args[args.len() - 1])?);
+            let ids = args[..args.len() - 2].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            Command::Mirror { ids, a, b, normal, keep }
         }
         "rotate" => {
             let axis = match args.last().map(|a| a.to_ascii_lowercase()) {
@@ -350,6 +376,40 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 [one] => Outcome::Created(*one),
                 _ => Outcome::Changed { created, deleted: vec![] },
             })
+        }
+        Command::Mirror { ids, a, b, normal, keep } => {
+            ensure!(!ids.is_empty(), "nothing to mirror");
+            let x = crate::xform::Xform::reflection(a, b, normal)
+                .ok_or_else(|| anyhow!("the mirror line needs two different points in the view's plane"))?;
+            let kinds = ids
+                .iter()
+                .map(|id| doc.get(*id).map(|o| o.kind.transformed(&x)).ok_or_else(|| anyhow!("no object {id}")))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            for k in &kinds {
+                if let ObjectKind::Solid { recipe } = k {
+                    crate::kernel::build(recipe).map_err(|e| anyhow!("kernel couldn't mirror it: {e}"))?;
+                }
+            }
+            if keep {
+                // Copies take the original's kind of name (Revolve 3 -> Revolve 7).
+                let mut created = Vec::new();
+                for (id, k) in ids.iter().zip(kinds) {
+                    let name = doc.get(*id).map(|o| o.name.clone()).unwrap_or_default();
+                    let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string();
+                    created.push(match k {
+                        ObjectKind::Curve { curve } => add_curve(doc, curve),
+                        solid => doc.add(if prefix.is_empty() { "Solid" } else { &prefix }, solid),
+                    });
+                }
+                return Ok(match created.as_slice() {
+                    [one] => Outcome::Created(*one),
+                    _ => Outcome::Changed { created, deleted: vec![] },
+                });
+            }
+            for (id, k) in ids.iter().zip(kinds) {
+                doc.get_mut(*id).unwrap().kind = k;
+            }
+            Ok(Outcome::Modified(ids))
         }
         Command::Rotate { ids, center, axis, angle } => {
             ensure!(axis.length() > 1e-12, "rotation axis can't be zero");
@@ -673,6 +733,37 @@ mod tests {
         run(&mut d, "rotate 3 0,0 pi/2 x").unwrap();
         let ObjectKind::Curve { curve: Curve::Circle { center, normal, .. } } = &d.get(3).unwrap().kind else { panic!() };
         assert!(center.distance(DVec3::new(0.0, 0.0, 15.0)) < 1e-9 && normal.distance(DVec3::NEG_Y) < 1e-9);
+    }
+
+    #[test]
+    fn mirror_command() {
+        let mut d = Document::new();
+        run(&mut d, "rect 2,0 6,4").unwrap();
+        // Copy across x = 0: the original stays, the copy lands on the other side.
+        assert!(matches!(run(&mut d, "mirror 1 0,0 0,10").unwrap(), Outcome::Created(_)));
+        assert_eq!(d.objects.len(), 2);
+        let copy = d.last_id().unwrap();
+        let xs: Vec<f64> = curve_of(&d, copy).unwrap().sample(0.5).iter().map(|p| p.x).collect();
+        assert!(xs.iter().all(|x| *x <= -2.0 + 1e-9 && *x >= -6.0 - 1e-9), "{xs:?}");
+        // `delete` flips the original in place.
+        assert!(matches!(run(&mut d, "mirror 1 0,0 10,0 delete").unwrap(), Outcome::Modified(_)));
+        assert_eq!(d.objects.len(), 2);
+        // Solids mirror too, and a partial revolve keeps its shape.
+        run(&mut d, "rect 3,0 5,4").unwrap();
+        let r = d.last_id().unwrap();
+        run(&mut d, &format!("revolve {r} 0,0 0,10 90")).unwrap();
+        let s = d.last_id().unwrap();
+        assert!(run(&mut d, &format!("mirror {s} 10,0 10,10")).is_ok());
+        let t = crate::kernel::tessellate_recipe(match &d.get(d.last_id().unwrap()).unwrap().kind {
+            ObjectKind::Solid { recipe } => recipe,
+            _ => panic!(),
+        })
+        .unwrap();
+        // The original spans x 0..5, z -5..0; mirrored across x = 10 it must
+        // span x 15..20 on the same z side (the turn direction flips too).
+        let ok = (t.min[0] - 15.0).abs() < 0.05 && (t.max[0] - 20.0).abs() < 0.05 && (t.min[2] + 5.0).abs() < 0.05 && t.max[2].abs() < 0.05;
+        assert!(ok, "{:?} {:?}", t.min, t.max);
+        assert!(run(&mut d, "mirror 1 0,0 0,0").is_err());
     }
 
     #[test]

@@ -47,6 +47,9 @@ pub struct Preview {
     pub replace: Option<(ObjectId, kerf_core::Curve)>,
     /// Objects being rotated (or otherwise transformed) and how.
     pub xform: Option<(BTreeSet<ObjectId>, kerf_core::xform::Xform)>,
+    /// Draw the transformed objects as extra copies, leaving the originals
+    /// in place (Mirror keeping the original).
+    pub copy: bool,
 }
 
 impl Preview {
@@ -75,73 +78,79 @@ pub fn build(
     let mut s = SceneData::default();
     let mut errors = Vec::new();
     for obj in &doc.objects {
-        let selected = selection.contains(&obj.id);
-        let hovered = hover == Some(obj.id) && !selected;
-        let off = preview.offset_of(obj.id);
-        let shift = |p: &[f32; 3]| [p[0] + off.x as f32, p[1] + off.y as f32, p[2] + off.z as f32];
-        match &obj.kind {
-            ObjectKind::Curve { curve } => {
-                let curve = match &preview.replace {
-                    Some((id, c)) if *id == obj.id => c,
-                    _ => curve,
-                };
-                let transformed;
-                let curve = match preview.xform_of(obj.id) {
-                    Some(x) => {
-                        transformed = curve.transformed(&x);
-                        &transformed
-                    }
-                    None => curve,
-                };
-                let pts: Vec<[f32; 3]> = curve.sample(CURVE_TOL).into_iter().map(|p| shift(&f3(p))).collect();
-                let (color, width) = if selected {
-                    (theme::SELECTED, 1.5)
-                } else if hovered {
-                    (theme::HOVERED, 1.0)
-                } else {
-                    (theme::CURVE, 0.75)
-                };
-                polyline(&mut s.lines, &pts, color, width);
-            }
-            ObjectKind::Solid { .. } => match cache.get(obj) {
-                Some(Ok(t)) => {
+        let passes = match preview.xform_of(obj.id) {
+            Some(x) if preview.copy => vec![None, Some(x)],
+            xf => vec![xf],
+        };
+        for xf in passes {
+            let selected = selection.contains(&obj.id);
+            let hovered = hover == Some(obj.id) && !selected;
+            let off = preview.offset_of(obj.id);
+            let shift = |p: &[f32; 3]| [p[0] + off.x as f32, p[1] + off.y as f32, p[2] + off.z as f32];
+            match &obj.kind {
+                ObjectKind::Curve { curve } => {
+                    let curve = match &preview.replace {
+                        Some((id, c)) if *id == obj.id => c,
+                        _ => curve,
+                    };
                     let transformed;
-                    let t = match preview.xform_of(obj.id) {
+                    let curve = match xf {
                         Some(x) => {
-                            transformed = transform_tess(t, &x);
+                            transformed = curve.transformed(&x);
                             &transformed
                         }
-                        None => t,
+                        None => curve,
                     };
-                    let base = s.vertices.len() as u32;
-                    let tint = if selected {
-                        theme::FACE_SELECTED
-                    } else if hovered {
-                        theme::FACE_HOVERED
-                    } else {
-                        theme::FACE
-                    };
-                    let face = [tint[0], tint[1], tint[2]];
-                    s.vertices.extend(
-                        t.positions.iter().zip(&t.normals).map(|(p, n)| MeshVertex { pos: shift(p), normal: *n, color: face }),
-                    );
-                    s.indices.extend(t.indices.iter().map(|i| i + base));
+                    let pts: Vec<[f32; 3]> = curve.sample(CURVE_TOL).into_iter().map(|p| shift(&f3(p))).collect();
                     let (color, width) = if selected {
-                        (theme::SELECTED, 1.25)
+                        (theme::SELECTED, 1.5)
                     } else if hovered {
-                        (theme::HOVERED, 0.875)
+                        (theme::HOVERED, 1.0)
                     } else {
-                        (theme::EDGE, 0.625)
+                        (theme::CURVE, 0.75)
                     };
-                    for e in &t.edges {
-                        let e: Vec<[f32; 3]> = e.iter().map(shift).collect();
-                        polyline(&mut s.lines, &e, color, width);
-                    }
-                    silhouette_tris(t, &shift, color, width, &mut s.silhouette);
+                    polyline(&mut s.lines, &pts, color, width);
                 }
-                Some(Err(e)) => errors.push(format!("{}: {e}", obj.name)),
-                None => {}
-            },
+                ObjectKind::Solid { .. } => match cache.get(obj) {
+                    Some(Ok(t)) => {
+                        let transformed;
+                        let t = match xf {
+                            Some(x) => {
+                                transformed = transform_tess(t, &x);
+                                &transformed
+                            }
+                            None => t,
+                        };
+                        let base = s.vertices.len() as u32;
+                        let tint = if selected {
+                            theme::FACE_SELECTED
+                        } else if hovered {
+                            theme::FACE_HOVERED
+                        } else {
+                            theme::FACE
+                        };
+                        let face = [tint[0], tint[1], tint[2]];
+                        s.vertices.extend(
+                            t.positions.iter().zip(&t.normals).map(|(p, n)| MeshVertex { pos: shift(p), normal: *n, color: face }),
+                        );
+                        s.indices.extend(t.indices.iter().map(|i| i + base));
+                        let (color, width) = if selected {
+                            (theme::SELECTED, 1.25)
+                        } else if hovered {
+                            (theme::HOVERED, 0.875)
+                        } else {
+                            (theme::EDGE, 0.625)
+                        };
+                        for e in &t.edges {
+                            let e: Vec<[f32; 3]> = e.iter().map(shift).collect();
+                            polyline(&mut s.lines, &e, color, width);
+                        }
+                        silhouette_tris(t, &shift, color, width, &mut s.silhouette);
+                    }
+                    Some(Err(e)) => errors.push(format!("{}: {e}", obj.name)),
+                    None => {}
+                },
+            }
         }
     }
     (s, errors)
