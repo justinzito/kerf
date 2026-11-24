@@ -11,6 +11,7 @@ Running notes live in the Obsidian vault at `/Users/jzito/dev/jz/kerf/` (`log.md
 
 ## Build
 - `export CMAKE_POLICY_VERSION_MINIMUM=3.5` before the first build: occt-sys builds OCCT 7.8 from source and CMake 4 rejects its old minimum version. The first build takes a while; afterwards it's cached.
+- `vendor/opencascade` is opencascade 0.3.0 patched in via `[patch.crates-io]`: its mesh also returns raw surface parameters and each face's surface type (used for isocurves). See `vendor/opencascade/KERF.md`.
 - `cargo test --workspace`, `cargo run -p kerf-app -- part.kerf`.
 
 ## Driving it as Claude

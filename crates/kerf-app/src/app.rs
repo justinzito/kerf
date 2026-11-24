@@ -22,6 +22,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// The ⌘K command box is hidden for now; the annotation tools sit in its
 /// spot. Flip this to bring it back (text commands still work in the CLI).
 const SHOW_COMMAND_BAR: bool = false;
+/// The Ortho lock button in the top bar. Hidden for now (Shift covers it);
+/// the lock itself still works if turned on.
+const SHOW_ORTHO_TOGGLE: bool = false;
 /// Pencil 32 + shapes 92 + swatches 96 + eraser 32 + gaps.
 const ANNOTATION_BAR_WIDTH: f32 = 288.0;
 
@@ -93,7 +96,7 @@ pub struct KerfApp {
     cache: TessCache,
     selection: BTreeSet<ObjectId>,
     hover: Option<ObjectId>,
-    scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>, u64)>,
+    scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>, u64, bool)>,
     /// Candidate outline edges of curved solids; each pane picks its silhouette.
     sil_edges: Vec<crate::render::SilTri>,
     drag: Option<Drag>,
@@ -109,6 +112,8 @@ pub struct KerfApp {
     show_grid: bool,
     /// Show (and allow dragging) control points on selected curves.
     show_points: bool,
+    /// Isocurves on curved solids.
+    show_isos: bool,
     grid: GridSpec,
     snaps: Snaps,
     frame_keys: [u64; 4],
@@ -187,6 +192,7 @@ impl KerfApp {
             modes: [DisplayMode::Wireframe, DisplayMode::Wireframe, DisplayMode::Wireframe, DisplayMode::Shaded],
             show_grid: true,
             show_points: false,
+            show_isos: true,
             grid: GridSpec::default(),
             snaps: Snaps::default(),
             frame_keys: [0; 4],
@@ -958,7 +964,7 @@ impl KerfApp {
                     self.layout = if i == 1 { Layout::Four } else { Layout::Single(self.active) };
                 }
                 widgets::divider(ui);
-                if IconButton::new(Icon::Ortho, "Ortho: lock to plane axes").active(self.snaps.ortho).show(ui).clicked() {
+                if SHOW_ORTHO_TOGGLE && IconButton::new(Icon::Ortho, "Ortho: lock to plane axes").active(self.snaps.ortho).show(ui).clicked() {
                     self.snaps.ortho = !self.snaps.ortho;
                 }
                 if IconButton::new(Icon::Grid, "Show grid").active(self.show_grid).show(ui).clicked() {
@@ -966,6 +972,9 @@ impl KerfApp {
                 }
                 if IconButton::new(Icon::Points, "Control points on selected curves").active(self.show_points).show(ui).clicked() {
                     self.show_points = !self.show_points;
+                }
+                if IconButton::new(Icon::Isocurves, "Isocurves on curved solids").active(self.show_isos).show(ui).clicked() {
+                    self.show_isos = !self.show_isos;
                 }
 
                 if SHOW_COMMAND_BAR {
@@ -1186,9 +1195,9 @@ impl KerfApp {
             format!("{preview:?}").hash(&mut h);
             h.finish()
         };
-        let key = (self.revision, self.selection.clone(), self.hover, preview_key);
+        let key = (self.revision, self.selection.clone(), self.hover, preview_key, self.show_isos);
         if self.scene_key.as_ref() != Some(&key) {
-            let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview);
+            let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview, self.show_isos);
             self.sil_edges = std::mem::take(&mut data.silhouette);
             self.renderer.set_scene(&self.render_state.device, &data);
             if let Some(e) = errors.first() {

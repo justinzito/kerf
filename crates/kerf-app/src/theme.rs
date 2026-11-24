@@ -32,6 +32,8 @@ pub const AXIS_X: [f32; 4] = rgb(0xE5, 0x48, 0x4D);
 pub const AXIS_Y: [f32; 4] = rgb(0x30, 0xA4, 0x6C);
 pub const AXIS_Z: [f32; 4] = rgb(0x3E, 0x63, 0xDD);
 pub const EDGE: [f32; 4] = rgb(0x3A, 0x3A, 0x3A);
+/// Isocurves: lighter than edges so creases still read first.
+pub const ISO: [f32; 4] = rgb(0x8E, 0x8E, 0x8E);
 pub const CURVE: [f32; 4] = rgb(0x1E, 0x1E, 0x1E);
 /// Selected curves and edges: a brighter take on the accent so selection pops.
 pub const SELECTED: [f32; 4] = rgb(0xD4, 0x9B, 0x50);

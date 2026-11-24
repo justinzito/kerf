@@ -23,6 +23,7 @@ pub enum Icon {
     Revolve,
     Mirror,
     Points,
+    Isocurves,
     Union,
     Subtract,
     Intersect,
@@ -60,6 +61,11 @@ fn prims(icon: Icon) -> &'static [Prim] {
         Icon::Redo => &[Path("M15 14l5-5-5-5", false), Path("M20 9H10a6 6 0 0 0 0 12h3", false)],
         Icon::ZoomExtents => &[Path("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5", false), Rect(9.0, 9.0, 6.0, 6.0)],
         Icon::Grid => &[Path("M4 4h16v16H4zM4 9.33h16M4 14.67h16M9.33 4v16M14.67 4v16", false)],
+        // A sphere with a meridian and the equator: isocurves.
+        Icon::Isocurves => &[
+            Circle(12.0, 12.0, 8.0, false),
+            Path("M12 4c-3.2 2-3.2 14 0 16M4 12c2.5 2 13.5 2 16 0", false),
+        ],
         // A line with one square control point on it.
         Icon::Points => &[Path("M3 12h6M15 12h6", false), Rect(9.0, 9.0, 6.0, 6.0)],
         Icon::Ortho => &[Path("M5 4v15h15", false), Path("M5 12h4v7", false)],

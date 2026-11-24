@@ -74,6 +74,7 @@ pub fn build(
     selection: &BTreeSet<ObjectId>,
     hover: Option<ObjectId>,
     preview: &Preview,
+    isos: bool,
 ) -> (SceneData, Vec<String>) {
     let mut s = SceneData::default();
     let mut errors = Vec::new();
@@ -145,6 +146,12 @@ pub fn build(
                             let e: Vec<[f32; 3]> = e.iter().map(shift).collect();
                             polyline(&mut s.lines, &e, color, width);
                         }
+                        if isos {
+                            let iso = if selected || hovered { color } else { theme::ISO };
+                            for seg in &t.isos {
+                                s.lines.push(Segment::new(shift(&seg[0]), shift(&seg[1]), iso, 0.5));
+                            }
+                        }
                         silhouette_tris(t, &shift, color, width, &mut s.silhouette);
                     }
                     Some(Err(e)) => errors.push(format!("{}: {e}", obj.name)),
@@ -165,6 +172,7 @@ fn transform_tess(t: &Tessellation, x: &kerf_core::xform::Xform) -> Tessellation
         normals: t.normals.iter().map(n).collect(),
         indices: t.indices.clone(),
         edges: t.edges.iter().map(|e| e.iter().map(p).collect()).collect(),
+        isos: t.isos.iter().map(|s| [p(&s[0]), p(&s[1])]).collect(),
         min: t.min,
         max: t.max,
     }

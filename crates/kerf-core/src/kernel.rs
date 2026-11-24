@@ -18,6 +18,9 @@ pub struct Tessellation {
     pub indices: Vec<u32>,
     /// B-rep edges as polylines, for wireframe and silhouettes.
     pub edges: Vec<Vec<[f32; 3]>>,
+    /// Isocurves on curved faces as short segments, at fixed parameter
+    /// spacing (see `isocurves`).
+    pub isos: Vec<[[f32; 3]; 2]>,
     pub min: [f32; 3],
     pub max: [f32; 3],
 }
@@ -164,6 +167,7 @@ pub fn tessellate_with(shape: &Shape, tolerance: f64, hide_smooth: bool) -> anyh
         normals: mesh.normals.iter().map(|v| f(*v)).collect(),
         indices: mesh.indices.iter().map(|&i| i as u32).collect(),
         edges: unique_edges(shape, hide_smooth),
+        isos: isocurves(&mesh),
         min: [f32::MAX; 3],
         max: [f32::MIN; 3],
     };
@@ -175,6 +179,170 @@ pub fn tessellate_with(shape: &Shape, tolerance: f64, hide_smooth: bool) -> anyh
         }
     }
     Ok(t)
+}
+
+/// Isocurves: lines of constant surface parameter on curved faces, at
+/// fixed spacing in the surface's own parameters so they're even and
+/// consistent (every face cut from the same sphere gets the same lines).
+/// Around an axis (cylinders, cones, spheres, tori, revolves) every 90°,
+/// so two full crosses; spheres also get the equator, tori the inner and
+/// outer rings of the tube.
+/// Planes and freeform faces get none; their edges and outline show them.
+fn isocurves(mesh: &opencascade::mesh::Mesh) -> Vec<[[f32; 3]; 2]> {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let steps: Vec<[Option<f64>; 2]> = mesh
+        .face_kinds
+        .iter()
+        .map(|k| match k.as_str() {
+            // Sphere latitude runs -90..90°: every 90° leaves the equator (the poles are points).
+            "Geom_SphericalSurface" => [Some(FRAC_PI_2), Some(FRAC_PI_2)],
+            "Geom_ToroidalSurface" => [Some(FRAC_PI_2), Some(PI)],
+            "Geom_CylindricalSurface" | "Geom_ConicalSurface" | "Geom_SurfaceOfRevolution" => [Some(FRAC_PI_2), None],
+            _ => [None, None],
+        })
+        .collect();
+    // Faces turning around an axis: lines of constant angle lie in flat
+    // planes through the axis, so cut each triangle with that plane exactly
+    // (interpolating the angle along a triangle edge would wobble).
+    let frames: Vec<Option<AxisFrame>> = (0..mesh.face_kinds.len())
+        .map(|fi| if steps[fi][0].is_some() { AxisFrame::fit(mesh, fi) } else { None })
+        .collect();
+    // Points on the axis (a sphere's poles, a cone's tip) have every angle
+    // at once, but the mesh gives each copy some arbitrary one, which bends
+    // lines into hooks. They're wildcards for the angle (see below).
+    let on_axis: Vec<bool> = (0..mesh.vertices.len())
+        .map(|i| frames[mesh.face_ids[i]].as_ref().is_some_and(|fr| fr.radius(mesh.vertices[i]) < 1e-6))
+        .collect();
+    let mut out = Vec::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        let Some(face_steps) = steps.get(mesh.face_ids[tri[0]]) else { continue };
+        for (axis, step) in face_steps.iter().enumerate() {
+            let Some(step) = *step else { continue };
+            let val = |k: usize| if axis == 0 { mesh.raw_uvs[tri[k]].x } else { mesh.raw_uvs[tri[k]].y };
+            let mut vals = [val(0), val(1), val(2)];
+            // A tip takes whatever angle is asked of it, so each line runs
+            // straight into the tip.
+            let mut wild = None;
+            if axis == 0 {
+                for k in 0..3 {
+                    if on_axis[tri[k]] {
+                        wild = Some(k);
+                        vals[k] = (vals[(k + 1) % 3] + vals[(k + 2) % 3]) / 2.0;
+                    }
+                }
+            }
+            let (lo, hi) = (vals.iter().cloned().fold(f64::MAX, f64::min), vals.iter().cloned().fold(f64::MIN, f64::max));
+            let first = (lo / step - 1e-9).ceil() as i64;
+            let last = (hi / step + 1e-9).floor() as i64;
+            for i in first..=last {
+                let c = i as f64 * step;
+                // Same rule as silhouettes: zero counts as "above", so a line
+                // running along a triangle edge is drawn once, not twice.
+                let mut g = vals.map(|x| if (x - c).abs() < 1e-9 { 0.0 } else { x - c });
+                if let Some(k) = wild {
+                    g[k] = 0.0;
+                }
+                let side = g.map(|x| x >= 0.0);
+                if side[0] == side[1] && side[1] == side[2] {
+                    continue;
+                }
+                let mut pts = Vec::with_capacity(2);
+                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                    if side[a] != side[b] {
+                        let (pa, pb) = (mesh.vertices[tri[a]], mesh.vertices[tri[b]]);
+                        let frame = if axis == 0 { frames[mesh.face_ids[tri[0]]].as_ref() } else { None };
+                        let t = frame.and_then(|fr| fr.crossing(pa, pb, c)).unwrap_or(g[a] / (g[a] - g[b]));
+                        pts.push(f(pa + (pb - pa) * t));
+                    }
+                }
+                if let [a, b] = pts[..] {
+                    if a != b {
+                        out.push([a, b]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A face's axis of rotation, found from a ring of mesh points at one
+/// height (same v), and how its angle parameter u maps to the angle
+/// measured around that axis.
+struct AxisFrame {
+    center: OVec3,
+    e1: OVec3,
+    e2: OVec3,
+    /// u = u0 + sign * (angle - angle0)
+    u0: f64,
+    angle0: f64,
+    sign: f64,
+}
+
+impl AxisFrame {
+    fn fit(mesh: &opencascade::mesh::Mesh, face: usize) -> Option<Self> {
+        let mut rows: std::collections::HashMap<i64, Vec<usize>> = Default::default();
+        for (i, &fi) in mesh.face_ids.iter().enumerate() {
+            if fi == face {
+                rows.entry((mesh.raw_uvs[i].y * 1e6).round() as i64).or_default().push(i);
+            }
+        }
+        let mut rows: Vec<Vec<usize>> = rows.into_values().filter(|r| r.len() >= 3).collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.len()));
+        for row in rows {
+            let u = |i: usize| mesh.raw_uvs[i].x;
+            let a = *row.iter().min_by(|x, y| u(**x).total_cmp(&u(**y)))?;
+            let last = *row.iter().max_by(|x, y| u(**x).total_cmp(&u(**y)))?;
+            let spread = u(last) - u(a);
+            if spread < 0.3 {
+                continue;
+            }
+            // B and C about a quarter and half turn past A (or a third and
+            // two thirds of a shorter arc): well apart, and never the full
+            // turn's end, which is A again.
+            let near = |want: f64| *row.iter().min_by(|x, y| (u(**x) - want).abs().total_cmp(&(u(**y) - want).abs())).unwrap();
+            let b = near(u(a) + (spread / 3.0).min(1.5));
+            let c = near(u(a) + (2.0 * spread / 3.0).min(3.0));
+            let (pa, pb, pc) = (mesh.vertices[a], mesh.vertices[b], mesh.vertices[c]);
+            let n = (pb - pa).cross(pc - pa);
+            if n.length() < 1e-9 {
+                continue;
+            }
+            // Circumcenter of A, B, C.
+            let (ab, ac) = (pb - pa, pc - pa);
+            let center = pa + (n.cross(ab) * ac.length_squared() + ac.cross(n) * ab.length_squared()) / (2.0 * n.length_squared());
+            let axis = n.normalize();
+            let e1 = (pa - center).normalize();
+            let e2 = axis.cross(e1);
+            let ang = |p: OVec3| (p - center).dot(e2).atan2((p - center).dot(e1));
+            let d = ang(pb) - ang(pa);
+            let d = (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            let sign = if d * (u(b) - u(a)) >= 0.0 { 1.0 } else { -1.0 };
+            return Some(Self { center, e1, e2, u0: u(a), angle0: ang(pa), sign });
+        }
+        None
+    }
+
+    /// Distance from the axis.
+    fn radius(&self, p: OVec3) -> f64 {
+        let d = p - self.center;
+        (d.dot(self.e1).powi(2) + d.dot(self.e2).powi(2)).sqrt()
+    }
+
+    /// Where the segment pa-pb crosses the half-plane at parameter `u`.
+    fn crossing(&self, pa: OVec3, pb: OVec3, u: f64) -> Option<f64> {
+        let ang = self.angle0 + self.sign * (u - self.u0);
+        let dir = (ang.cos(), ang.sin());
+        let q = |p: OVec3| ((p - self.center).dot(self.e1), (p - self.center).dot(self.e2));
+        let (qa, qb) = (q(pa), q(pb));
+        let cross = |x: (f64, f64), y: (f64, f64)| x.0 * y.1 - x.1 * y.0;
+        let den = cross((qa.0 - qb.0, qa.1 - qb.1), dir);
+        if den.abs() < 1e-12 {
+            return None;
+        }
+        let t = cross(qa, dir) / den;
+        (-1e-6..=1.0 + 1e-6).contains(&t).then(|| t.clamp(0.0, 1.0))
+    }
 }
 
 /// Where a revolved surface meets its axis (a cone tip, the top of a
@@ -510,6 +678,17 @@ mod tests {
     }
 
     #[test]
+    fn cone_isocurves_are_straight() {
+        // Lines every 90° around the axis at (24, 8): each lies in the plane
+        // x = 24 or y = 8, all the way to the tip.
+        let r = SolidRecipe::Cone { base: DVec3::new(24.0, 8.0, 0.0), axis: DVec3::Z * 12.0, base_radius: 6.0, top_radius: 0.0 };
+        let t = tessellate_recipe(&r).unwrap();
+        assert!(!t.isos.is_empty());
+        let worst = t.isos.iter().flatten().map(|p| (p[0] as f64 - 24.0).abs().min((p[1] as f64 - 8.0).abs())).fold(0.0, f64::max);
+        assert!(worst < 1e-3, "isocurve strays {worst} from its plane");
+    }
+
+    #[test]
     fn intersected_spheres_can_be_drawn() {
         let s = |x: f64| SolidRecipe::Sphere { center: DVec3::new(x, 10.0, 0.0), radius: 3.0 };
         let r = SolidRecipe::Boolean { operation: crate::doc::BoolOp::Intersect, target: Box::new(s(0.0)), tools: vec![s(3.0)] };
@@ -528,5 +707,6 @@ mod tests {
         assert!((t.max[0] - 2.0).abs() < 1e-2);
     }
 }
+
 
 
