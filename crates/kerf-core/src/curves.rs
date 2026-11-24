@@ -780,6 +780,14 @@ pub fn corners(curve: &Curve) -> Vec<DVec3> {
 /// The largest fillet radius (`chamfer` false) or chamfer distance the
 /// corner nearest `near` can take before it runs off the shorter side.
 pub fn corner_max(curve: &Curve, near: DVec3, chamfer: bool) -> Option<f64> {
+    let (side, theta, _) = corner_info(curve, near)?;
+    Some(if chamfer { side } else { side * (theta / 2.0).tan() })
+}
+
+/// The corner nearest `near`: its shorter side's length, the angle between
+/// its sides (radians), and the unit direction into the corner (halfway
+/// between the sides).
+pub fn corner_info(curve: &Curve, near: DVec3) -> Option<(f64, f64, DVec3)> {
     let segs = segments(curve);
     let n = segs.len();
     let range: Vec<usize> = if is_closed(&segs) { (0..n).collect() } else { (1..n).collect() };
@@ -793,11 +801,9 @@ pub fn corner_max(curve: &Curve, near: DVec3, chamfer: bool) -> Option<f64> {
     let prev = if k == 0 { n - 1 } else { k - 1 };
     let (Seg::Line { a, b: p }, Seg::Line { b, .. }) = (segs[prev], segs[k]) else { return None };
     let side = a.distance(p).min(b.distance(p));
-    if chamfer {
-        return Some(side);
-    }
-    let theta = (a - p).normalize().dot((b - p).normalize()).clamp(-1.0, 1.0).acos();
-    Some(side * (theta / 2.0).tan())
+    let (u1, u2) = ((a - p).normalize(), (b - p).normalize());
+    let theta = u1.dot(u2).clamp(-1.0, 1.0).acos();
+    Some((side, theta, (u1 + u2).try_normalize()?))
 }
 
 /// Fillet or chamfer the corner of `curve` nearest `near`. Works on corners

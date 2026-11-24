@@ -151,6 +151,16 @@ pub struct KerfApp {
     /// The size is being typed (or was backspaced away): show what's typed,
     /// "-" when empty, instead of the remembered size.
     corner_editing: bool,
+    /// Dragging from a corner sets the size live: (pane, curve, corner).
+    corner_drag: Option<(usize, ObjectId, DVec3)>,
+    /// The corner last dragged stays picked (for typing, then click/Enter)
+    /// while the cursor isn't over another corner.
+    corner_pinned: Option<(usize, ObjectId, DVec3)>,
+    /// Where the size tag has been dragged to (from its spot by the corner);
+    /// back to zero after each corner.
+    corner_tag_offset: egui::Vec2,
+    /// The pointer is on the tag's grip: keep the hovered corner meanwhile.
+    corner_tag_held: bool,
 
     // Annotations (markup for Claude) and the live state they feed.
     annotations: Vec<Annotation>,
@@ -237,6 +247,10 @@ impl KerfApp {
             fillet_size: 1.0,
             chamfer_size: 1.0,
             corner_editing: false,
+            corner_drag: None,
+            corner_pinned: None,
+            corner_tag_offset: egui::Vec2::ZERO,
+            corner_tag_held: false,
             annotations: Vec::new(),
             annot_next: 1,
             annot_shape: Shape::Free,
@@ -525,6 +539,7 @@ impl KerfApp {
         }
         // The pen always comes with its palette (N or the pencil).
         self.corner_editing = false;
+        self.corner_pinned = None;
         if tool == Tool::Annotate && !self.marks_palette {
             self.marks_palette = true;
             self.palette_reset = true;
@@ -829,6 +844,8 @@ impl KerfApp {
                     actions.push(Box::new(|s| {
                         s.typed.clear();
                         s.corner_editing = false;
+                        s.corner_drag = None;
+                        s.corner_pinned = None;
                     }));
                 }
             }
@@ -836,8 +853,11 @@ impl KerfApp {
                 actions.push(Box::new(|s| {
                     if s.drag.is_some() {
                         s.drag = None;
-                    } else if s.corner_editing {
+                    } else if s.corner_drag.is_some() || s.corner_editing || s.corner_pinned.is_some() {
+                        s.corner_drag = None;
+                        s.corner_pinned = None;
                         s.corner_editing = false;
+                        s.typed.clear();
                     } else if s.annot_stroke.is_some() {
                         s.annot_stroke = None;
                     } else if s.annot_selected.is_some() {
@@ -1272,6 +1292,7 @@ impl KerfApp {
         }
 
         let mut any_hover = false;
+        self.corner_tag_held = false;
         self.pane_rects = [None; 4];
         self.ppp = ui.ctx().pixels_per_point();
         for (i, r) in &rects {
@@ -1283,7 +1304,9 @@ impl KerfApp {
         if !any_hover {
             self.cursor = None;
             self.trim_preview = None;
-            self.corner_preview = None;
+            if !self.corner_tag_held {
+                self.corner_preview = None;
+            }
             if self.hover.is_some() {
                 self.hover = None;
             }
@@ -1322,6 +1345,33 @@ impl KerfApp {
                 self.drag = self.start_drag(i, &cam0, size, local(origin), shift, cmd_held);
             }
         }
+        // Fillet/Chamfer: drag from the hovered corner to set the size; let go to apply.
+        if matches!(self.tool, Tool::Fillet | Tool::Chamfer) {
+            if resp.drag_started_by(egui::PointerButton::Primary) && self.corner_drag.is_none() {
+                if let Some((_, id, at, _)) = self.corner_preview.clone().filter(|c| c.0 == i) {
+                    self.corner_drag = Some((i, id, at));
+                    self.corner_editing = true;
+                }
+            }
+            if let Some((_, id, at)) = self.corner_drag.filter(|c| c.0 == i) {
+                if let (true, Some(pp)) = (resp.dragged_by(egui::PointerButton::Primary), pointer) {
+                    let cam0 = self.cameras[i].clone();
+                    if let Some(q) = cam0.plane_point_at(local(pp), size, at) {
+                        if let Some(v) = self.corner_drag_size(id, at, q) {
+                            let text = format!("{v:.2}");
+                            self.typed = text.trim_end_matches('0').trim_end_matches('.').to_string();
+                            self.corner_preview = Some(self.corner_result(i, id, at));
+                        }
+                    }
+                }
+                if resp.drag_stopped() {
+                    // Keep the size (not applied) so it can be rounded off by
+                    // typing; click or Enter applies.
+                    self.corner_pinned = self.corner_drag.take();
+                    self.say("Type to adjust the size, then click or press Enter", false);
+                }
+            }
+        }
         let delta = resp.drag_delta();
         let d = DVec2::new(delta.x as f64, delta.y as f64);
         let cam = &mut self.cameras[i];
@@ -1333,6 +1383,7 @@ impl KerfApp {
         } else if resp.dragged_by(egui::PointerButton::Primary)
             && !cam.is_ortho()
             && self.drag.is_none()
+            && self.corner_drag.is_none()
             && !matches!(self.tool, Tool::Curve | Tool::Annotate)
         {
             if shift {
@@ -1434,17 +1485,11 @@ impl KerfApp {
                     self.trim_preview = over.and_then(|id| self.trim_at(id, &cam, size, px)).map(|(id, near, pts)| (i, id, near, pts));
                 }
                 if matches!(self.tool, Tool::Fillet | Tool::Chamfer) {
-                    let op = self.corner_op();
-                    let zero = self.corner_size() <= 0.0;
-                    self.corner_preview = self.corner_at(&cam, size, px).map(|(id, at)| {
-                        let result = match self.doc.get(id).map(|o| &o.kind) {
-                            // Nothing typed yet: preview the curve unchanged.
-                            Some(ObjectKind::Curve { curve }) if zero => Ok(curve.clone()),
-                            Some(ObjectKind::Curve { curve }) => kerf_core::curves::modify_corner(curve, at, op),
-                            _ => Err("not a curve".into()),
-                        };
-                        (i, id, at, result)
-                    });
+                    let near = self.corner_at(&cam, size, px).map(|(id, at)| (i, id, at));
+                    if near.is_some() && near != self.corner_pinned {
+                        self.corner_pinned = None;
+                    }
+                    self.corner_preview = near.or(self.corner_pinned.filter(|c| c.0 == i)).map(|(p, id, at)| self.corner_result(p, id, at));
                 }
                 let typed_distance = self.typed.trim().parse::<f64>().ok().filter(|v| v.abs() > 1e-9);
                 if let Some(e) = self.draft.extrude.as_mut() {
@@ -1908,38 +1953,59 @@ impl KerfApp {
                 painter.line_segment([c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], check);
             }
         }
-        // Fillet/Chamfer: the corner under the cursor and the size.
-        if let Some((pi, _, at, result)) = self.corner_preview.as_ref().filter(|c| c.0 == i) {
-            let _ = pi;
-            if let Some(s) = to_screen(*at) {
-                let color = if result.is_ok() { theme::ACCENT } else { theme::ERROR };
-                painter.circle_stroke(s, 7.0, Stroke::new(2.0, color));
-                // While typing, show exactly what's typed ("-" when empty).
-                let editing = self.corner_editing || !self.typed.is_empty();
-                let value = if !editing {
-                    format!("{:.2}", self.corner_size())
-                } else if self.typed.is_empty() {
-                    "-▏".to_string()
-                } else {
-                    format!("{}▏", self.typed)
-                };
-                let prefix = if self.tool == Tool::Chamfer { "" } else { "r " };
-                // Too big: red, with the most the corner can take (rounded
-                // down so the shown value always fits).
-                let max = match (result, self.doc.get(self.corner_preview.as_ref().unwrap().1).map(|o| &o.kind)) {
-                    (Err(_), Some(ObjectKind::Curve { curve })) => kerf_core::curves::corner_max(curve, *at, self.tool == Tool::Chamfer),
-                    _ => None,
-                };
-                match max {
-                    Some(m) => {
-                        let m = (m * 100.0 + 1e-9).floor() / 100.0;
-                        let m = format!("{m:.2}");
-                        let m = m.trim_end_matches('0').trim_end_matches('.');
-                        tag_colored(&painter, s, &format!("{prefix}{value}  ≤{m}"), Color32::from_rgb(0xFF, 0x8A, 0x8A));
-                    }
-                    None => tag(&painter, s, &format!("{prefix}{value}")),
+        // Fillet/Chamfer: the corner under the cursor and the size, on a tag
+        // that can be dragged aside by its grip.
+        let corner_tag = self.corner_preview.as_ref().filter(|c| c.0 == i).and_then(|(_, id, at, result)| {
+            let s = to_screen(*at)?;
+            // While typing, show exactly what's typed ("-" when empty).
+            let editing = self.corner_editing || !self.typed.is_empty();
+            let value = if !editing {
+                format!("{:.2}", self.corner_size())
+            } else if self.typed.is_empty() {
+                "-▏".to_string()
+            } else {
+                format!("{}▏", self.typed)
+            };
+            let prefix = if self.tool == Tool::Chamfer { "" } else { "r " };
+            // Too big: red, with the most the corner can take (rounded down
+            // so the shown value always fits).
+            let max = match (result, self.doc.get(*id).map(|o| &o.kind)) {
+                (Err(_), Some(ObjectKind::Curve { curve })) => kerf_core::curves::corner_max(curve, *at, self.tool == Tool::Chamfer),
+                _ => None,
+            };
+            Some(match max {
+                Some(m) => {
+                    let m = format!("{:.2}", (m * 100.0 + 1e-9).floor() / 100.0);
+                    let m = m.trim_end_matches('0').trim_end_matches('.').to_string();
+                    (s, result.is_ok(), format!("{prefix}{value}  ≤{m}"), Color32::from_rgb(0xFF, 0x8A, 0x8A))
+                }
+                None => (s, result.is_ok(), format!("{prefix}{value}"), Color32::WHITE),
+            })
+        });
+        if let Some((s, ok, text, text_color)) = corner_tag {
+            let ring = if ok { theme::ACCENT } else { theme::ERROR };
+            painter.circle_stroke(s, 7.0, Stroke::new(2.0, ring));
+            let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), text_color);
+            let r = Rect::from_min_size(s + vec2(14.0, -34.0) + self.corner_tag_offset, galley.size() + vec2(28.0, 8.0));
+            painter.rect_filled(r, 6, theme::TEXT);
+            painter.galley(r.min + vec2(20.0, 4.0), galley, Color32::WHITE);
+            // Grip on the left.
+            let grip = Rect::from_min_size(r.min, vec2(16.0, r.height()));
+            let gresp = ui.interact(grip, ui.scope_id().with(("corner-tag", i)), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+            let dot = if gresp.hovered() || gresp.dragged() { Color32::WHITE } else { Color32::from_white_alpha(110) };
+            for row in -1..=1 {
+                for col in [-1.0, 1.0] {
+                    painter.circle_filled(grip.center() + vec2(2.0 + col * 2.0, row as f32 * 4.0), 1.1, dot);
                 }
             }
+            if gresp.dragged() {
+                self.corner_tag_offset += gresp.drag_delta();
+                // Keep this corner picked once the cursor leaves it.
+                if let Some((p, id, at, _)) = &self.corner_preview {
+                    self.corner_pinned = Some((*p, *id, *at));
+                }
+            }
+            self.corner_tag_held = gresp.hovered() || gresp.dragged();
         }
         // Claude's marks: in every view, violet, lettered.
         let mut placed: Vec<Rect> = Vec::new();
@@ -2380,6 +2446,41 @@ impl KerfApp {
         Ok(result)
     }
 
+    /// The hovered corner with the curve as the current size would make it.
+    fn corner_result(&self, pane: usize, id: ObjectId, at: DVec3) -> (usize, ObjectId, DVec3, Result<kerf_core::Curve, String>) {
+        let zero = self.corner_size() <= 0.0;
+        let result = match self.doc.get(id).map(|o| &o.kind) {
+            // Nothing typed yet: preview the curve unchanged.
+            Some(ObjectKind::Curve { curve }) if zero => Ok(curve.clone()),
+            Some(ObjectKind::Curve { curve }) => kerf_core::curves::modify_corner(curve, at, self.corner_op()),
+            _ => Err("not a curve".into()),
+        };
+        (pane, id, at, result)
+    }
+
+    /// Size from dragging into the corner: only the distance in along the
+    /// line halfway between the sides counts. A fillet's arc (or the
+    /// chamfer's cut) passes under the cursor, up to the most the corner
+    /// takes; dragging outward gives 0. Grid snap rounds to 0.1.
+    fn corner_drag_size(&self, id: ObjectId, at: DVec3, cursor: DVec3) -> Option<f64> {
+        let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| &o.kind) else { return None };
+        let (side, theta, into) = kerf_core::curves::corner_info(curve, at)?;
+        let depth = (cursor - at).dot(into).max(0.0);
+        let half = theta / 2.0;
+        let size = if self.tool == Tool::Chamfer {
+            // The cut crosses the middle line at t·cos(half).
+            depth / half.cos()
+        } else {
+            // The arc's middle sits r/sin(half) - r in from the corner.
+            depth * half.sin() / (1.0 - half.sin()).max(1e-9)
+        };
+        let max = if self.tool == Tool::Chamfer { side } else { side * half.tan() };
+        let size = size.min(max);
+        let step = if self.snaps.grid { 0.1 } else { 0.01 };
+        let snapped = (size / step).round() * step;
+        Some(if snapped > max + 1e-9 { (max / step).floor() * step } else { snapped })
+    }
+
     /// Round or cut the corner under the cursor (click or Enter).
     fn apply_corner(&mut self) {
         match self.corner_preview.take() {
@@ -2388,6 +2489,8 @@ impl KerfApp {
                 // A typed size sticks for the next corners too.
                 let op = self.corner_op();
                 self.corner_editing = false;
+                self.corner_pinned = None;
+                self.corner_tag_offset = egui::Vec2::ZERO;
                 match op {
                     kerf_core::curves::CornerOp::Fillet(r) => self.fillet_size = r,
                     kerf_core::curves::CornerOp::Chamfer(d) => self.chamfer_size = d,
