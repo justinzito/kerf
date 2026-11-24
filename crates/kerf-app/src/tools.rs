@@ -911,6 +911,24 @@ pub fn shift_axis_lock(now: (f64, f64), base: (f64, f64), axis: &mut Option<bool
 /// the end lands on the nearest grid line it crosses: a horizontal move ends
 /// on a vertical grid line and keeps the start's height, and so on. It
 /// doesn't need to hit an intersection.
+/// The point on `curve` nearest the pixel, measured on screen: along each
+/// sampled piece, not just at the samples (a straight side is sampled only
+/// at its two ends).
+pub fn nearest_on_curve(curve: &Curve, cam: &Camera, size: DVec2, px: DVec2) -> Option<DVec3> {
+    let pts = curve.sample(0.01);
+    let mut best: Option<(f64, DVec3)> = None;
+    for w in pts.windows(2) {
+        let (Some(sa), Some(sb)) = (cam.project(w[0], size), cam.project(w[1], size)) else { continue };
+        let ab = sb - sa;
+        let t = ((px - sa).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+        let d = px.distance(sa + ab * t);
+        if best.is_none_or(|b| d < b.0) {
+            best = Some((d, w[0].lerp(w[1], t)));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 pub fn lock_45(origin: DVec3, p: DVec3, view: ViewKind, step: Option<f64>) -> DVec3 {
     let (r, u) = view.plane_axes();
     let d = p - origin;
@@ -1275,6 +1293,20 @@ mod pen_tests {
             panic!()
         };
         assert_eq!((ids, a, b, angle), (vec![7], v(0.0, 0.0), v(0.0, 10.0), std::f64::consts::TAU));
+    }
+
+    #[test]
+    fn nearest_point_lies_along_a_long_side() {
+        // A long straight side from y=8 down to y=-18: hovering at y=4.5 must
+        // land at y=4.5, not snap to the side's end (Justin's trim bug).
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        let c = Curve::Polyline { points: vec![v(-10.0, 8.0), v(0.0, 8.0), v(0.0, -18.0), v(-10.0, -18.0)], closed: true };
+        let mut cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        cam.fit(v(-10.0, -18.0), v(0.0, 8.0), size);
+        let px = cam.project(v(0.0, 4.5), size).unwrap();
+        let p = nearest_on_curve(&c, &cam, size, px).unwrap();
+        assert!(p.distance(v(0.0, 4.5)) < 1e-6, "{p:?}");
     }
 
     #[test]

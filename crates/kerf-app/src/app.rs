@@ -2120,13 +2120,7 @@ impl KerfApp {
     /// The piece of curve `id` a trim at pixel `px` would remove.
     fn trim_at(&self, id: ObjectId, cam: &Camera, size: DVec2, px: DVec2) -> Option<(ObjectId, DVec3, Vec<DVec3>)> {
         let ObjectKind::Curve { curve } = &self.doc.get(id)?.kind else { return None };
-        // Nearest point on the curve to the cursor, measured on screen.
-        let near = curve
-            .sample(0.01)
-            .into_iter()
-            .filter_map(|p| cam.project(p, size).map(|s| (s.distance(px), p)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))?
-            .1;
+        let near = tools::nearest_on_curve(curve, cam, size, px)?;
         let cutters: Vec<_> = self
             .doc
             .objects
