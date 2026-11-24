@@ -25,8 +25,8 @@ const SHOW_COMMAND_BAR: bool = false;
 /// The Ortho lock button in the top bar. Hidden for now (Shift covers it);
 /// the lock itself still works if turned on.
 const SHOW_ORTHO_TOGGLE: bool = false;
-/// Pencil 32 + shapes 152 + swatches 96 + clear-finished 32 + eraser 32 + gaps.
-const ANNOTATION_BAR_WIDTH: f32 = 384.0;
+/// Pencil 32 + shapes 152 + swatches 96 + show 32 + clear-finished 32 + eraser 32 + gaps.
+const ANNOTATION_BAR_WIDTH: f32 = 420.0;
 
 /// Toolbar buttons with a hold-for-more flyout.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,6 +155,9 @@ pub struct KerfApp {
     /// Claude's own marks (`kerf send "mark #3 ..."`), lettered A, B, ...
     claude_marks: Vec<ClaudeMark>,
     mark_next: u32,
+    /// Marks (Justin's and Claude's) drawn in the views. A view setting,
+    /// not saved; the pen and new Claude marks turn it back on.
+    show_marks: bool,
     pane_rects: [Option<Rect>; 4],
     ppp: f32,
     live_key: u64,
@@ -224,6 +227,7 @@ impl KerfApp {
             annot_selected: None,
             claude_marks: Vec::new(),
             mark_next: 1,
+            show_marks: true,
             pane_rects: [None; 4],
             ppp: 2.0,
             live_key: 0,
@@ -382,9 +386,34 @@ impl KerfApp {
         }
     }
 
+    /// Markup to write into the document on save.
+    fn saved_notes(&self) -> serde_json::Value {
+        annotate::Saved {
+            marks: self.annotations.clone(),
+            next: self.annot_next,
+            claude_marks: self.claude_marks.clone(),
+            claude_next: self.mark_next,
+        }
+        .to_value()
+    }
+
+    /// Take a loaded document's markup into the app (replacing what's there).
+    fn load_notes(&mut self, doc: &mut Document) {
+        let s = annotate::Saved::from_value(&std::mem::take(&mut doc.annotations));
+        self.annotations = s.marks;
+        self.annot_next = s.next;
+        self.claude_marks = s.claude_marks;
+        self.mark_next = s.claude_next;
+        self.annot_selected = None;
+        self.annot_stroke = None;
+        self.annot_version += 1;
+        self.shot_pending = true;
+    }
+
     fn open(&mut self, p: PathBuf) {
         match Document::load(&p) {
-            Ok(doc) => {
+            Ok(mut doc) => {
+                self.load_notes(&mut doc);
                 self.doc = doc;
                 self.undo.clear();
                 self.redo.clear();
@@ -408,7 +437,9 @@ impl KerfApp {
                 None => return,
             },
         };
-        match self.doc.save(&path) {
+        let mut doc = self.doc.clone();
+        doc.annotations = self.saved_notes();
+        match doc.save(&path) {
             Ok(()) => {
                 self.disk_mtime = mtime(&path);
                 self.dirty = false;
@@ -447,7 +478,8 @@ impl KerfApp {
                 return;
             }
             match Document::load(&path) {
-                Ok(doc) => {
+                Ok(mut doc) => {
+                    self.load_notes(&mut doc);
                     self.undo.push(Snap::Doc(std::mem::replace(&mut self.doc, doc)));
                     self.redo.clear();
                     self.disk_mtime = now;
@@ -465,6 +497,10 @@ impl KerfApp {
 
     fn set_tool(&mut self, tool: Tool) {
         // The primitive tool always makes the toolbar's current primitive.
+        if tool == Tool::Annotate && !self.show_marks {
+            self.show_marks = true;
+            self.annot_version += 1;
+        }
         let tool = match tool {
             Tool::Primitive(_) => Tool::Primitive(self.prim),
             Tool::Boolean(_) => Tool::Boolean(self.bool_op),
@@ -888,6 +924,7 @@ impl KerfApp {
                 ui.set_min_width(180.0);
                 if ui.button("New").clicked() {
                     self.undo.push(Snap::Doc(std::mem::replace(&mut self.doc, Document::new())));
+                    self.load_notes(&mut Document::new());
                     self.path = None;
                     self.changed();
                     self.dirty = false;
@@ -1205,6 +1242,7 @@ impl KerfApp {
         let marked: BTreeSet<ObjectId> = self
             .claude_marks
             .iter()
+            .filter(|_| self.show_marks)
             .filter_map(|m| match m.target {
                 MarkTarget::Object(id) => Some(id),
                 MarkTarget::Point(_) => None,
@@ -1809,7 +1847,7 @@ impl KerfApp {
         }
 
         // Annotations drawn in this view, pinned to the model.
-        for a in self.annotations.iter().filter(|a| a.view == cam.kind) {
+        for a in self.annotations.iter().filter(|a| a.view == cam.kind && self.show_marks) {
             let pts: Vec<Pos2> = a.world.iter().filter_map(|p| to_screen(*p)).collect();
             if pts.len() < 2 {
                 continue;
@@ -1846,7 +1884,7 @@ impl KerfApp {
         }
         // Claude's marks: in every view, violet, lettered.
         let mut placed: Vec<Rect> = Vec::new();
-        for m in &self.claude_marks {
+        for m in self.claude_marks.iter().filter(|_| self.show_marks) {
             let anchor = match &m.target {
                 MarkTarget::Point(p) => to_screen(*p).map(|s| {
                     painter.circle_stroke(s, 5.0, Stroke::new(2.0, annotate::CLAUDE_INK));
@@ -2176,6 +2214,8 @@ impl KerfApp {
     }
 
     fn annotations_changed(&mut self) {
+        // Marks are saved with the file, so changing them is an unsaved edit.
+        self.dirty = true;
         self.annot_version += 1;
         self.shot_pending = true;
     }
@@ -2198,6 +2238,9 @@ impl KerfApp {
 
     /// The annotation drawn in this view nearest the pixel, within 8 px.
     fn pick_annotation(&self, cam: &Camera, size: DVec2, px: DVec2) -> Option<u32> {
+        if !self.show_marks {
+            return None;
+        }
         let mut best: Option<(f64, u32)> = None;
         for a in self.annotations.iter().filter(|a| a.view == cam.kind) {
             let mut pts: Vec<DVec2> = a.world.iter().filter_map(|p| cam.project(*p, size)).collect();
@@ -2254,6 +2297,7 @@ impl KerfApp {
                 let id = self.mark_next;
                 self.mark_next += 1;
                 self.claude_marks.push(ClaudeMark { id, target, label });
+                self.show_marks = true;
                 format!("{cmd} -> mark {}", annotate::letter(id))
             }
             Collab::Unmark(None) => {
@@ -2325,6 +2369,16 @@ impl KerfApp {
             }
         }
         ui.add_space(4.0);
+        let (icon, tip) = if self.show_marks { (Icon::Eye, "Hide marks") } else { (Icon::EyeOff, "Show marks") };
+        if IconButton::new(icon, tip).show(ui).clicked() {
+            self.show_marks = !self.show_marks;
+            if !self.show_marks && self.tool == Tool::Annotate {
+                self.set_tool(Tool::Select);
+            }
+            self.annot_selected = None;
+            self.annot_version += 1;
+            self.shot_pending = true;
+        }
         let any_done = self.annotations.iter().any(|a| a.done);
         if IconButton::new(Icon::ClearDone, "Clear finished marks (the ones Claude checked off)").enabled(any_done).show(ui).clicked() {
             self.clear_done();
@@ -2563,6 +2617,7 @@ impl KerfApp {
             "panes": panes,
             "annotations": annotations,
             "claude_marks": claude_marks,
+            "marks_visible": self.show_marks,
         })
     }
 

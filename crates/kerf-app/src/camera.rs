@@ -2,7 +2,7 @@
 
 use glam::{DMat4, DVec2, DVec3, DVec4, Mat4};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ViewKind {
     Top,
     Front,
@@ -41,7 +41,7 @@ impl ViewKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Camera {
     pub kind: ViewKind,
     pub target: DVec3,

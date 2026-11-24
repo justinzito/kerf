@@ -33,6 +33,8 @@ pub enum Icon {
     Join,
     Explode,
     Pencil,
+    Eye,
+    EyeOff,
     Eraser,
     ClearDone,
     Squiggle,
@@ -132,6 +134,12 @@ fn prims(icon: Icon) -> &'static [Prim] {
             "M12 2v5M12 17v5M2 12h5M17 12h5M4.9 4.9l3.5 3.5M15.6 15.6l3.5 3.5M4.9 19.1l3.5-3.5M15.6 8.4l3.5-3.5",
             false,
         )],
+        Icon::Eye => &[Path("M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z", false), Circle(12.0, 12.0, 2.75, false)],
+        Icon::EyeOff => &[
+            Path("M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z", false),
+            Circle(12.0, 12.0, 2.75, false),
+            Path("M4 20L20 4", false),
+        ],
         Icon::Pencil => &[Path("M4 20l1-4L16 5l3 3L8 19z", false), Path("M14 7l3 3", false)],
         // A check mark sweeping away: clear the finished marks.
         Icon::ClearDone => &[Path("M3.5 12.5l4 4 8.5-9", false), Path("M14 17h6.5M16.5 20.5h4", false)],

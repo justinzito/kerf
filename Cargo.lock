@@ -1520,6 +1520,7 @@ dependencies = [
  "kerf-core",
  "png",
  "rfd",
+ "serde",
  "serde_json",
 ]
 

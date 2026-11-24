@@ -10,9 +10,11 @@ use crate::tools;
 use eframe::egui::Color32;
 use glam::{DVec2, DVec3};
 use kerf_core::{Document, Object, ObjectId, ObjectKind, curves};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Shape {
     Free,
     /// Straight line from press to release.
@@ -36,7 +38,8 @@ impl Shape {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Ink {
     Red,
     Orange,
@@ -66,7 +69,7 @@ impl Ink {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: u32,
     pub pane: usize,
@@ -85,6 +88,7 @@ pub struct Annotation {
     /// What sits under the middle of the mark, if it's on a solid.
     pub anchor_hit: Option<(ObjectId, DVec3)>,
     /// Claude has acted on it (`kerf send "done 1"`): drawn faded with a check.
+    #[serde(default)]
     pub done: bool,
 }
 
@@ -93,17 +97,51 @@ pub const CLAUDE_INK: Color32 = Color32::from_rgb(0x7C, 0x4D, 0xE0);
 
 /// A mark Claude puts in the views to point something out, shown in every
 /// view and tagged with a letter (Justin's marks are numbered).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClaudeMark {
     pub id: u32,
     pub target: MarkTarget,
     pub label: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MarkTarget {
     Point(DVec3),
     Object(ObjectId),
+}
+
+/// What's saved in a document's `annotations`: Justin's marks, Claude's
+/// marks, and the next numbers to hand out.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(default)]
+    pub marks: Vec<Annotation>,
+    #[serde(default)]
+    pub next: u32,
+    #[serde(default)]
+    pub claude_marks: Vec<ClaudeMark>,
+    #[serde(default)]
+    pub claude_next: u32,
+}
+
+impl Saved {
+    /// Null when there's nothing to save, so plain files stay plain.
+    pub fn to_value(&self) -> Value {
+        if self.marks.is_empty() && self.claude_marks.is_empty() {
+            Value::Null
+        } else {
+            serde_json::to_value(self).unwrap_or(Value::Null)
+        }
+    }
+
+    /// Unreadable markup is dropped rather than failing the open.
+    pub fn from_value(v: &Value) -> Saved {
+        let mut s: Saved = serde_json::from_value(v.clone()).unwrap_or_default();
+        s.next = s.next.max(s.marks.iter().map(|a| a.id + 1).max().unwrap_or(1));
+        s.claude_next = s.claude_next.max(s.claude_marks.iter().map(|m| m.id + 1).max().unwrap_or(1));
+        s
+    }
 }
 
 /// 1 -> A, 26 -> Z, 27 -> AA.
@@ -640,6 +678,36 @@ mod tests {
         assert_eq!(v["objects"][0]["name"], "Line 3", "{v:#}");
         assert_eq!(v["closed"], false);
         assert!(v["nearest_edge_at_tip"]["type"] == "line");
+    }
+
+    #[test]
+    fn annotations_round_trip_through_a_file() {
+        let doc = doc_with_box_and_line();
+        let mut cache = TessCache::default();
+        let mut cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        cam.fit(DVec3::new(0.0, 0.0, 0.0), DVec3::new(30.0, 10.0, 5.0), size);
+        let (a, b) = (DVec2::new(100.0, 100.0), DVec2::new(300.0, 250.0));
+        let mut ann = build(7, 2, &cam, size, 2.0, Shape::Arrow, Ink::Green, &draft(vec![a, b]), &doc, &mut cache).unwrap();
+        ann.done = true;
+        let saved = Saved {
+            marks: vec![ann],
+            next: 8,
+            claude_marks: vec![ClaudeMark { id: 2, target: MarkTarget::Object(1), label: "this one?".into() }],
+            claude_next: 3,
+        };
+        let mut d = doc.clone();
+        d.annotations = saved.to_value();
+        let text = serde_json::to_string(&d).unwrap();
+        let back: Document = serde_json::from_str(&text).unwrap();
+        let s = Saved::from_value(&back.annotations);
+        let m = &s.marks[0];
+        assert_eq!((m.id, m.pane, m.shape, m.ink, m.done, m.view), (7, 2, Shape::Arrow, Ink::Green, true, ViewKind::Top));
+        assert_eq!(m.world.len(), 2);
+        assert_eq!((s.next, s.claude_next, s.claude_marks[0].label.as_str()), (8, 3, "this one?"));
+        // Nothing to save writes nothing.
+        assert!(Saved::default().to_value().is_null());
+        assert!(!serde_json::to_string(&doc).unwrap().contains("annotations"));
     }
 
     #[test]

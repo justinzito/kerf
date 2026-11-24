@@ -12,6 +12,11 @@ pub struct Document {
     pub version: u32,
     pub next_id: ObjectId,
     pub objects: Vec<Object>,
+    /// Markup saved with the file (the app's annotations and Claude's
+    /// marks). The app owns its shape; the core just carries it along, so
+    /// CLI edits to the file keep it.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub annotations: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,7 +151,7 @@ pub const FILE_VERSION: u32 = 1;
 
 impl Document {
     pub fn new() -> Self {
-        Self { version: FILE_VERSION, next_id: 1, objects: Vec::new() }
+        Self { version: FILE_VERSION, next_id: 1, objects: Vec::new(), annotations: serde_json::Value::Null }
     }
 
     pub fn add(&mut self, prefix: &str, kind: ObjectKind) -> ObjectId {
