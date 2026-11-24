@@ -104,6 +104,16 @@ impl SolidRecipe {
                 tools: tools.iter().map(|t| t.transformed(x)).collect(),
                 piece: piece.map(|p| x.point(p)),
             },
+            SolidRecipe::Fillet { base, edges, radius } => SolidRecipe::Fillet {
+                base: Box::new(base.transformed(x)),
+                edges: edges.iter().map(|p| x.point(*p)).collect(),
+                radius: *radius,
+            },
+            SolidRecipe::Chamfer { base, edges, distance } => SolidRecipe::Chamfer {
+                base: Box::new(base.transformed(x)),
+                edges: edges.iter().map(|p| x.point(*p)).collect(),
+                distance: *distance,
+            },
         }
     }
 }

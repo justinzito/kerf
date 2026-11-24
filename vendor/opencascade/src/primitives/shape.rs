@@ -518,6 +518,27 @@ impl Shape {
         Self::from_shape(make_chamfer.pin_mut().Shape())
     }
 
+    /// Kerf: fillet these edges, or None if OCC can't (radius too big for a
+    /// neighboring face, etc.) instead of reading a result that isn't there.
+    pub fn try_fillet_edges<T: AsRef<Edge>>(&self, radius: f64, edges: impl IntoIterator<Item = T>) -> Option<Self> {
+        let mut make = ffi::b_rep_fillet_api::BRepFilletAPI_MakeFillet_new(&self.inner);
+        for edge in edges.into_iter() {
+            make.pin_mut().add_edge(radius, &edge.as_ref().inner);
+        }
+        make.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
+        make.IsDone().then(|| Self::from_shape(make.pin_mut().Shape()))
+    }
+
+    /// Kerf: chamfer these edges (equal distance both sides), or None.
+    pub fn try_chamfer_edges<T: AsRef<Edge>>(&self, distance: f64, edges: impl IntoIterator<Item = T>) -> Option<Self> {
+        let mut make = ffi::b_rep_fillet_api::BRepFilletAPI_MakeChamfer_new(&self.inner);
+        for edge in edges.into_iter() {
+            make.pin_mut().add_edge(distance, &edge.as_ref().inner);
+        }
+        make.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
+        make.IsDone().then(|| Self::from_shape(make.pin_mut().Shape()))
+    }
+
     /// Performs fillet of `radius` on all edges of the shape
     #[must_use]
     pub fn fillet(&self, radius: f64) -> Self {
@@ -793,6 +814,13 @@ impl Shape {
             explorer.pin_mut().Next();
         }
         out
+    }
+
+    /// Kerf: enclosed volume (0 or less for a broken or open shape).
+    pub fn volume(&self) -> f64 {
+        let mut props = ffi::g_prop::GProps_new();
+        ffi::b_rep_g_prop::BRepGProp::VolumeProperties(&self.inner, props.pin_mut(), false, false, false);
+        props.Mass()
     }
 
     /// Kerf: center of mass of the shape's volume.

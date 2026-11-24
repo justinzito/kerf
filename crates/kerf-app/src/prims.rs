@@ -229,6 +229,7 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
             }
         }
         SolidRecipe::Boolean { target, .. } => out.extend(wire(target)),
+        SolidRecipe::Fillet { base, .. } | SolidRecipe::Chamfer { base, .. } => out.extend(wire(base)),
         // Primitives never produce a revolve; drawn as its profile for completeness.
         SolidRecipe::Revolve { profile, .. } => out.push(profile.sample(0.05)),
         SolidRecipe::Torus { center, normal, major, minor } => {

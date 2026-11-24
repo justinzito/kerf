@@ -11,3 +11,7 @@ Kerf uses these to draw isocurves at fixed parameter spacing.
 
 - `Shape::solids()` and `Shape::volume_centroid()` (src/primitives/shape.rs):
   split a boolean result into its separate solids, in a stable order.
+- `Shape::try_fillet_edges()` / `try_chamfer_edges()`: build, check
+  `IsDone`, return None on failure (the stock versions read `Shape()`
+  unconditionally, which throws when the fillet fails).
+- `Shape::volume()`: sanity check for fillet/chamfer results.

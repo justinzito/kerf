@@ -77,6 +77,90 @@ fn boolean_raw(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
     }
 }
 
+/// A fillet or chamfer only takes material away: OCC sometimes reports
+/// success with a broken solid (no volume, or more than before) when the
+/// size is too big, so check.
+fn sane_trim(before: &Shape, after: &Shape) -> bool {
+    let (v0, v1) = (before.volume(), after.volume());
+    !after.solids().is_empty() && v1 > 1e-9 && v1 <= v0 * (1.0 + 1e-6)
+}
+
+/// Distance from `p` to a polyline.
+fn polyline_distance(pts: &[DVec3], p: DVec3) -> f64 {
+    pts.windows(2)
+        .map(|w| {
+            let ab = w[1] - w[0];
+            let t = ((p - w[0]).dot(ab) / ab.length_squared().max(1e-18)).clamp(0.0, 1.0);
+            p.distance(w[0] + ab * t)
+        })
+        .fold(f64::MAX, f64::min)
+}
+
+/// Halfway along a polyline by length (a straight edge's polyline is just
+/// its two ends, which other edges share).
+pub fn polyline_mid(pts: &[DVec3]) -> Option<DVec3> {
+    let total: f64 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut left = total / 2.0;
+    for w in pts.windows(2) {
+        let len = w[0].distance(w[1]);
+        if len >= left && len > 0.0 {
+            return Some(w[0].lerp(w[1], left / len));
+        }
+        left -= len;
+    }
+    pts.first().copied()
+}
+
+/// The shape's edges nearest each reference point (one per point). An edge
+/// the base no longer has is an error rather than a silent miss.
+fn find_edges(shape: &Shape, refs: &[DVec3]) -> anyhow::Result<Vec<Edge>> {
+    anyhow::ensure!(!refs.is_empty(), "no edges picked");
+    let mut all: Vec<(Vec<DVec3>, Option<Edge>)> = shape
+        .edges()
+        .map(|e| (e.approximation_segments().map(o2d).collect::<Vec<_>>(), Some(e)))
+        .filter(|(p, _)| p.len() >= 2)
+        .collect();
+    let mut out: Vec<Edge> = Vec::new();
+    let mut used: Vec<usize> = Vec::new();
+    for r in refs {
+        let (k, d) = all
+            .iter()
+            .enumerate()
+            .map(|(k, (pts, _))| (k, polyline_distance(pts, *r)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or_else(|| anyhow!("the solid has no edges"))?;
+        anyhow::ensure!(d < 1e-3, "an edge picked earlier isn't there anymore (nearest is {d:.3} away)");
+        // Each edge appears twice in the explorer (once per face); add it once.
+        let key = polyline_mid(&all[k].0).unwrap_or_default();
+        if !used.iter().any(|&u| polyline_mid(&all[u].0).unwrap_or_default().distance(key) < 1e-6) {
+            used.push(k);
+            out.extend(all[k].1.take());
+        }
+    }
+    Ok(out)
+}
+
+/// Snap rough points to the solid's nearest edges, returning a point on each
+/// (the edge's middle), within `within` of the given point.
+pub fn snap_to_edges(recipe: &SolidRecipe, pts: &[DVec3], within: f64) -> anyhow::Result<Vec<DVec3>> {
+    let shape = build(recipe)?;
+    let polys: Vec<Vec<DVec3>> = unique_edges(&shape, matches!(recipe, SolidRecipe::Boolean { .. }))
+        .into_iter()
+        .map(|e| e.into_iter().map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)).collect())
+        .collect();
+    pts.iter()
+        .map(|p| {
+            let (d, mid) = polys
+                .iter()
+                .map(|e| (polyline_distance(e, *p), polyline_mid(e)))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .ok_or_else(|| anyhow!("the solid has no edges"))?;
+            anyhow::ensure!(d <= within, "no edge within {within} of {:?} (nearest is {d:.2} away)", p.to_array());
+            mid.ok_or_else(|| anyhow!("empty edge"))
+        })
+        .collect()
+}
+
 fn o2d(v: OVec3) -> DVec3 {
     DVec3::new(v.x, v.y, v.z)
 }
@@ -167,6 +251,24 @@ pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             } else {
                 boolean_raw(recipe)
             }
+        }
+        SolidRecipe::Fillet { base, edges, radius } => {
+            anyhow::ensure!(*radius > 0.0, "fillet radius must be positive");
+            let shape = build(base)?;
+            let picked = find_edges(&shape, edges)?;
+            shape
+                .try_fillet_edges(*radius, &picked)
+                .filter(|r| sane_trim(&shape, r))
+                .ok_or_else(|| anyhow!("a {radius} radius doesn't fit those edges (try smaller)"))
+        }
+        SolidRecipe::Chamfer { base, edges, distance } => {
+            anyhow::ensure!(*distance > 0.0, "chamfer distance must be positive");
+            let shape = build(base)?;
+            let picked = find_edges(&shape, edges)?;
+            shape
+                .try_chamfer_edges(*distance, &picked)
+                .filter(|r| sane_trim(&shape, r))
+                .ok_or_else(|| anyhow!("a {distance} chamfer doesn't fit those edges (try smaller)"))
         }
         SolidRecipe::Torus { center, normal, major, minor } => {
             anyhow::ensure!(*minor > 0.0 && *major > *minor, "torus needs ring radius > tube radius > 0");

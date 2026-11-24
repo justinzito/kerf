@@ -94,6 +94,15 @@ pub struct KerfApp {
     redo: Vec<Snap>,
     revision: u64,
     cache: TessCache,
+    /// Tessellations of previewed solids (a fillet before it's applied).
+    preview_cache: TessCache,
+    /// Fillet/Chamfer on a solid: the edges picked so far (points on them).
+    edge_pick: Option<(ObjectId, Vec<DVec3>)>,
+    /// The solid edge under the cursor: (pane, solid, edge polyline).
+    edge_hover: Option<(usize, ObjectId, Vec<DVec3>)>,
+    /// The picked edges don't take the current size (the preview failed):
+    /// show the solid as it is, with the edges and size in red.
+    edge_preview_bad: bool,
     selection: BTreeSet<ObjectId>,
     hover: Option<ObjectId>,
     scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>, u64, bool, BTreeSet<ObjectId>)>,
@@ -156,9 +165,9 @@ pub struct KerfApp {
     /// The corner last dragged stays picked (for typing, then click/Enter)
     /// while the cursor isn't over another corner.
     corner_pinned: Option<(usize, ObjectId, DVec3)>,
-    /// Where the size tag has been dragged to (from its spot by the corner);
-    /// back to zero after each corner.
-    corner_tag_offset: egui::Vec2,
+    /// Where the size tag has been dragged to (pane, screen spot). It stays
+    /// there across applies; cleared when leaving Fillet/Chamfer.
+    corner_tag_pos: Option<(usize, Pos2)>,
     /// The pointer is on the tag's grip: keep the hovered corner meanwhile.
     corner_tag_held: bool,
 
@@ -210,6 +219,10 @@ impl KerfApp {
             redo: Vec::new(),
             revision: 1,
             cache: TessCache::default(),
+            preview_cache: TessCache::default(),
+            edge_pick: None,
+            edge_hover: None,
+            edge_preview_bad: false,
             selection: BTreeSet::new(),
             hover: None,
             scene_key: None,
@@ -249,7 +262,7 @@ impl KerfApp {
             corner_editing: false,
             corner_drag: None,
             corner_pinned: None,
-            corner_tag_offset: egui::Vec2::ZERO,
+            corner_tag_pos: None,
             corner_tag_held: false,
             annotations: Vec::new(),
             annot_next: 1,
@@ -540,6 +553,14 @@ impl KerfApp {
         // The pen always comes with its palette (N or the pencil).
         self.corner_editing = false;
         self.corner_pinned = None;
+        self.edge_pick = None;
+        self.edge_hover = None;
+        if !matches!(tool, Tool::Fillet | Tool::Chamfer) {
+            self.corner_tag_pos = None;
+        }
+        if matches!(tool, Tool::Fillet | Tool::Chamfer) {
+            self.selection.clear();
+        }
         if tool == Tool::Annotate && !self.marks_palette {
             self.marks_palette = true;
             self.palette_reset = true;
@@ -827,7 +848,7 @@ impl KerfApp {
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
                     actions.push(Box::new(|s| {
                         if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
-                            s.apply_corner();
+                            if s.edge_pick.is_some() { s.apply_edges() } else { s.apply_corner() }
                         } else if s.tool == Tool::Revolve && s.draft.points.len() == 2 {
                             if let Ok(a) = kerf_core::xform::parse_angle(&s.typed) {
                                 s.draft.angle = a;
@@ -853,6 +874,10 @@ impl KerfApp {
                 actions.push(Box::new(|s| {
                     if s.drag.is_some() {
                         s.drag = None;
+                    } else if s.edge_pick.is_some() {
+                        s.edge_pick = None;
+                        s.typed.clear();
+                        s.corner_editing = false;
                     } else if s.corner_drag.is_some() || s.corner_editing || s.corner_pinned.is_some() {
                         s.corner_drag = None;
                         s.corner_pinned = None;
@@ -877,7 +902,7 @@ impl KerfApp {
                         return s.boolean_next(op);
                     }
                     if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
-                        return s.apply_corner();
+                        return if s.edge_pick.is_some() { s.apply_edges() } else { s.apply_corner() };
                     }
                     let step = tools::finish(s.tool, &s.draft);
                     s.handle_step(step);
@@ -1184,7 +1209,23 @@ impl KerfApp {
                     ui.ctx().request_repaint_after(Duration::from_millis(500));
                 }
                 None => {
-                    ui.label(egui::RichText::new(tools::prompt(self.tool, &self.draft)).size(11.5).color(theme::MUTED));
+                    // Picking solid edges: how many, and what's next.
+                    let prompt = match (&self.edge_pick, self.tool) {
+                        (Some(_), Tool::Fillet | Tool::Chamfer) if self.edge_preview_bad => {
+                            let what = if self.tool == Tool::Chamfer { "distance" } else { "radius" };
+                            format!("Too big for those edges: type a smaller {what}")
+                        }
+                        (Some((_, e)), Tool::Fillet | Tool::Chamfer) => {
+                            let what = if self.tool == Tool::Chamfer { "distance" } else { "radius" };
+                            format!(
+                                "{} edge{} picked. Click more to add or remove, type a {what}, Enter to apply, Esc to clear",
+                                e.len(),
+                                if e.len() == 1 { "" } else { "s" }
+                            )
+                        }
+                        _ => tools::prompt(self.tool, &self.draft).to_string(),
+                    };
+                    ui.label(egui::RichText::new(prompt).size(11.5).color(theme::MUTED));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1263,6 +1304,14 @@ impl KerfApp {
         }
 
         // Scene geometry is shared by every pane.
+        // Does the solid preview build at this size? (cached by recipe)
+        self.edge_preview_bad = match (self.edge_recipe(), &self.edge_pick) {
+            (Some(recipe), Some((id, _))) => {
+                let obj = kerf_core::Object { id: *id, name: String::new(), kind: ObjectKind::Solid { recipe } };
+                !matches!(self.preview_cache.get(&obj), Some(Ok(_)))
+            }
+            _ => false,
+        };
         let preview = self.preview();
         let preview_key = {
             use std::hash::{Hash, Hasher};
@@ -1281,7 +1330,7 @@ impl KerfApp {
             .collect();
         let key = (self.revision, self.selection.clone(), self.hover, preview_key, self.show_isos, marked.clone());
         if self.scene_key.as_ref() != Some(&key) {
-            let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview, self.show_isos, &marked);
+            let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview, self.show_isos, &marked, &mut self.preview_cache);
             self.sil_edges = std::mem::take(&mut data.silhouette);
             self.renderer.set_scene(&self.render_state.device, &data);
             if let Some(e) = errors.first() {
@@ -1475,7 +1524,7 @@ impl KerfApp {
                     }),
                     Tool::Extrude => None,
                     Tool::Trim => over.filter(|id| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { .. }))),
-                    Tool::Annotate => None,
+                    Tool::Annotate | Tool::Fillet | Tool::Chamfer => None,
                     _ => over,
                 };
                 if self.hover != over {
@@ -1485,7 +1534,14 @@ impl KerfApp {
                     self.trim_preview = over.and_then(|id| self.trim_at(id, &cam, size, px)).map(|(id, near, pts)| (i, id, near, pts));
                 }
                 if matches!(self.tool, Tool::Fillet | Tool::Chamfer) {
+                    self.edge_hover = None;
+                }
+                if matches!(self.tool, Tool::Fillet | Tool::Chamfer) {
                     let near = self.corner_at(&cam, size, px).map(|(id, at)| (i, id, at));
+                    if near.is_none() && self.corner_pinned.is_none() {
+                        let occlude = self.modes[i] == DisplayMode::Shaded;
+                        self.edge_hover = self.edge_at(&cam, size, px, occlude).map(|(id, e)| (i, id, e));
+                    }
                     if near.is_some() && near != self.corner_pinned {
                         self.corner_pinned = None;
                     }
@@ -1577,7 +1633,15 @@ impl KerfApp {
                     }
                 }
                 Tool::Curve => {} // handled by the pen below (press/drag/release)
-                Tool::Fillet | Tool::Chamfer => self.apply_corner(),
+                Tool::Fillet | Tool::Chamfer => {
+                    if self.corner_preview.is_some() {
+                        self.apply_corner();
+                    } else if let Some((_, id, edge)) = self.edge_hover.clone() {
+                        self.toggle_edge(id, &edge);
+                    } else if self.edge_pick.is_none() {
+                        self.apply_corner();
+                    }
+                }
                 Tool::Trim => {
                     if let Some((_, id, near, _)) = self.trim_preview.take() {
                         self.run(Command::Trim { id, near });
@@ -1731,6 +1795,28 @@ impl KerfApp {
         let silhouette = scene::silhouettes(&self.sil_edges, &cam);
         let mut overlay: Vec<Segment> = Vec::new();
         let cursor_here = self.cursor.filter(|c| c.0 == i).map(|c| c.1);
+        // Fillet/Chamfer on solids: the hovered edge, and the picked ones.
+        if matches!(self.tool, Tool::Fillet | Tool::Chamfer) {
+            let f = |p: &DVec3| [p.x as f32, p.y as f32, p.z as f32];
+            if let Some((pi, _, e)) = &self.edge_hover {
+                if *pi == i {
+                    render::polyline(&mut overlay, &e.iter().map(f).collect::<Vec<_>>(), theme::HOVERED, 2.0);
+                }
+            }
+            if let Some((id, picked)) = &self.edge_pick {
+                let edges = self.doc.get(*id).cloned().and_then(|o| self.cache.get(&o).and_then(|r| r.as_ref().ok()).map(|t| t.edges.clone()));
+                if let Some(edges) = edges {
+                    for e in &edges {
+                        let pts: Vec<DVec3> = e.iter().map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)).collect();
+                        let on = kerf_core::kernel::polyline_mid(&pts).is_some_and(|m| picked.iter().any(|q| q.distance(m) < 1e-6));
+                        if on {
+                            let c = if self.edge_preview_bad { theme::AXIS_X } else { theme::SELECTED };
+                            render::polyline(&mut overlay, e, c, 2.5);
+                        }
+                    }
+                }
+            }
+        }
         if let Some((pi, _, _, pts)) = &self.trim_preview {
             if *pi == i && self.tool == Tool::Trim {
                 let pts: Vec<[f32; 3]> = pts.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
@@ -1985,27 +2071,32 @@ impl KerfApp {
         if let Some((s, ok, text, text_color)) = corner_tag {
             let ring = if ok { theme::ACCENT } else { theme::ERROR };
             painter.circle_stroke(s, 7.0, Stroke::new(2.0, ring));
-            let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), text_color);
-            let r = Rect::from_min_size(s + vec2(14.0, -34.0) + self.corner_tag_offset, galley.size() + vec2(28.0, 8.0));
-            painter.rect_filled(r, 6, theme::TEXT);
-            painter.galley(r.min + vec2(20.0, 4.0), galley, Color32::WHITE);
-            // Grip on the left.
-            let grip = Rect::from_min_size(r.min, vec2(16.0, r.height()));
-            let gresp = ui.interact(grip, ui.scope_id().with(("corner-tag", i)), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
-            let dot = if gresp.hovered() || gresp.dragged() { Color32::WHITE } else { Color32::from_white_alpha(110) };
-            for row in -1..=1 {
-                for col in [-1.0, 1.0] {
-                    painter.circle_filled(grip.center() + vec2(2.0 + col * 2.0, row as f32 * 4.0), 1.1, dot);
-                }
-            }
-            if gresp.dragged() {
-                self.corner_tag_offset += gresp.drag_delta();
+            if self.size_tag(ui, &painter, i, s, text, text_color) {
                 // Keep this corner picked once the cursor leaves it.
                 if let Some((p, id, at, _)) = &self.corner_preview {
                     self.corner_pinned = Some((*p, *id, *at));
                 }
             }
-            self.corner_tag_held = gresp.hovered() || gresp.dragged();
+        }
+        // Solid edges: the size by the last picked edge.
+        if let (Some((_, picked)), None) = (&self.edge_pick, &self.corner_preview) {
+            if let Some(s) = picked.last().and_then(|p| to_screen(*p)) {
+                let editing = self.corner_editing || !self.typed.is_empty();
+                let value = if !editing {
+                    format!("{:.2}", self.corner_size())
+                } else if self.typed.is_empty() {
+                    "-▏".to_string()
+                } else {
+                    format!("{}▏", self.typed)
+                };
+                let prefix = if self.tool == Tool::Chamfer { "" } else { "r " };
+                let text = format!("{prefix}{value}");
+                // Keep it inside the view: flip to the left near the right edge.
+                let w = text.chars().count() as f32 * 7.3 + 42.0;
+                let s = if s.x + w > rect.right() - 8.0 { s - vec2(w + 14.0, 0.0) } else { s };
+                let color = if self.edge_preview_bad { Color32::from_rgb(0xFF, 0x8A, 0x8A) } else { Color32::WHITE };
+                self.size_tag(ui, &painter, i, s, text, color);
+            }
         }
         // Claude's marks: in every view, violet, lettered.
         let mut placed: Vec<Rect> = Vec::new();
@@ -2475,6 +2566,128 @@ impl KerfApp {
         Some(if snapped > max + 1e-9 { (max / step).floor() * step } else { snapped })
     }
 
+    /// The visible solid edge nearest the pixel (within 8 px). In shaded
+    /// views an edge behind a surface doesn't count.
+    fn edge_at(&mut self, cam: &Camera, size: DVec2, px: DVec2, occlude: bool) -> Option<(ObjectId, Vec<DVec3>)> {
+        let hit = if occlude { tools::surface_hit(cam, size, px, &self.doc, &mut self.cache).map(|h| h.1) } else { None };
+        // Depths are measured along the cursor's ray.
+        let (ro, rd) = cam.ray(px, size);
+        let depth = |p: DVec3| (p - ro).dot(rd);
+        let mut best: Option<(f64, ObjectId, Vec<DVec3>)> = None;
+        for obj in &self.doc.objects {
+            let Some(Ok(t)) = self.cache.get(obj) else { continue };
+            for e in &t.edges {
+                let pts: Vec<DVec3> = e.iter().map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)).collect();
+                for w in pts.windows(2) {
+                    let (Some(sa), Some(sb)) = (cam.project(w[0], size), cam.project(w[1], size)) else { continue };
+                    let ab = sb - sa;
+                    let t = ((px - sa).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+                    let d = px.distance(sa + ab * t);
+                    if d > 8.0 || best.as_ref().is_some_and(|b| d >= b.0) {
+                        continue;
+                    }
+                    // The edge point actually under the cursor (in 3D, along its ray).
+                    let q = tools::closest_on_segment_to_ray(w[0], w[1], ro, rd);
+                    if let Some(h) = hit {
+                        // About 10 px of slack at that depth, so faces meeting
+                        // at the edge don't hide it.
+                        let (o2, d2) = cam.ray(px + DVec2::new(1.0, 0.0), size);
+                        let dq = depth(q);
+                        let px_world = (o2 + d2 * dq).distance(ro + rd * dq);
+                        let tol = 10.0 * px_world + 1e-3;
+                        if depth(q) > depth(h) + tol {
+                            continue;
+                        }
+                    }
+                    best = Some((d, obj.id, pts.clone()));
+                }
+            }
+        }
+        best.map(|(_, id, e)| (id, e))
+    }
+
+    /// The dark size tag beside a corner or edge, with a grip on its left to
+    /// drag it out of the way (it returns after each apply). True while
+    /// it's being dragged.
+    fn size_tag(&mut self, ui: &egui::Ui, painter: &egui::Painter, pane: usize, at: Pos2, text: String, color: Color32) -> bool {
+        let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), color);
+        // Once dragged it stays put on screen (in that view) until the tool changes.
+        let min = match self.corner_tag_pos {
+            Some((p, pos)) if p == pane => pos,
+            _ => at + vec2(14.0, -34.0),
+        };
+        let r = Rect::from_min_size(min, galley.size() + vec2(28.0, 8.0));
+        painter.rect_filled(r, 6, theme::TEXT);
+        painter.galley(r.min + vec2(20.0, 4.0), galley, Color32::WHITE);
+        let grip = Rect::from_min_size(r.min, vec2(16.0, r.height()));
+        let gresp = ui.interact(grip, ui.scope_id().with(("size-tag", pane)), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        let dot = if gresp.hovered() || gresp.dragged() { Color32::WHITE } else { Color32::from_white_alpha(110) };
+        for row in -1..=1 {
+            for col in [-1.0, 1.0] {
+                painter.circle_filled(grip.center() + vec2(2.0 + col * 2.0, row as f32 * 4.0), 1.1, dot);
+            }
+        }
+        if gresp.dragged() {
+            self.corner_tag_pos = Some((pane, r.min + gresp.drag_delta()));
+        }
+        self.corner_tag_held |= gresp.hovered() || gresp.dragged();
+        gresp.dragged()
+    }
+
+    /// Add or remove an edge from the pick; a different solid starts over.
+    fn toggle_edge(&mut self, id: ObjectId, edge: &[DVec3]) {
+        let Some(mid) = kerf_core::kernel::polyline_mid(edge) else { return };
+        let picked = match &mut self.edge_pick {
+            Some((pid, pts)) if *pid == id => pts,
+            _ => {
+                self.edge_pick = Some((id, Vec::new()));
+                &mut self.edge_pick.as_mut().unwrap().1
+            }
+        };
+        match picked.iter().position(|p| p.distance(mid) < 1e-6) {
+            Some(k) => {
+                picked.remove(k);
+            }
+            None => picked.push(mid),
+        }
+        if picked.is_empty() {
+            self.edge_pick = None;
+        }
+        // No object highlight while picking edges: it hides which are picked.
+        self.selection.clear();
+    }
+
+    /// The picked solid as the current size would make it.
+    fn edge_recipe(&self) -> Option<kerf_core::SolidRecipe> {
+        let (id, edges) = self.edge_pick.as_ref()?;
+        let ObjectKind::Solid { recipe } = &self.doc.get(*id)?.kind else { return None };
+        let base = Box::new(recipe.clone());
+        let edges = edges.clone();
+        match self.corner_op() {
+            kerf_core::curves::CornerOp::Fillet(r) if r > 0.0 => Some(kerf_core::SolidRecipe::Fillet { base, edges, radius: r }),
+            kerf_core::curves::CornerOp::Chamfer(d) if d > 0.0 => Some(kerf_core::SolidRecipe::Chamfer { base, edges, distance: d }),
+            _ => None,
+        }
+    }
+
+    /// Fillet or chamfer the picked solid edges (Enter).
+    fn apply_edges(&mut self) {
+        let Some((id, edges)) = self.edge_pick.clone() else { return };
+        if self.corner_size() <= 0.0 {
+            return self.say("Type a size first", true);
+        }
+        let op = self.corner_op();
+        if self.run(Command::EdgeFinish { id, edges, op }).is_some() {
+            match op {
+                kerf_core::curves::CornerOp::Fillet(r) => self.fillet_size = r,
+                kerf_core::curves::CornerOp::Chamfer(d) => self.chamfer_size = d,
+            }
+            self.edge_pick = None;
+            self.typed.clear();
+            self.corner_editing = false;
+        }
+    }
+
     /// Round or cut the corner under the cursor (click or Enter).
     fn apply_corner(&mut self) {
         match self.corner_preview.take() {
@@ -2484,7 +2697,6 @@ impl KerfApp {
                 let op = self.corner_op();
                 self.corner_editing = false;
                 self.corner_pinned = None;
-                self.corner_tag_offset = egui::Vec2::ZERO;
                 match op {
                     kerf_core::curves::CornerOp::Fillet(r) => self.fillet_size = r,
                     kerf_core::curves::CornerOp::Chamfer(d) => self.chamfer_size = d,
@@ -2911,6 +3123,12 @@ impl KerfApp {
                 match x {
                     Some(x) => Preview { xform: Some((self.selection.clone(), x)), copy: !self.draft.mirror_delete, ..Preview::default() },
                     None => Preview::default(),
+                }
+            }
+            Some(Drag::Box { .. }) | None if matches!(self.tool, Tool::Fillet | Tool::Chamfer) && self.edge_pick.is_some() => {
+                match (self.edge_recipe(), &self.edge_pick) {
+                    (Some(r), Some((id, _))) if !self.edge_preview_bad => Preview { solid: Some((*id, r)), ..Preview::default() },
+                    _ => Preview::default(),
                 }
             }
             Some(Drag::Box { .. }) | None if matches!(self.tool, Tool::Fillet | Tool::Chamfer) => match &self.corner_preview {

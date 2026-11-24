@@ -90,6 +90,20 @@ pub enum SolidRecipe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         piece: Option<DVec3>,
     },
+    /// Round edges of a solid (baked, like booleans: the base stays inside).
+    /// Edges are points on them; the rebuilt base's nearest edges are used,
+    /// so they follow moves, rotations and mirrors.
+    Fillet {
+        base: Box<SolidRecipe>,
+        edges: Vec<DVec3>,
+        radius: f64,
+    },
+    /// Cut edges of a solid back, the same distance on both faces.
+    Chamfer {
+        base: Box<SolidRecipe>,
+        edges: Vec<DVec3>,
+        distance: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -148,6 +162,16 @@ impl SolidRecipe {
                 target: Box::new(target.translated(d)),
                 tools: tools.iter().map(|t| t.translated(d)).collect(),
                 piece: piece.map(|p| p + d),
+            },
+            SolidRecipe::Fillet { base, edges, radius } => SolidRecipe::Fillet {
+                base: Box::new(base.translated(d)),
+                edges: edges.iter().map(|p| *p + d).collect(),
+                radius: *radius,
+            },
+            SolidRecipe::Chamfer { base, edges, distance } => SolidRecipe::Chamfer {
+                base: Box::new(base.translated(d)),
+                edges: edges.iter().map(|p| *p + d).collect(),
+                distance: *distance,
             },
         }
     }

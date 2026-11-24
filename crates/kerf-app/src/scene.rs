@@ -45,6 +45,9 @@ pub struct Preview {
     pub offset: Option<(BTreeSet<ObjectId>, DVec3)>,
     /// A curve whose control point is being dragged, as it would become.
     pub replace: Option<(ObjectId, kerf_core::Curve)>,
+    /// A solid shown as it would become (filleting its edges), built in the
+    /// separate preview cache.
+    pub solid: Option<(ObjectId, kerf_core::SolidRecipe)>,
     /// Objects being rotated (or otherwise transformed) and how.
     pub xform: Option<(BTreeSet<ObjectId>, kerf_core::xform::Xform)>,
     /// Draw the transformed objects as extra copies, leaving the originals
@@ -76,6 +79,7 @@ pub fn build(
     preview: &Preview,
     isos: bool,
     marked: &BTreeSet<ObjectId>,
+    preview_cache: &mut TessCache,
 ) -> (SceneData, Vec<String>) {
     let mut s = SceneData::default();
     let mut errors = Vec::new();
@@ -116,7 +120,12 @@ pub fn build(
                     };
                     polyline(&mut s.lines, &pts, color, width);
                 }
-                ObjectKind::Solid { .. } => match cache.get(obj) {
+                ObjectKind::Solid { .. } => match match &preview.solid {
+                    Some((pid, recipe)) if *pid == obj.id => {
+                        preview_cache.get(&kerf_core::Object { id: obj.id, name: obj.name.clone(), kind: ObjectKind::Solid { recipe: recipe.clone() } })
+                    }
+                    _ => cache.get(obj),
+                } {
                     Some(Ok(t)) => {
                         let transformed;
                         let t = match xf {

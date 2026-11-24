@@ -249,8 +249,8 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Pick the second point of the axis (Shift locks 45°)",
             _ => "A full turn is shown. Type an angle for less; click or Enter to revolve",
         },
-        Tool::Fillet => "Hover a corner of a curve to preview, click to round it. Type a radius to change it",
-        Tool::Chamfer => "Hover a corner of a curve to preview, click to cut it. Type a distance to change it",
+        Tool::Fillet => "Curves: hover a corner, click to round it. Solids: click edges to pick them, type a radius, Enter to round",
+        Tool::Chamfer => "Curves: hover a corner, click to cut it. Solids: click edges to pick them, type a distance, Enter to cut",
         Tool::Boolean(BoolOp::Union) => "Pick the solids to union (click again to drop one), then Enter or right-click",
         Tool::Boolean(BoolOp::Intersect) => "Pick the solids to intersect (click again to drop one), then Enter or right-click",
         Tool::Boolean(BoolOp::Subtract) if !d.cutting => "Pick the solid(s) to cut from, then Enter or right-click",
@@ -911,6 +911,21 @@ pub fn shift_axis_lock(now: (f64, f64), base: (f64, f64), axis: &mut Option<bool
 /// the end lands on the nearest grid line it crosses: a horizontal move ends
 /// on a vertical grid line and keeps the start's height, and so on. It
 /// doesn't need to hit an intersection.
+/// The point on segment `a`-`b` closest to the ray `o` + t·`d` (`d` unit).
+/// Use this rather than the on-screen fraction along the segment: under
+/// perspective the two differ.
+pub fn closest_on_segment_to_ray(a: DVec3, b: DVec3, o: DVec3, d: DVec3) -> DVec3 {
+    let u = b - a;
+    let w = a - o;
+    let (uu, ud) = (u.dot(u), u.dot(d));
+    let den = uu - ud * ud;
+    if den.abs() < 1e-12 {
+        return a;
+    }
+    let s = ((ud * w.dot(d) - w.dot(u)) / den).clamp(0.0, 1.0);
+    a + u * s
+}
+
 /// The point on `curve` nearest the pixel, measured on screen: along each
 /// sampled piece, not just at the samples (a straight side is sampled only
 /// at its two ends).
@@ -923,7 +938,8 @@ pub fn nearest_on_curve(curve: &Curve, cam: &Camera, size: DVec2, px: DVec2) -> 
         let t = ((px - sa).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
         let d = px.distance(sa + ab * t);
         if best.is_none_or(|b| d < b.0) {
-            best = Some((d, w[0].lerp(w[1], t)));
+            let (o, dir) = cam.ray(px, size);
+            best = Some((d, closest_on_segment_to_ray(w[0], w[1], o, dir)));
         }
     }
     best.map(|b| b.1)
@@ -1293,6 +1309,16 @@ mod pen_tests {
             panic!()
         };
         assert_eq!((ids, a, b, angle), (vec![7], v(0.0, 0.0), v(0.0, 10.0), std::f64::consts::TAU));
+    }
+
+    #[test]
+    fn ray_closest_point_on_a_segment() {
+        // Ray straight down at x = 3 crosses the segment along x at (3, 0, 0).
+        let p = closest_on_segment_to_ray(DVec3::ZERO, DVec3::new(10.0, 0.0, 0.0), DVec3::new(3.0, 0.0, 5.0), DVec3::NEG_Z);
+        assert!(p.distance(DVec3::new(3.0, 0.0, 0.0)) < 1e-12);
+        // Past the end it stops at the end.
+        let p = closest_on_segment_to_ray(DVec3::ZERO, DVec3::new(10.0, 0.0, 0.0), DVec3::new(14.0, 0.0, 5.0), DVec3::NEG_Z);
+        assert!(p.distance(DVec3::new(10.0, 0.0, 0.0)) < 1e-12);
     }
 
     #[test]
