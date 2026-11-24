@@ -228,6 +228,7 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
                 out.push(vec![*base + d * *base_radius, top + d * *top_radius]);
             }
         }
+        SolidRecipe::Boolean { target, .. } => out.extend(wire(target)),
         // Primitives never produce a revolve; drawn as its profile for completeness.
         SolidRecipe::Revolve { profile, .. } => out.push(profile.sample(0.05)),
         SolidRecipe::Torus { center, normal, major, minor } => {

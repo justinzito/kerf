@@ -7,7 +7,7 @@ use crate::scene::TessCache;
 use glam::{DVec2, DVec3};
 use kerf_core::command::{self, Command, extrude_normal};
 use kerf_core::geom::{BezierNode, Curve, arc_frame, bezier_segments, cubic};
-use kerf_core::{Document, ObjectId, ObjectKind};
+use kerf_core::{BoolOp, Document, ObjectId, ObjectKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -27,10 +27,12 @@ pub enum Tool {
     Revolve,
     /// Mirror the selection across a line.
     Mirror,
+    /// Union, subtract or intersect solids; which one is the toolbar's current default.
+    Boolean(BoolOp),
 }
 
 impl Tool {
-    pub const ALL: [Tool; 12] = [
+    pub const ALL: [Tool; 13] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -43,11 +45,12 @@ impl Tool {
         Tool::Rotate,
         Tool::Revolve,
         Tool::Mirror,
+        Tool::Boolean(BoolOp::Union),
     ];
 
     /// Tools that pick existing objects instead of placing new points.
     pub fn picks(self) -> bool {
-        matches!(self, Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate)
+        matches!(self, Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Boolean(_))
     }
 
     pub fn name(self) -> &'static str {
@@ -64,6 +67,7 @@ impl Tool {
             Tool::Rotate => "Rotate",
             Tool::Revolve => "Revolve",
             Tool::Mirror => "Mirror",
+            Tool::Boolean(op) => op.name(),
         }
     }
 
@@ -81,6 +85,7 @@ impl Tool {
             Tool::Rotate => Icon::Rotate,
             Tool::Revolve => Icon::Revolve,
             Tool::Mirror => Icon::Mirror,
+            Tool::Boolean(op) => bool_icon(op),
         }
     }
 
@@ -98,6 +103,7 @@ impl Tool {
             Tool::Rotate => 'O',
             Tool::Revolve => 'W',
             Tool::Mirror => 'M',
+            Tool::Boolean(_) => 'U',
         })
     }
 }
@@ -158,6 +164,18 @@ pub struct Draft {
     pub profiles: Vec<Curve>,
     /// Mirror: replace the originals instead of keeping them (Tab toggles).
     pub mirror_delete: bool,
+    /// Subtract: the solids to cut away (`targets` are cut from), and
+    /// whether we're picking those now.
+    pub cutters: Vec<ObjectId>,
+    pub cutting: bool,
+}
+
+pub fn bool_icon(op: BoolOp) -> Icon {
+    match op {
+        BoolOp::Union => Icon::Union,
+        BoolOp::Subtract => Icon::Subtract,
+        BoolOp::Intersect => Icon::Intersect,
+    }
 }
 
 impl Draft {
@@ -220,6 +238,10 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Pick the second point of the axis (Shift locks 45°)",
             _ => "A full turn is shown. Type an angle for less; click or Enter to revolve",
         },
+        Tool::Boolean(BoolOp::Union) => "Pick the solids to union (click again to drop one), then Enter or right-click",
+        Tool::Boolean(BoolOp::Intersect) => "Pick the solids to intersect (click again to drop one), then Enter or right-click",
+        Tool::Boolean(BoolOp::Subtract) if !d.cutting => "Pick the solid(s) to cut from, then Enter or right-click",
+        Tool::Boolean(BoolOp::Subtract) => "Pick the solids to cut away, then Enter or right-click to subtract",
         Tool::Mirror => match (n, d.mirror_delete) {
             (0, false) => "Pick the first point of the mirror line. Tab: delete the original (now keeping it)",
             (0, true) => "Pick the first point of the mirror line. Tab: keep the original (now deleting it)",
@@ -360,7 +382,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) => {}
     }
     Step::Continue
 }

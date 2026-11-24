@@ -21,6 +21,9 @@
 //! mirror 1 2 0,0 0,10 [delete]   (objects, two points on the mirror line; copies by
 //!                        default, `delete` moves the originals instead;
 //!                        optional x|y|z picks the view plane's normal, default z)
+//! union 1 2 3         (solids merged into one)
+//! subtract 1 2 3      (cut 2 and 3 out of 1; `subtract 1 4 / 2 3` cuts from both 1 and 4)
+//! intersect 1 2       (keep only what all of them share)
 //! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
@@ -35,7 +38,7 @@
 //! ```
 //! Points are `x,y` (z = 0, the Top construction plane) or `x,y,z`.
 
-use crate::doc::{Document, ObjectId, ObjectKind, SolidRecipe};
+use crate::doc::{BoolOp, Document, ObjectId, ObjectKind, SolidRecipe};
 use crate::geom::{BezierNode, Curve};
 use anyhow::{Context, anyhow, bail, ensure};
 use glam::DVec3;
@@ -55,6 +58,9 @@ pub enum Command {
     MoveGrip { id: ObjectId, index: usize, to: DVec3 },
     /// Revolve curves around the axis through `a` and `b` by `angle` radians.
     Revolve { ids: Vec<ObjectId>, a: DVec3, b: DVec3, angle: f64 },
+    /// Union or intersect `targets` and `tools` together, or cut all the
+    /// tools out of each target. Baked: the inputs are removed.
+    Boolean { op: BoolOp, targets: Vec<ObjectId>, tools: Vec<ObjectId> },
     /// Mirror objects across the line `a`-`b` in the plane with this normal.
     /// `keep` leaves the originals and adds mirrored copies.
     Mirror { ids: Vec<ObjectId>, a: DVec3, b: DVec3, normal: DVec3, keep: bool },
@@ -77,7 +83,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -168,6 +174,18 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 None => std::f64::consts::TAU,
             };
             Command::Revolve { ids, a, b, angle }
+        }
+        "union" | "subtract" | "intersect" => {
+            let op = match name.as_str() { "union" => BoolOp::Union, "subtract" => BoolOp::Subtract, _ => BoolOp::Intersect };
+            let ids = |xs: &[&str]| xs.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>();
+            let (targets, tools) = match args.iter().position(|a| *a == "/") {
+                Some(k) => (ids(&args[..k])?, ids(&args[k + 1..])?),
+                None => {
+                    ensure!(args.len() >= 2, "{name} needs at least two solids: {name} <id> <id> ...");
+                    (ids(&args[..1])?, ids(&args[1..])?)
+                }
+            };
+            Command::Boolean { op, targets, tools }
         }
         "mirror" => {
             let mut args: Vec<&str> = args.to_vec();
@@ -332,6 +350,9 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Cone { .. } => "Cone",
                 SolidRecipe::Torus { .. } => "Torus",
                 SolidRecipe::Revolve { .. } => "Revolve",
+                SolidRecipe::Boolean { operation: BoolOp::Union, .. } => "Union",
+                SolidRecipe::Boolean { operation: BoolOp::Intersect, .. } => "Intersection",
+                SolidRecipe::Boolean { .. } => "Solid",
             };
             Ok(Outcome::Created(doc.add(prefix, ObjectKind::Solid { recipe })))
         }
@@ -376,6 +397,42 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 [one] => Outcome::Created(*one),
                 _ => Outcome::Changed { created, deleted: vec![] },
             })
+        }
+        Command::Boolean { op, targets, tools } => {
+            ensure!(!targets.is_empty() && !tools.is_empty(), "{} needs at least two solids", op.name().to_lowercase());
+            let recipe_of = |id: &ObjectId| match doc.get(*id).map(|o| &o.kind) {
+                Some(ObjectKind::Solid { recipe }) => Ok(recipe.clone()),
+                Some(_) => Err(anyhow!("object {id} is a curve; booleans work on solids (extrude it first)")),
+                None => Err(anyhow!("no object {id}")),
+            };
+            let mut all: Vec<ObjectId> = targets.clone();
+            for id in &tools {
+                ensure!(!all.contains(id), "object {id} is listed twice");
+                all.push(*id);
+            }
+            let tool_recipes = tools.iter().map(recipe_of).collect::<anyhow::Result<Vec<_>>>()?;
+            // Subtract makes one result per target; union and intersect make one in all.
+            let mut results = Vec::new();
+            if op == BoolOp::Subtract {
+                for id in &targets {
+                    let r = SolidRecipe::Boolean { operation: op, target: Box::new(recipe_of(id)?), tools: tool_recipes.clone() };
+                    let name = doc.get(*id).map(|o| o.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string());
+                    results.push((r, name.filter(|n| !n.is_empty()).unwrap_or_else(|| "Solid".into())));
+                }
+            } else {
+                let mut rest = targets[1..].iter().map(recipe_of).collect::<anyhow::Result<Vec<_>>>()?;
+                rest.extend(tool_recipes);
+                let r = SolidRecipe::Boolean { operation: op, target: Box::new(recipe_of(&targets[0])?), tools: rest };
+                results.push((r, if op == BoolOp::Union { "Union".into() } else { "Intersection".into() }));
+            }
+            for (r, _) in &results {
+                crate::kernel::build(r).map_err(|e| anyhow!("{} failed: {e}", op.name().to_lowercase()))?;
+            }
+            for id in &all {
+                doc.remove(*id);
+            }
+            let created = results.into_iter().map(|(r, name)| doc.add(&name, ObjectKind::Solid { recipe: r })).collect();
+            Ok(Outcome::Changed { created, deleted: all })
         }
         Command::Mirror { ids, a, b, normal, keep } => {
             ensure!(!ids.is_empty(), "nothing to mirror");
@@ -733,6 +790,53 @@ mod tests {
         run(&mut d, "rotate 3 0,0 pi/2 x").unwrap();
         let ObjectKind::Curve { curve: Curve::Circle { center, normal, .. } } = &d.get(3).unwrap().kind else { panic!() };
         assert!(center.distance(DVec3::new(0.0, 0.0, 15.0)) < 1e-9 && normal.distance(DVec3::NEG_Y) < 1e-9);
+    }
+
+    #[test]
+    fn boolean_commands() {
+        use crate::kernel::tessellate_recipe;
+        let bbox = |d: &Document, id: ObjectId| match &d.get(id).unwrap().kind {
+            ObjectKind::Solid { recipe } => {
+                let t = tessellate_recipe(recipe).unwrap();
+                (t.min, t.max)
+            }
+            _ => panic!("not a solid"),
+        };
+        let mut d = Document::new();
+        run(&mut d, "box 0,0 10,10 10").unwrap();
+        run(&mut d, "box 5,0 15,10 10").unwrap();
+        let Outcome::Changed { created, deleted } = run(&mut d, "union 1 2").unwrap() else { panic!() };
+        assert_eq!((created.len(), deleted.len(), d.objects.len()), (1, 2, 1));
+        let (min, max) = bbox(&d, created[0]);
+        assert!(min[0].abs() < 1e-4 && (max[0] - 15.0).abs() < 1e-4);
+        // A hole through a box keeps the box's name.
+        run(&mut d, "box 20,0 30,10 5").unwrap();
+        let b = d.last_id().unwrap();
+        run(&mut d, "cylinder 25,5 2 5").unwrap();
+        let c = d.last_id().unwrap();
+        let Outcome::Changed { created, .. } = run(&mut d, &format!("subtract {b} {c}")).unwrap() else { panic!() };
+        assert!(d.get(created[0]).unwrap().name.starts_with("Box"));
+        // Intersect: only the overlap is left.
+        run(&mut d, "box 40,0 50,10 10").unwrap();
+        let p = d.last_id().unwrap();
+        run(&mut d, "box 45,0 55,10 10").unwrap();
+        let q = d.last_id().unwrap();
+        let Outcome::Changed { created, .. } = run(&mut d, &format!("intersect {p} {q}")).unwrap() else { panic!() };
+        let (min, max) = bbox(&d, created[0]);
+        assert!((min[0] - 45.0).abs() < 1e-4 && (max[0] - 50.0).abs() < 1e-4);
+        // Moving a baked result moves its inputs with it.
+        run(&mut d, &format!("move {} 0,20", created[0])).unwrap();
+        let (min, _) = bbox(&d, created[0]);
+        assert!((min[1] - 20.0).abs() < 1e-4);
+        // Disjoint intersect and curves are refused, leaving the document alone.
+        run(&mut d, "box 100,0 101,1 1").unwrap();
+        let far = d.last_id().unwrap();
+        let n = d.objects.len();
+        assert!(run(&mut d, &format!("intersect {far} {}", created[0])).is_err());
+        run(&mut d, "circle 0,50 3").unwrap();
+        let circle = d.last_id().unwrap();
+        assert!(run(&mut d, &format!("union {far} {circle}")).unwrap_err().to_string().contains("curve"));
+        assert_eq!(d.objects.len(), n + 1);
     }
 
     #[test]

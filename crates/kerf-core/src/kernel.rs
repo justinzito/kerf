@@ -46,6 +46,24 @@ fn profile_wire(curve: &Curve) -> anyhow::Result<Wire> {
     Ok(Wire::from_edges(edges.iter()))
 }
 
+/// A boolean's shape before the seam merge. Nested booleans combine these
+/// raw results: merging (healing) before another boolean can break it.
+fn boolean_raw(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
+    use crate::doc::BoolOp;
+    let SolidRecipe::Boolean { operation, target, tools } = recipe else { return build(recipe) };
+    anyhow::ensure!(!tools.is_empty(), "a boolean needs at least two solids");
+    let mut shape = boolean_raw(target)?;
+    for t in tools {
+        let other = boolean_raw(t)?;
+        shape = match operation {
+            BoolOp::Union => shape.union(&other).shape,
+            BoolOp::Subtract => shape.subtract(&other).shape,
+            BoolOp::Intersect => shape.intersect(&other).shape,
+        };
+    }
+    Ok(shape)
+}
+
 /// The curve wound so its normal points along `dir` (`along`) or against it.
 fn wound(curve: &Curve, dir: DVec3, along: bool) -> Curve {
     let flip = curve.plane_normal().is_some_and(|n| (n.dot(dir) > 0.0) != along);
@@ -110,6 +128,22 @@ pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             let turn = angle.clamp(-std::f64::consts::TAU, std::f64::consts::TAU);
             Ok(Shape::from(face.revolve(o(*origin), o(*axis), Some(opencascade::angle::Angle::Radians(turn)))))
         }
+        SolidRecipe::Boolean { .. } => {
+            let shape = boolean_raw(recipe)?;
+            anyhow::ensure!(shape.faces().count() > 0, "nothing is left (do the solids overlap?)");
+            // Merge the faces and edges a boolean leaves split along the
+            // seams (two boxes unioned side by side become one box). The
+            // merge can leave a face OCC can't mesh (two overlapping spheres
+            // intersected), so fall back to the unmerged shape then. It's
+            // rebuilt fresh: the failed mesh attempt leaves coarse edge
+            // polygons on the topology the two shapes share.
+            let cleaned = shape.clean();
+            if cleaned.mesh_with_tolerance(0.01).is_ok() {
+                Ok(cleaned)
+            } else {
+                boolean_raw(recipe)
+            }
+        }
         SolidRecipe::Torus { center, normal, major, minor } => {
             anyhow::ensure!(*minor > 0.0 && *major > *minor, "torus needs ring radius > tube radius > 0");
             Ok(Shape::torus().at(o(*center)).z_axis(o(normal.normalize())).radius_1(*major).radius_2(*minor).build())
@@ -118,12 +152,18 @@ pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
 }
 
 pub fn tessellate(shape: &Shape, tolerance: f64) -> anyhow::Result<Tessellation> {
+    tessellate_with(shape, tolerance, false)
+}
+
+/// `hide_smooth`: leave out edges where the two faces meet tangentially
+/// (a surface a boolean left split in two), so only creases are drawn.
+pub fn tessellate_with(shape: &Shape, tolerance: f64, hide_smooth: bool) -> anyhow::Result<Tessellation> {
     let mesh = shape.mesh_with_tolerance(tolerance).map_err(|e| anyhow!("{e}"))?;
     let mut t = Tessellation {
         positions: mesh.vertices.iter().map(|v| f(*v)).collect(),
         normals: mesh.normals.iter().map(|v| f(*v)).collect(),
         indices: mesh.indices.iter().map(|&i| i as u32).collect(),
-        edges: unique_edges(shape),
+        edges: unique_edges(shape, hide_smooth),
         min: [f32::MAX; 3],
         max: [f32::MIN; 3],
     };
@@ -226,17 +266,46 @@ fn edge_key(pts: &[[f32; 3]]) -> Option<EdgeKey> {
 /// the line down a cylinder or sphere) and degenerate edges (sphere poles,
 /// cone tips) aren't part of the part's shape, so they're left out; the
 /// viewport's silhouettes outline curved faces instead.
-fn unique_edges(shape: &Shape) -> Vec<Vec<[f32; 3]>> {
+fn unique_edges(shape: &Shape, hide_smooth: bool) -> Vec<Vec<[f32; 3]>> {
     let mut seams = std::collections::HashSet::new();
-    for face in shape.faces() {
+    // Faces on each edge, with sample points along it (for the tangency test).
+    let mut sides: std::collections::HashMap<EdgeKey, (Vec<usize>, Vec<DVec3>)> = Default::default();
+    let faces: Vec<Face> = shape.faces().collect();
+    for (fi, face) in faces.iter().enumerate() {
         let mut count: std::collections::HashMap<EdgeKey, usize> = Default::default();
         for e in face.edges() {
             let pts: Vec<[f32; 3]> = e.approximation_segments().map(f).collect();
             if let Some(k) = edge_key(&pts) {
                 *count.entry(k).or_default() += 1;
+                if hide_smooth {
+                    let entry = sides.entry(k).or_default();
+                    entry.0.push(fi);
+                    if entry.1.is_empty() {
+                        let n = pts.len();
+                        entry.1 = [n / 4, n / 2, 3 * n / 4].iter().map(|&i| DVec3::from(pts[i.min(n - 1)].map(f64::from))).collect();
+                    }
+                }
             }
         }
         seams.extend(count.into_iter().filter(|(_, n)| *n >= 2).map(|(k, _)| k));
+    }
+    if hide_smooth {
+        for (k, (fs, samples)) in &sides {
+            let [a, b] = fs[..] else { continue };
+            if a == b {
+                continue;
+            }
+            let smooth = samples.iter().all(|p| {
+                // normal_at isn't unit length (it's scaled by the surface's
+                // parameterization), so normalize before comparing.
+                let n = |v: OVec3| DVec3::new(v.x, v.y, v.z).normalize_or_zero();
+                let (na, nb) = (n(faces[a].normal_at(o(*p))), n(faces[b].normal_at(o(*p))));
+                na.dot(nb).abs() > 0.9999
+            });
+            if smooth {
+                seams.insert(*k);
+            }
+        }
     }
     let mut seen = std::collections::HashSet::new();
     shape
@@ -253,7 +322,7 @@ fn unique_edges(shape: &Shape) -> Vec<Vec<[f32; 3]>> {
 /// Build and tessellate in one go. Tolerance scales with the part's size.
 pub fn tessellate_recipe(recipe: &SolidRecipe) -> anyhow::Result<Tessellation> {
     let shape = build(recipe)?;
-    tessellate(&shape, 0.01)
+    tessellate_with(&shape, 0.01, matches!(recipe, SolidRecipe::Boolean { .. }))
 }
 
 /// Export every solid in the document. Format from the extension: .step/.stp or .stl.
@@ -441,6 +510,17 @@ mod tests {
     }
 
     #[test]
+    fn intersected_spheres_can_be_drawn() {
+        let s = |x: f64| SolidRecipe::Sphere { center: DVec3::new(x, 10.0, 0.0), radius: 3.0 };
+        let r = SolidRecipe::Boolean { operation: crate::doc::BoolOp::Intersect, target: Box::new(s(0.0)), tools: vec![s(3.0)] };
+        let t = tessellate_recipe(&r).unwrap();
+        assert!(!t.indices.is_empty() && (t.min[0] - 0.0).abs() < 0.05 && (t.max[0] - 3.0).abs() < 0.05, "{:?} {:?}", t.min, t.max);
+        // Only the rim where the two spheres meet (the circle at x = 1.5,
+        // in two halves) is drawn; the sphere's seam is hidden.
+        assert!(!t.edges.is_empty() && t.edges.iter().flatten().all(|p| (p[0] - 1.5).abs() < 1e-3), "{:?}", t.edges);
+    }
+
+    #[test]
     fn extruded_circle_is_a_cylinder() {
         let profile = Curve::Circle { center: DVec3::ZERO, normal: DVec3::Z, radius: 2.0 };
         let t = tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * 4.0 }).unwrap();
@@ -448,4 +528,5 @@ mod tests {
         assert!((t.max[0] - 2.0).abs() < 1e-2);
     }
 }
+
 

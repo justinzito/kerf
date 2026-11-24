@@ -71,6 +71,35 @@ pub enum SolidRecipe {
         /// Radians; a full turn is 2*pi.
         angle: f64,
     },
+    /// A baked union, subtraction or intersection. The input solids are
+    /// gone from the document; their recipes live on here so the result
+    /// can be rebuilt. Union and intersect combine target and tools alike;
+    /// subtract cuts every tool out of the target.
+    Boolean {
+        operation: BoolOp,
+        target: Box<SolidRecipe>,
+        tools: Vec<SolidRecipe>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoolOp {
+    Union,
+    Subtract,
+    Intersect,
+}
+
+impl BoolOp {
+    pub const ALL: [BoolOp; 3] = [BoolOp::Union, BoolOp::Subtract, BoolOp::Intersect];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BoolOp::Union => "Union",
+            BoolOp::Subtract => "Subtract",
+            BoolOp::Intersect => "Intersect",
+        }
+    }
 }
 
 impl ObjectKind {
@@ -103,6 +132,11 @@ impl SolidRecipe {
                 origin: *origin + d,
                 axis: *axis,
                 angle: *angle,
+            },
+            SolidRecipe::Boolean { operation, target, tools } => SolidRecipe::Boolean {
+                operation: *operation,
+                target: Box::new(target.translated(d)),
+                tools: tools.iter().map(|t| t.translated(d)).collect(),
             },
         }
     }

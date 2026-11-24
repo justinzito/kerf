@@ -12,6 +12,7 @@ use crate::tools::{self, Draft, DraftItem, SnapKind, Snaps, Step, Tool};
 use crate::widgets::{self, IconButton, SegItem};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, vec2};
 use glam::{DVec2, DVec3};
+use kerf_core::BoolOp;
 use kerf_core::command::{self, Command, Outcome};
 use kerf_core::{Document, ObjectId, ObjectKind};
 use std::collections::BTreeSet;
@@ -23,6 +24,13 @@ use std::time::{Duration, Instant, SystemTime};
 const SHOW_COMMAND_BAR: bool = false;
 /// Pencil 32 + shapes 92 + swatches 96 + eraser 32 + gaps.
 const ANNOTATION_BAR_WIDTH: f32 = 288.0;
+
+/// Toolbar buttons with a hold-for-more flyout.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Group {
+    Prim,
+    Bool,
+}
 
 /// One undo step: the document as it was, or the annotations as they were.
 #[derive(Clone)]
@@ -108,6 +116,10 @@ pub struct KerfApp {
     tool: Tool,
     /// The primitive the toolbar button makes (its flyout changes it).
     prim: Prim,
+    /// The boolean the toolbar's boolean button runs (its flyout picks another).
+    bool_op: BoolOp,
+    /// Which toolbar flyout `prim_menu` is showing.
+    menu_group: Group,
     prim_menu: Option<Pos2>,
     /// The menu was opened by holding the button: releasing over an item picks it.
     prim_menu_held: bool,
@@ -180,6 +192,8 @@ impl KerfApp {
             frame_keys: [0; 4],
             tool: Tool::Select,
             prim: Prim::Box,
+            bool_op: BoolOp::Union,
+            menu_group: Group::Prim,
             prim_menu: None,
             prim_menu_held: false,
             draft: Draft::default(),
@@ -245,6 +259,9 @@ impl KerfApp {
             Command::Mirror { keep: true, .. } => "Mirrored a copy of",
             Command::Mirror { .. } => "Mirrored",
             Command::Revolve { .. } => "Revolved",
+            Command::Boolean { op: BoolOp::Union, .. } => "Unioned",
+            Command::Boolean { op: BoolOp::Subtract, .. } => "Subtracted",
+            Command::Boolean { .. } => "Intersected",
             Command::MoveGrip { .. } => "Edited",
             Command::Copy { .. } => "Copied",
             Command::AddObjects(_) => "Pasted",
@@ -437,7 +454,17 @@ impl KerfApp {
 
     fn set_tool(&mut self, tool: Tool) {
         // The primitive tool always makes the toolbar's current primitive.
-        let tool = if let Tool::Primitive(_) = tool { Tool::Primitive(self.prim) } else { tool };
+        let tool = match tool {
+            Tool::Primitive(_) => Tool::Primitive(self.prim),
+            Tool::Boolean(_) => Tool::Boolean(self.bool_op),
+            t => t,
+        };
+        if let Tool::Boolean(op) = tool {
+            self.tool = tool;
+            self.cancel_draft();
+            self.start_boolean(op);
+            return;
+        }
         if tool == Tool::Revolve {
             self.tool = tool;
             self.cancel_draft();
@@ -527,7 +554,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror);
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_));
                 if let (true, Some(outcome)) = (one_shot, outcome) {
                     match outcome {
                         Outcome::Created(id) => self.selection = [id].into(),
@@ -737,6 +764,9 @@ impl KerfApp {
             }
             if i.consume_key(Modifiers::NONE, Key::Enter) {
                 actions.push(Box::new(|s| {
+                    if let Tool::Boolean(op) = s.tool {
+                        return s.boolean_next(op);
+                    }
                     let step = tools::finish(s.tool, &s.draft);
                     s.handle_step(step);
                 }));
@@ -1050,9 +1080,7 @@ impl KerfApp {
             tool_btn(self, ui, Tool::Extrude);
             tool_btn(self, ui, Tool::Revolve);
             widgets::hdivider(ui);
-            later(ui, Icon::Union, "Union (phase 2)");
-            later(ui, Icon::Subtract, "Subtract (phase 2)");
-            later(ui, Icon::Intersect, "Intersect (phase 2)");
+            self.flyout_button(ui, Group::Bool);
             widgets::hdivider(ui);
             later(ui, Icon::Fillet, "Fillet (phase 3)");
             later(ui, Icon::Chamfer, "Chamfer (phase 3)");
@@ -1370,6 +1398,26 @@ impl KerfApp {
                         (None, true) => {}
                     }
                 }
+                Tool::Boolean(op) => {
+                    let hit = tools::pick(&cam, size, px, &self.doc, &mut self.cache);
+                    match hit.map(|id| (id, self.doc.get(id).map(|o| matches!(o.kind, ObjectKind::Solid { .. })))) {
+                        Some((_, Some(false))) => self.say("Booleans work on solids; extrude curves first", true),
+                        Some((id, _)) if self.draft.cutting && self.draft.targets.contains(&id) => {
+                            self.say("That one is being cut from; pick the solids to cut away", true)
+                        }
+                        Some((id, _)) => {
+                            let set = if op == BoolOp::Subtract && self.draft.cutting { &mut self.draft.cutters } else { &mut self.draft.targets };
+                            match set.iter().position(|x| *x == id) {
+                                Some(k) => {
+                                    set.remove(k);
+                                }
+                                None => set.push(id),
+                            }
+                            self.selection = set.iter().copied().collect();
+                        }
+                        None => {}
+                    }
+                }
                 Tool::Revolve if self.draft.targets.is_empty() => {
                     if let Some(id) = tools::pick(&cam, size, px, &self.doc, &mut self.cache) {
                         let base: Vec<ObjectId> =
@@ -1415,8 +1463,12 @@ impl KerfApp {
             }
         }
         if resp.secondary_clicked() {
-            let step = tools::finish(self.tool, &self.draft);
-            self.handle_step(step);
+            if let Tool::Boolean(op) = self.tool {
+                self.boolean_next(op);
+            } else {
+                let step = tools::finish(self.tool, &self.draft);
+                self.handle_step(step);
+            }
         }
 
         // --- annotate: drag draws with the shape and color picked in the top bar
@@ -1851,9 +1903,19 @@ impl KerfApp {
     /// Primitive button: shows the current primitive; click to use it, press
     /// and hold (or right-click) for the others.
     fn primitive_button(&mut self, ui: &mut egui::Ui) {
-        let on = matches!(self.tool, Tool::Primitive(_));
-        let tip = format!("{}  G\nHold or right-click for more", self.prim.name());
-        let resp = IconButton::new(self.prim.icon(), tip).tool().strong(on).show(ui);
+        self.flyout_button(ui, Group::Prim);
+    }
+
+    /// A toolbar button that runs its group's current tool on click, and
+    /// opens the group's menu when held or right-clicked.
+    fn flyout_button(&mut self, ui: &mut egui::Ui, group: Group) {
+        let (tool, on) = match group {
+            Group::Prim => (Tool::Primitive(self.prim), matches!(self.tool, Tool::Primitive(_))),
+            Group::Bool => (Tool::Boolean(self.bool_op), matches!(self.tool, Tool::Boolean(_))),
+        };
+        let key = tool.shortcut().map(|c| format!("  {c}")).unwrap_or_default();
+        let tip = format!("{}{key}\nHold or right-click for more", tool.name());
+        let resp = IconButton::new(tool.icon(), tip).tool().strong(on).show(ui);
         // Flyout mark in the corner, like Illustrator's tool groups.
         let r = resp.rect;
         let mark = theme::MUTED;
@@ -1867,15 +1929,17 @@ impl KerfApp {
             if held > 0.4 && self.prim_menu.is_none() {
                 self.prim_menu = Some(r.right_top() + vec2(6.0, 0.0));
                 self.prim_menu_held = true;
+                self.menu_group = group;
             }
             ui.ctx().request_repaint();
         }
         if resp.secondary_clicked() {
             self.prim_menu = Some(r.right_top() + vec2(6.0, 0.0));
             self.prim_menu_held = false;
+            self.menu_group = group;
         }
         if resp.clicked() && self.prim_menu.is_none() {
-            self.set_tool(Tool::Primitive(self.prim));
+            self.set_tool(tool);
         }
     }
 
@@ -1884,20 +1948,28 @@ impl KerfApp {
         let mut chosen = None;
         let released = ctx.input(|i| i.pointer.primary_released());
         let held = self.prim_menu_held;
+        let group = self.menu_group;
+        let (items, current): (Vec<(Icon, &str)>, usize) = match group {
+            Group::Prim => (Prim::ALL.iter().map(|p| (p.icon(), p.name())).collect(), Prim::ALL.iter().position(|p| *p == self.prim).unwrap_or(0)),
+            Group::Bool => (
+                BoolOp::ALL.iter().map(|o| (tools::bool_icon(*o), o.name())).collect(),
+                BoolOp::ALL.iter().position(|o| *o == self.bool_op).unwrap_or(0),
+            ),
+        };
         let area = egui::Area::new(egui::Id::unique("primitive-menu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                for p in Prim::ALL {
+                for (k, (icon, name)) in items.iter().enumerate() {
                     let (rect, resp) = ui.allocate_exact_size(vec2(170.0, 30.0), Sense::click());
                     // While the button is still held, hover follows the pointer
                     // and letting go over an item picks it.
                     let under = ui.rect_contains_pointer(rect);
                     if held && released && under {
-                        chosen = Some(p);
+                        chosen = Some(k);
                     }
                     let bg = if held && under {
                         theme::ACCENT_FILL
-                    } else if p == self.prim {
+                    } else if k == current {
                         theme::ACCENT_SOFT
                     } else if resp.hovered() {
                         theme::HOVER
@@ -1905,19 +1977,27 @@ impl KerfApp {
                         Color32::TRANSPARENT
                     };
                     ui.painter().rect_filled(rect, 6, bg);
-                    let icon = Rect::from_center_size(rect.left_center() + vec2(17.0, 0.0), vec2(18.0, 18.0));
-                    icons::paint(ui.painter(), icon, p.icon(), theme::TEXT, 1.5);
-                    ui.painter().text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, p.name(), FontId::proportional(12.0), theme::TEXT);
+                    let icon_rect = Rect::from_center_size(rect.left_center() + vec2(17.0, 0.0), vec2(18.0, 18.0));
+                    icons::paint(ui.painter(), icon_rect, *icon, theme::TEXT, 1.5);
+                    ui.painter().text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, *name, FontId::proportional(12.0), theme::TEXT);
                     if resp.clicked() {
-                        chosen = Some(p);
+                        chosen = Some(k);
                     }
                 }
             });
         });
-        if let Some(p) = chosen {
-            self.prim = p;
-            self.set_tool(Tool::Primitive(p));
+        if let Some(k) = chosen {
             self.prim_menu = None;
+            match group {
+                Group::Prim => {
+                    self.prim = Prim::ALL[k];
+                    self.set_tool(Tool::Primitive(self.prim));
+                }
+                Group::Bool => {
+                    self.bool_op = BoolOp::ALL[k];
+                    self.set_tool(Tool::Boolean(self.bool_op));
+                }
+            }
             return;
         }
         if released {
@@ -1928,6 +2008,48 @@ impl KerfApp {
         if clicked_outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.prim_menu = None;
         }
+    }
+
+    /// Selected solids become the first set. Union and intersect with two
+    /// or more selected run at once; subtract with a selection goes
+    /// straight to picking what to cut away.
+    fn start_boolean(&mut self, op: BoolOp) {
+        let solids: Vec<ObjectId> = self
+            .selection
+            .iter()
+            .copied()
+            .filter(|id| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Solid { .. })))
+            .collect();
+        self.selection = solids.iter().copied().collect();
+        self.draft.targets = solids;
+        match op {
+            BoolOp::Union | BoolOp::Intersect if self.draft.targets.len() >= 2 => self.boolean_next(op),
+            BoolOp::Subtract if !self.draft.targets.is_empty() => {
+                self.draft.cutting = true;
+                self.selection.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// Enter / right-click in a boolean: move to the cutters, or run it.
+    fn boolean_next(&mut self, op: BoolOp) {
+        let d = &mut self.draft;
+        let cmd = match op {
+            BoolOp::Subtract if !d.cutting => {
+                if d.targets.is_empty() {
+                    return self.say("Pick the solid to cut from first", true);
+                }
+                d.cutting = true;
+                self.selection.clear();
+                return;
+            }
+            BoolOp::Subtract if d.cutters.is_empty() => return self.say("Pick the solids to cut away", true),
+            BoolOp::Subtract => Command::Boolean { op, targets: d.targets.clone(), tools: d.cutters.clone() },
+            _ if d.targets.len() < 2 => return self.say("Pick at least two solids", true),
+            _ => Command::Boolean { op, targets: d.targets[..1].to_vec(), tools: d.targets[1..].to_vec() },
+        };
+        self.handle_step(Step::Done(cmd));
     }
 
     /// Revolve targets: the given curves plus closed curves inside closed

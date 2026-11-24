@@ -98,6 +98,11 @@ impl SolidRecipe {
                 // A mirrored turn runs the other way about the mirrored axis.
                 angle: if x.flips() { -*angle } else { *angle },
             },
+            SolidRecipe::Boolean { operation, target, tools } => SolidRecipe::Boolean {
+                operation: *operation,
+                target: Box::new(target.transformed(x)),
+                tools: tools.iter().map(|t| t.transformed(x)).collect(),
+            },
         }
     }
 }
