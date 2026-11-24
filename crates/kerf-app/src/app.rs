@@ -142,6 +142,15 @@ pub struct KerfApp {
     frames: u64,
     /// Trim tool hover: (pane, curve, point near the piece, piece to remove).
     trim_preview: Option<(usize, ObjectId, DVec3, Vec<DVec3>)>,
+    /// Fillet/Chamfer: the corner under the cursor (pane, curve, corner) and
+    /// the curve as it would become, or why it can't.
+    corner_preview: Option<(usize, ObjectId, DVec3, Result<kerf_core::Curve, String>)>,
+    /// Last fillet radius and chamfer distance (typing a number changes them).
+    fillet_size: f64,
+    chamfer_size: f64,
+    /// The size is being typed (or was backspaced away): show what's typed,
+    /// "-" when empty, instead of the remembered size.
+    corner_editing: bool,
 
     // Annotations (markup for Claude) and the live state they feed.
     annotations: Vec<Annotation>,
@@ -224,6 +233,10 @@ impl KerfApp {
             fit_pending: false,
             frames: 0,
             trim_preview: None,
+            corner_preview: None,
+            fillet_size: 1.0,
+            chamfer_size: 1.0,
+            corner_editing: false,
             annotations: Vec::new(),
             annot_next: 1,
             annot_shape: Shape::Free,
@@ -511,6 +524,7 @@ impl KerfApp {
             self.annot_version += 1;
         }
         // The pen always comes with its palette (N or the pencil).
+        self.corner_editing = false;
         if tool == Tool::Annotate && !self.marks_palette {
             self.marks_palette = true;
             self.palette_reset = true;
@@ -578,6 +592,7 @@ impl KerfApp {
             Tool::Extrude => self.draft.extrude.is_some(),
             Tool::Primitive(_) => !self.draft.points.is_empty(),
             Tool::Rotate | Tool::Revolve => self.draft.points.len() == 2,
+            Tool::Fillet | Tool::Chamfer => true,
             _ => false,
         }
     }
@@ -786,13 +801,19 @@ impl KerfApp {
                 if i.consume_key(Modifiers::NONE, Key::Backspace) {
                     actions.push(Box::new(|s| {
                         s.typed.pop();
+                        // Fillet/Chamfer: emptying the entry shows "-", not the old size.
+                        if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
+                            s.corner_editing = true;
+                        }
                     }));
                 }
                 // A typed value only constrains the preview; clicking places it.
-                // Revolve is the exception: Enter makes it with the typed angle.
+                // Revolve and Fillet/Chamfer are the exceptions: Enter applies them.
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
                     actions.push(Box::new(|s| {
-                        if s.tool == Tool::Revolve && s.draft.points.len() == 2 {
+                        if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
+                            s.apply_corner();
+                        } else if s.tool == Tool::Revolve && s.draft.points.len() == 2 {
                             if let Ok(a) = kerf_core::xform::parse_angle(&s.typed) {
                                 s.draft.angle = a;
                             }
@@ -805,13 +826,18 @@ impl KerfApp {
                     }));
                 }
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
-                    actions.push(Box::new(|s| s.typed.clear()));
+                    actions.push(Box::new(|s| {
+                        s.typed.clear();
+                        s.corner_editing = false;
+                    }));
                 }
             }
             if i.consume_key(Modifiers::NONE, Key::Escape) {
                 actions.push(Box::new(|s| {
                     if s.drag.is_some() {
                         s.drag = None;
+                    } else if s.corner_editing {
+                        s.corner_editing = false;
                     } else if s.annot_stroke.is_some() {
                         s.annot_stroke = None;
                     } else if s.annot_selected.is_some() {
@@ -830,9 +856,17 @@ impl KerfApp {
                     if let Tool::Boolean(op) = s.tool {
                         return s.boolean_next(op);
                     }
+                    if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
+                        return s.apply_corner();
+                    }
                     let step = tools::finish(s.tool, &s.draft);
                     s.handle_step(step);
                 }));
+            }
+            // Fillet/Chamfer: Backspace on an empty entry clears the shown size
+            // to "-" rather than deleting the selection.
+            if matches!(self.tool, Tool::Fillet | Tool::Chamfer) && i.consume_key(Modifiers::NONE, Key::Backspace) {
+                actions.push(Box::new(|s| s.corner_editing = true));
             }
             if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
                 actions.push(Box::new(|s| {
@@ -1089,9 +1123,6 @@ impl KerfApp {
                     s.set_tool(tool);
                 }
             };
-            let later = |ui: &mut egui::Ui, icon: Icon, tip: &str| {
-                IconButton::new(icon, tip).tool().enabled(false).show(ui);
-            };
             tool_btn(self, ui, Tool::Select);
             widgets::hdivider(ui);
             for t in [Tool::Polyline, Tool::Curve, Tool::Rectangle, Tool::Circle] {
@@ -1115,8 +1146,8 @@ impl KerfApp {
             widgets::hdivider(ui);
             self.flyout_button(ui, Group::Bool);
             widgets::hdivider(ui);
-            later(ui, Icon::Fillet, "Fillet (phase 3)");
-            later(ui, Icon::Chamfer, "Chamfer (phase 3)");
+            tool_btn(self, ui, Tool::Fillet);
+            tool_btn(self, ui, Tool::Chamfer);
         });
     }
 
@@ -1252,6 +1283,7 @@ impl KerfApp {
         if !any_hover {
             self.cursor = None;
             self.trim_preview = None;
+            self.corner_preview = None;
             if self.hover.is_some() {
                 self.hover = None;
             }
@@ -1401,6 +1433,19 @@ impl KerfApp {
                 if self.tool == Tool::Trim {
                     self.trim_preview = over.and_then(|id| self.trim_at(id, &cam, size, px)).map(|(id, near, pts)| (i, id, near, pts));
                 }
+                if matches!(self.tool, Tool::Fillet | Tool::Chamfer) {
+                    let op = self.corner_op();
+                    let zero = self.corner_size() <= 0.0;
+                    self.corner_preview = self.corner_at(&cam, size, px).map(|(id, at)| {
+                        let result = match self.doc.get(id).map(|o| &o.kind) {
+                            // Nothing typed yet: preview the curve unchanged.
+                            Some(ObjectKind::Curve { curve }) if zero => Ok(curve.clone()),
+                            Some(ObjectKind::Curve { curve }) => kerf_core::curves::modify_corner(curve, at, op),
+                            _ => Err("not a curve".into()),
+                        };
+                        (i, id, at, result)
+                    });
+                }
                 let typed_distance = self.typed.trim().parse::<f64>().ok().filter(|v| v.abs() > 1e-9);
                 if let Some(e) = self.draft.extrude.as_mut() {
                     if let Some(v) = typed_distance {
@@ -1487,6 +1532,7 @@ impl KerfApp {
                     }
                 }
                 Tool::Curve => {} // handled by the pen below (press/drag/release)
+                Tool::Fillet | Tool::Chamfer => self.apply_corner(),
                 Tool::Trim => {
                     if let Some((_, id, near, _)) = self.trim_preview.take() {
                         self.run(Command::Trim { id, near });
@@ -1860,6 +1906,39 @@ impl KerfApp {
                 let check = Stroke::new(1.75, a.ink.color());
                 painter.line_segment([c + vec2(-3.0, 0.0), c + vec2(-1.0, 2.5)], check);
                 painter.line_segment([c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], check);
+            }
+        }
+        // Fillet/Chamfer: the corner under the cursor and the size.
+        if let Some((pi, _, at, result)) = self.corner_preview.as_ref().filter(|c| c.0 == i) {
+            let _ = pi;
+            if let Some(s) = to_screen(*at) {
+                let color = if result.is_ok() { theme::ACCENT } else { theme::ERROR };
+                painter.circle_stroke(s, 7.0, Stroke::new(2.0, color));
+                // While typing, show exactly what's typed ("-" when empty).
+                let editing = self.corner_editing || !self.typed.is_empty();
+                let value = if !editing {
+                    format!("{:.2}", self.corner_size())
+                } else if self.typed.is_empty() {
+                    "-▏".to_string()
+                } else {
+                    format!("{}▏", self.typed)
+                };
+                let prefix = if self.tool == Tool::Chamfer { "" } else { "r " };
+                // Too big: red, with the most the corner can take (rounded
+                // down so the shown value always fits).
+                let max = match (result, self.doc.get(self.corner_preview.as_ref().unwrap().1).map(|o| &o.kind)) {
+                    (Err(_), Some(ObjectKind::Curve { curve })) => kerf_core::curves::corner_max(curve, *at, self.tool == Tool::Chamfer),
+                    _ => None,
+                };
+                match max {
+                    Some(m) => {
+                        let m = (m * 100.0 + 1e-9).floor() / 100.0;
+                        let m = format!("{m:.2}");
+                        let m = m.trim_end_matches('0').trim_end_matches('.');
+                        tag_colored(&painter, s, &format!("{prefix}{value}  ≤{m}"), Color32::from_rgb(0xFF, 0x8A, 0x8A));
+                    }
+                    None => tag(&painter, s, &format!("{prefix}{value}")),
+                }
             }
         }
         // Claude's marks: in every view, violet, lettered.
@@ -2301,6 +2380,65 @@ impl KerfApp {
         Ok(result)
     }
 
+    /// Round or cut the corner under the cursor (click or Enter).
+    fn apply_corner(&mut self) {
+        match self.corner_preview.take() {
+            Some(_) if self.corner_size() <= 0.0 => self.say("Type a size first", true),
+            Some((_, id, at, Ok(_))) => {
+                // A typed size sticks for the next corners too.
+                let op = self.corner_op();
+                self.corner_editing = false;
+                match op {
+                    kerf_core::curves::CornerOp::Fillet(r) => self.fillet_size = r,
+                    kerf_core::curves::CornerOp::Chamfer(d) => self.chamfer_size = d,
+                }
+                self.typed.clear();
+                self.run(Command::Corner { id, near: at, op });
+                self.hover = None;
+            }
+            Some((_, _, _, Err(e))) => self.say(e, true),
+            None => self.say("Hover a corner of a curve (where two straight sides meet)", false),
+        }
+    }
+
+    /// Fillet radius or chamfer distance in use: the typed number if any,
+    /// else the last one used.
+    fn corner_op(&self) -> kerf_core::curves::CornerOp {
+        let stored = if self.tool == Tool::Chamfer { self.chamfer_size } else { self.fillet_size };
+        let size = if self.corner_editing || !self.typed.is_empty() {
+            self.typed.trim().parse::<f64>().unwrap_or(0.0).max(0.0)
+        } else {
+            stored
+        };
+        if self.tool == Tool::Chamfer {
+            kerf_core::curves::CornerOp::Chamfer(size)
+        } else {
+            kerf_core::curves::CornerOp::Fillet(size)
+        }
+    }
+
+    fn corner_size(&self) -> f64 {
+        match self.corner_op() {
+            kerf_core::curves::CornerOp::Fillet(v) | kerf_core::curves::CornerOp::Chamfer(v) => v,
+        }
+    }
+
+    /// The curve corner nearest the pixel, within 20 px.
+    fn corner_at(&self, cam: &Camera, size: DVec2, px: DVec2) -> Option<(ObjectId, DVec3)> {
+        let mut best: Option<(f64, ObjectId, DVec3)> = None;
+        for obj in &self.doc.objects {
+            let ObjectKind::Curve { curve } = &obj.kind else { continue };
+            for c in kerf_core::curves::corners(curve) {
+                let Some(s) = cam.project(c, size) else { continue };
+                let d = s.distance(px);
+                if d < 20.0 && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, obj.id, c));
+                }
+            }
+        }
+        best.map(|(_, id, c)| (id, c))
+    }
+
     /// Annotate toggle, shape, color and clear, in the top bar.
     fn annotation_bar(&mut self, ui: &mut egui::Ui) {
         // The pencil opens (or puts away) the floating Marks palette.
@@ -2678,6 +2816,10 @@ impl KerfApp {
                     None => Preview::default(),
                 }
             }
+            Some(Drag::Box { .. }) | None if matches!(self.tool, Tool::Fillet | Tool::Chamfer) => match &self.corner_preview {
+                Some((_, id, _, Ok(c))) => Preview { replace: Some((*id, c.clone())), ..Preview::default() },
+                _ => Preview::default(),
+            },
             Some(Drag::Box { .. }) | None => Preview::default(),
         }
     }
@@ -2829,8 +2971,13 @@ impl KerfApp {
 }
 
 fn tag(painter: &egui::Painter, at: Pos2, text: &str) {
+    tag_colored(painter, at, text, Color32::WHITE);
+}
+
+/// `tag` with its text in another color (red for an out-of-range size).
+fn tag_colored(painter: &egui::Painter, at: Pos2, text: &str, color: Color32) {
     let font = FontId::monospace(12.0);
-    let galley = painter.layout_no_wrap(text.to_string(), font, Color32::WHITE);
+    let galley = painter.layout_no_wrap(text.to_string(), font, color);
     let r = Rect::from_min_size(at + vec2(14.0, -34.0), galley.size() + vec2(16.0, 8.0));
     painter.rect_filled(r, 6, theme::TEXT);
     painter.galley(r.min + vec2(8.0, 4.0), galley, Color32::WHITE);

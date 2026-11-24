@@ -29,10 +29,14 @@ pub enum Tool {
     Mirror,
     /// Union, subtract or intersect solids; which one is the toolbar's current default.
     Boolean(BoolOp),
+    /// Round a curve's corner (hover a corner, click).
+    Fillet,
+    /// Cut a curve's corner back.
+    Chamfer,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 13] = [
+    pub const ALL: [Tool; 15] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -46,11 +50,13 @@ impl Tool {
         Tool::Revolve,
         Tool::Mirror,
         Tool::Boolean(BoolOp::Union),
+        Tool::Fillet,
+        Tool::Chamfer,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
     pub fn picks(self) -> bool {
-        matches!(self, Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Boolean(_))
+        matches!(self, Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer)
     }
 
     pub fn name(self) -> &'static str {
@@ -68,6 +74,8 @@ impl Tool {
             Tool::Revolve => "Revolve",
             Tool::Mirror => "Mirror",
             Tool::Boolean(op) => op.name(),
+            Tool::Fillet => "Fillet",
+            Tool::Chamfer => "Chamfer",
         }
     }
 
@@ -86,6 +94,8 @@ impl Tool {
             Tool::Revolve => Icon::Revolve,
             Tool::Mirror => Icon::Mirror,
             Tool::Boolean(op) => bool_icon(op),
+            Tool::Fillet => Icon::Fillet,
+            Tool::Chamfer => Icon::Chamfer,
         }
     }
 
@@ -104,6 +114,7 @@ impl Tool {
             Tool::Revolve => 'W',
             Tool::Mirror => 'M',
             Tool::Boolean(_) => 'U',
+            Tool::Fillet | Tool::Chamfer => return None,
         })
     }
 }
@@ -238,6 +249,8 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Pick the second point of the axis (Shift locks 45°)",
             _ => "A full turn is shown. Type an angle for less; click or Enter to revolve",
         },
+        Tool::Fillet => "Hover a corner of a curve to preview, click to round it. Type a radius to change it",
+        Tool::Chamfer => "Hover a corner of a curve to preview, click to cut it. Type a distance to change it",
         Tool::Boolean(BoolOp::Union) => "Pick the solids to union (click again to drop one), then Enter or right-click",
         Tool::Boolean(BoolOp::Intersect) => "Pick the solids to intersect (click again to drop one), then Enter or right-click",
         Tool::Boolean(BoolOp::Subtract) if !d.cutting => "Pick the solid(s) to cut from, then Enter or right-click",
@@ -382,7 +395,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer => {}
     }
     Step::Continue
 }

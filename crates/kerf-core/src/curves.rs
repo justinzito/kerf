@@ -756,6 +756,50 @@ pub enum CornerOp {
     Chamfer(f64),
 }
 
+/// Corners a fillet or chamfer can work on: points where two straight
+/// segments meet (including the closing corner of a closed curve).
+pub fn corners(curve: &Curve) -> Vec<DVec3> {
+    let segs = segments(curve);
+    let n = segs.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let range: Vec<usize> = if is_closed(&segs) { (0..n).collect() } else { (1..n).collect() };
+    range
+        .into_iter()
+        .filter(|&k| {
+            let prev = if k == 0 { n - 1 } else { k - 1 };
+            let (Seg::Line { a, b: p }, Seg::Line { b, .. }) = (segs[prev], segs[k]) else { return false };
+            let (u1, u2) = ((a - p).normalize_or_zero(), (b - p).normalize_or_zero());
+            u1.dot(u2) > -1.0 + 1e-6
+        })
+        .map(|k| segs[k].start())
+        .collect()
+}
+
+/// The largest fillet radius (`chamfer` false) or chamfer distance the
+/// corner nearest `near` can take before it runs off the shorter side.
+pub fn corner_max(curve: &Curve, near: DVec3, chamfer: bool) -> Option<f64> {
+    let segs = segments(curve);
+    let n = segs.len();
+    let range: Vec<usize> = if is_closed(&segs) { (0..n).collect() } else { (1..n).collect() };
+    let k = range
+        .into_iter()
+        .filter(|&k| {
+            let prev = if k == 0 { n - 1 } else { k - 1 };
+            matches!((segs[prev], segs[k]), (Seg::Line { .. }, Seg::Line { .. }))
+        })
+        .min_by(|&x, &y| segs[x].start().distance(near).total_cmp(&segs[y].start().distance(near)))?;
+    let prev = if k == 0 { n - 1 } else { k - 1 };
+    let (Seg::Line { a, b: p }, Seg::Line { b, .. }) = (segs[prev], segs[k]) else { return None };
+    let side = a.distance(p).min(b.distance(p));
+    if chamfer {
+        return Some(side);
+    }
+    let theta = (a - p).normalize().dot((b - p).normalize()).clamp(-1.0, 1.0).acos();
+    Some(side * (theta / 2.0).tan())
+}
+
 /// Fillet or chamfer the corner of `curve` nearest `near`. Works on corners
 /// between two straight segments.
 pub fn modify_corner(curve: &Curve, near: DVec3, op: CornerOp) -> Result<Curve, String> {
@@ -808,6 +852,27 @@ mod tests {
 
     fn v(x: f64, y: f64) -> DVec3 {
         DVec3::new(x, y, 0.0)
+    }
+
+    #[test]
+    fn corners_of_a_rectangle_and_an_open_polyline() {
+        let rect = Curve::Polyline { points: vec![v(0.0, 0.0), v(4.0, 0.0), v(4.0, 3.0), v(0.0, 3.0)], closed: true };
+        assert_eq!(corners(&rect).len(), 4);
+        // Open: the ends aren't corners; the straight-through point isn't either.
+        let pl = Curve::Polyline { points: vec![v(0.0, 0.0), v(2.0, 0.0), v(4.0, 0.0), v(4.0, 3.0)], closed: false };
+        assert_eq!(corners(&pl), vec![v(4.0, 0.0)]);
+        assert!(corners(&Curve::Circle { center: v(0.0, 0.0), normal: DVec3::Z, radius: 2.0 }).is_empty());
+    }
+
+    #[test]
+    fn corner_max_fits_the_shorter_side() {
+        // Square corner, sides 4 and 3: the fillet can be r 3, the chamfer 3.
+        let rect = Curve::Polyline { points: vec![v(0.0, 0.0), v(4.0, 0.0), v(4.0, 3.0), v(0.0, 3.0)], closed: true };
+        let r = corner_max(&rect, v(4.0, 0.0), false).unwrap();
+        assert!((r - 3.0).abs() < 1e-9);
+        assert!(modify_corner(&rect, v(4.0, 0.0), CornerOp::Fillet(r)).is_ok());
+        assert!(modify_corner(&rect, v(4.0, 0.0), CornerOp::Fillet(r + 0.01)).is_err());
+        assert!((corner_max(&rect, v(4.0, 0.0), true).unwrap() - 3.0).abs() < 1e-9);
     }
 
     #[test]
