@@ -34,6 +34,7 @@ pub enum Icon {
     Explode,
     Pencil,
     Eraser,
+    ClearDone,
     Squiggle,
     Rotate,
     PrimBox,
@@ -130,6 +131,8 @@ fn prims(icon: Icon) -> &'static [Prim] {
             false,
         )],
         Icon::Pencil => &[Path("M4 20l1-4L16 5l3 3L8 19z", false), Path("M14 7l3 3", false)],
+        // A check mark sweeping away: clear the finished marks.
+        Icon::ClearDone => &[Path("M3.5 12.5l4 4 8.5-9", false), Path("M14 17h6.5M16.5 20.5h4", false)],
         Icon::Eraser => &[Path("M9 20h11", false), Path("M4.5 15.5L14 6l4.5 4.5L9 20H8z", false), Path("M9.5 10.5l4.5 4.5", false)],
         Icon::Squiggle => &[Path("M3 13c1.5-3 3-3 4.5 0s3 3 4.5 0 3-3 4.5 0 2.5 2.5 4.5 0", false)],
         // Circular arrow around a center dot.

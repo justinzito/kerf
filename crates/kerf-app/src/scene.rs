@@ -75,6 +75,7 @@ pub fn build(
     hover: Option<ObjectId>,
     preview: &Preview,
     isos: bool,
+    marked: &BTreeSet<ObjectId>,
 ) -> (SceneData, Vec<String>) {
     let mut s = SceneData::default();
     let mut errors = Vec::new();
@@ -86,6 +87,7 @@ pub fn build(
         for xf in passes {
             let selected = selection.contains(&obj.id);
             let hovered = hover == Some(obj.id) && !selected;
+            let marked = marked.contains(&obj.id) && !selected;
             let off = preview.offset_of(obj.id);
             let shift = |p: &[f32; 3]| [p[0] + off.x as f32, p[1] + off.y as f32, p[2] + off.z as f32];
             match &obj.kind {
@@ -105,6 +107,8 @@ pub fn build(
                     let pts: Vec<[f32; 3]> = curve.sample(CURVE_TOL).into_iter().map(|p| shift(&f3(p))).collect();
                     let (color, width) = if selected {
                         (theme::SELECTED, 1.5)
+                    } else if marked {
+                        (theme::CLAUDE, 1.5)
                     } else if hovered {
                         (theme::HOVERED, 1.0)
                     } else {
@@ -125,6 +129,8 @@ pub fn build(
                         let base = s.vertices.len() as u32;
                         let tint = if selected {
                             theme::FACE_SELECTED
+                        } else if marked {
+                            theme::FACE_CLAUDE
                         } else if hovered {
                             theme::FACE_HOVERED
                         } else {
@@ -137,6 +143,8 @@ pub fn build(
                         s.indices.extend(t.indices.iter().map(|i| i + base));
                         let (color, width) = if selected {
                             (theme::SELECTED, 1.25)
+                        } else if marked {
+                            (theme::CLAUDE, 1.25)
                         } else if hovered {
                             (theme::HOVERED, 0.875)
                         } else {
@@ -147,7 +155,7 @@ pub fn build(
                             polyline(&mut s.lines, &e, color, width);
                         }
                         if isos {
-                            let iso = if selected || hovered { color } else { theme::ISO };
+                            let iso = if selected || hovered || marked { color } else { theme::ISO };
                             for seg in &t.isos {
                                 s.lines.push(Segment::new(shift(&seg[0]), shift(&seg[1]), iso, 0.5));
                             }

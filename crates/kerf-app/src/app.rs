@@ -1,6 +1,6 @@
 //! Top-level app state and layout: toolbar, tool bar, panes, status bar.
 
-use crate::annotate::{self, Annotation, Ink, Shape, StrokeDraft};
+use crate::annotate::{self, Annotation, ClaudeMark, Collab, Ink, MarkTarget, Shape, StrokeDraft};
 use crate::camera::{Camera, ViewKind};
 use crate::live;
 use crate::prims::{Prim, Stage};
@@ -25,8 +25,8 @@ const SHOW_COMMAND_BAR: bool = false;
 /// The Ortho lock button in the top bar. Hidden for now (Shift covers it);
 /// the lock itself still works if turned on.
 const SHOW_ORTHO_TOGGLE: bool = false;
-/// Pencil 32 + shapes 92 + swatches 96 + eraser 32 + gaps.
-const ANNOTATION_BAR_WIDTH: f32 = 288.0;
+/// Pencil 32 + shapes 92 + swatches 96 + clear-finished 32 + eraser 32 + gaps.
+const ANNOTATION_BAR_WIDTH: f32 = 324.0;
 
 /// Toolbar buttons with a hold-for-more flyout.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,7 +96,7 @@ pub struct KerfApp {
     cache: TessCache,
     selection: BTreeSet<ObjectId>,
     hover: Option<ObjectId>,
-    scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>, u64, bool)>,
+    scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>, u64, bool, BTreeSet<ObjectId>)>,
     /// Candidate outline edges of curved solids; each pane picks its silhouette.
     sil_edges: Vec<crate::render::SilTri>,
     drag: Option<Drag>,
@@ -152,6 +152,9 @@ pub struct KerfApp {
     annot_version: u64,
     /// Annotation clicked on (Select or Annotate tool); Delete removes it.
     annot_selected: Option<u32>,
+    /// Claude's own marks (`kerf send "mark #3 ..."`), lettered A, B, ...
+    claude_marks: Vec<ClaudeMark>,
+    mark_next: u32,
     pane_rects: [Option<Rect>; 4],
     ppp: f32,
     live_key: u64,
@@ -219,6 +222,8 @@ impl KerfApp {
             annot_stroke: None,
             annot_version: 0,
             annot_selected: None,
+            claude_marks: Vec::new(),
+            mark_next: 1,
             pane_rects: [None; 4],
             ppp: 2.0,
             live_key: 0,
@@ -1195,9 +1200,17 @@ impl KerfApp {
             format!("{preview:?}").hash(&mut h);
             h.finish()
         };
-        let key = (self.revision, self.selection.clone(), self.hover, preview_key, self.show_isos);
+        let marked: BTreeSet<ObjectId> = self
+            .claude_marks
+            .iter()
+            .filter_map(|m| match m.target {
+                MarkTarget::Object(id) => Some(id),
+                MarkTarget::Point(_) => None,
+            })
+            .collect();
+        let key = (self.revision, self.selection.clone(), self.hover, preview_key, self.show_isos, marked.clone());
         if self.scene_key.as_ref() != Some(&key) {
-            let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview, self.show_isos);
+            let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview, self.show_isos, &marked);
             self.sil_edges = std::mem::take(&mut data.silhouette);
             self.renderer.set_scene(&self.render_state.device, &data);
             if let Some(e) = errors.first() {
@@ -1783,10 +1796,12 @@ impl KerfApp {
                 continue;
             }
             let selected = self.annot_selected == Some(a.id);
+            // Done marks fade back so open ones stand out.
+            let ink = if a.done { a.ink.color().gamma_multiply(0.35) } else { a.ink.color() };
             let strokes = if selected {
-                vec![Stroke::new(8.0, a.ink.color().gamma_multiply(0.22)), Stroke::new(2.5, a.ink.color())]
+                vec![Stroke::new(8.0, ink.gamma_multiply(0.22)), Stroke::new(2.5, ink)]
             } else {
-                vec![Stroke::new(2.0, a.ink.color())]
+                vec![Stroke::new(2.0, ink)]
             };
             for stroke in strokes {
                 if a.closed && a.shape != Shape::Free {
@@ -1796,8 +1811,46 @@ impl KerfApp {
                 }
             }
             let tag = pts[0] + vec2(-9.0, -9.0);
-            painter.circle_filled(tag, 8.0, a.ink.color());
+            painter.circle_filled(tag, 8.0, ink);
             painter.text(tag, Align2::CENTER_CENTER, a.id.to_string(), FontId::new(10.0, theme::semibold()), Color32::WHITE);
+            if a.done {
+                // A check beside the number.
+                let c = tag + vec2(13.0, 0.0);
+                painter.circle_filled(c, 6.0, Color32::WHITE);
+                let check = Stroke::new(1.75, a.ink.color());
+                painter.line_segment([c + vec2(-3.0, 0.0), c + vec2(-1.0, 2.5)], check);
+                painter.line_segment([c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], check);
+            }
+        }
+        // Claude's marks: in every view, violet, lettered.
+        let mut placed: Vec<Rect> = Vec::new();
+        for m in &self.claude_marks {
+            let anchor = match &m.target {
+                MarkTarget::Point(p) => to_screen(*p).map(|s| {
+                    painter.circle_stroke(s, 5.0, Stroke::new(2.0, annotate::CLAUDE_INK));
+                    painter.circle_filled(s, 1.75, annotate::CLAUDE_INK);
+                    s
+                }),
+                // The top-right of the object as seen in this view.
+                MarkTarget::Object(id) => self.doc.get(*id).and_then(|obj| {
+                    let pts: Vec<DVec3> = match &obj.kind {
+                        ObjectKind::Curve { curve } => curve.sample(0.05),
+                        ObjectKind::Solid { .. } => match self.cache.get(obj) {
+                            Some(Ok(t)) => {
+                                let (lo, hi) = (DVec3::from(t.min.map(f64::from)), DVec3::from(t.max.map(f64::from)));
+                                (0..8).map(|k| DVec3::new([lo.x, hi.x][k & 1], [lo.y, hi.y][(k >> 1) & 1], [lo.z, hi.z][k >> 2])).collect()
+                            }
+                            _ => vec![],
+                        },
+                    };
+                    let s: Vec<Pos2> = pts.into_iter().filter_map(to_screen).collect();
+                    let (x, y) = s.iter().fold((f32::MIN, f32::MAX), |(x, y), p| (x.max(p.x), y.min(p.y)));
+                    (!s.is_empty()).then(|| Pos2::new(x, y))
+                }),
+            };
+            if let Some(a) = anchor {
+                claude_tag(&painter, rect, a, &annotate::letter(m.id), &m.label, &mut placed);
+            }
         }
         if let Some(st) = self.annot_stroke.as_ref().filter(|s| s.pane == i && s.moved) {
             let end = *st.pts.last().unwrap();
@@ -2135,6 +2188,10 @@ impl KerfApp {
     }
 
     fn clear_annotations(&mut self) {
+        if !self.claude_marks.is_empty() {
+            self.claude_marks.clear();
+            self.annotations_changed();
+        }
         if !self.annotations.is_empty() {
             self.snapshot_notes();
             self.annot_selected = None;
@@ -2142,6 +2199,62 @@ impl KerfApp {
             self.annotations_changed();
             self.say("Annotations cleared", false);
         }
+    }
+
+    /// Remove the marks Claude has checked off (one undo step).
+    fn clear_done(&mut self) {
+        let n = self.annotations.iter().filter(|a| a.done).count();
+        if n > 0 {
+            self.snapshot_notes();
+            self.annotations.retain(|a| !a.done);
+            self.annot_selected = self.annot_selected.filter(|id| self.annotations.iter().any(|a| a.id == *id));
+            self.annotations_changed();
+            self.say(format!("Cleared {n} finished mark{}", if n == 1 { "" } else { "s" }), false);
+        }
+    }
+
+    /// `mark`, `unmark`, `done`, `reopen` from Claude.
+    fn run_collab(&mut self, cmd: &str) -> Result<String, String> {
+        let result = match Collab::parse(cmd)? {
+            Collab::Mark(target, label) => {
+                if let MarkTarget::Object(id) = target {
+                    if self.doc.get(id).is_none() {
+                        return Err(format!("no object {id}"));
+                    }
+                }
+                let id = self.mark_next;
+                self.mark_next += 1;
+                self.claude_marks.push(ClaudeMark { id, target, label });
+                format!("{cmd} -> mark {}", annotate::letter(id))
+            }
+            Collab::Unmark(None) => {
+                let n = self.claude_marks.len();
+                self.claude_marks.clear();
+                self.mark_next = 1;
+                format!("{cmd} -> removed {n}")
+            }
+            Collab::Unmark(Some(n)) => {
+                let before = self.claude_marks.len();
+                self.claude_marks.retain(|m| m.id != n);
+                if self.claude_marks.len() == before {
+                    return Err(format!("no mark {}", annotate::letter(n)));
+                }
+                format!("{cmd} -> removed")
+            }
+            Collab::Done(ids, done) => {
+                for id in &ids {
+                    if !self.annotations.iter().any(|a| a.id == *id) {
+                        return Err(format!("no annotation #{id}"));
+                    }
+                }
+                for a in self.annotations.iter_mut().filter(|a| ids.contains(&a.id)) {
+                    a.done = done;
+                }
+                format!("{cmd} -> {} {}", ids.len(), if done { "done" } else { "reopened" })
+            }
+        };
+        self.annotations_changed();
+        Ok(result)
     }
 
     /// Annotate toggle, shape, color and clear, in the top bar.
@@ -2177,7 +2290,12 @@ impl KerfApp {
             }
         }
         ui.add_space(4.0);
-        if IconButton::new(Icon::Eraser, "Clear annotations").enabled(!self.annotations.is_empty()).show(ui).clicked() {
+        let any_done = self.annotations.iter().any(|a| a.done);
+        if IconButton::new(Icon::ClearDone, "Clear finished marks (the ones Claude checked off)").enabled(any_done).show(ui).clicked() {
+            self.clear_done();
+        }
+        let any = !self.annotations.is_empty() || !self.claude_marks.is_empty();
+        if IconButton::new(Icon::Eraser, "Clear all marks, yours and Claude's").enabled(any).show(ui).clicked() {
             self.clear_annotations();
         }
     }
@@ -2241,6 +2359,17 @@ impl KerfApp {
     /// Apply commands from Claude (`kerf send`) as one undoable step.
     /// All or nothing: any failure restores the document.
     fn run_batch(&mut self, cmds: &[String]) -> Result<Vec<String>, String> {
+        // Marks and done/reopen ride along with model commands: the model
+        // part runs first (all or nothing), then these.
+        let (collab, model): (Vec<String>, Vec<String>) = cmds.iter().cloned().partition(|c| Collab::is_collab(c));
+        let mut lines = if model.is_empty() { Vec::new() } else { self.run_model_batch(&model)? };
+        for c in &collab {
+            lines.push(self.run_collab(c)?);
+        }
+        Ok(lines)
+    }
+
+    fn run_model_batch(&mut self, cmds: &[String]) -> Result<Vec<String>, String> {
         match cmds {
             [one] if one.trim() == "undo" => {
                 let ok = !self.undo.is_empty();
@@ -2355,8 +2484,27 @@ impl KerfApp {
                 })
             })
             .collect();
-        let annotations: Vec<_> =
-            self.annotations.clone().iter().map(|a| annotate::analyze(a, &self.doc, &mut self.cache)).collect();
+        let annotations: Vec<_> = self
+            .annotations
+            .clone()
+            .iter()
+            .map(|a| {
+                let mut v = annotate::analyze(a, &self.doc, &mut self.cache);
+                v["status"] = json!(if a.done { "done" } else { "open" });
+                v
+            })
+            .collect();
+        let claude_marks: Vec<_> = self
+            .claude_marks
+            .iter()
+            .map(|m| {
+                let target = match &m.target {
+                    MarkTarget::Point(p) => json!({ "point": r3(*p) }),
+                    MarkTarget::Object(id) => json!({ "object": id }),
+                };
+                json!({ "tag": annotate::letter(m.id), "target": target, "label": m.label })
+            })
+            .collect();
         let note = if self.path.is_none() {
             Some("Untitled document: edit it with `kerf send` (goes to the running app), not `kerf run`.")
         } else if self.dirty {
@@ -2379,6 +2527,7 @@ impl KerfApp {
             "active_view": self.cameras[self.active].kind.label(),
             "panes": panes,
             "annotations": annotations,
+            "claude_marks": claude_marks,
         })
     }
 
@@ -2636,4 +2785,41 @@ impl eframe::App for KerfApp {
         p.hline(r.x_range(), r.max.y - 28.0, line);
         p.vline(r.min.x + 52.0, (r.min.y + 44.0)..=(r.max.y - 28.0), line);
     }
+}
+
+/// Claude's lettered tag: a leader from the anchor to a violet badge and
+/// its note on a white pill. Up and to the right, flipping left near the
+/// pane's right edge and below near its top so the note stays readable.
+/// Tags already `placed` in this pane push a new one down so none overlap.
+fn claude_tag(painter: &egui::Painter, pane: Rect, at: Pos2, letter: &str, label: &str, placed: &mut Vec<Rect>) {
+    let ink = annotate::CLAUDE_INK;
+    let text: String = if label.chars().count() > 60 { label.chars().take(59).chain(['…']).collect() } else { label.to_string() };
+    let galley = (!text.is_empty()).then(|| painter.layout_no_wrap(text, FontId::proportional(12.0), theme::TEXT));
+    let pill_w = galley.as_ref().map_or(0.0, |g| g.size().x + 26.0);
+    let left = at.x + 16.0 + pill_w > pane.right() - 8.0;
+    let down = at.y - 16.0 < pane.top() + 48.0;
+    let size = galley.as_ref().map_or(vec2(0.0, 0.0), |g| g.size()) + vec2(22.0, 6.0);
+    // The pill runs away from the anchor, starting under the badge.
+    let pill = |badge: Pos2| {
+        let min = if left { badge + vec2(-4.0 - size.x, -11.0) } else { badge + vec2(4.0, -11.0) };
+        Rect::from_min_size(min, size).union(Rect::from_center_size(badge, vec2(18.0, 18.0)))
+    };
+    let mut badge = at + vec2(if left { -16.0 } else { 16.0 }, if down { 16.0 } else { -16.0 });
+    for _ in 0..8 {
+        if !placed.iter().any(|p| p.expand(2.0).intersects(pill(badge))) {
+            break;
+        }
+        badge.y += size.y.max(18.0) + 4.0;
+    }
+    placed.push(pill(badge));
+    painter.line_segment([at, badge], Stroke::new(1.5, ink));
+    if let Some(galley) = galley {
+        let min = if left { badge + vec2(-4.0 - size.x, -11.0) } else { badge + vec2(4.0, -11.0) };
+        let r = Rect::from_min_size(min, size);
+        painter.rect(r, 11, Color32::WHITE, Stroke::new(1.0, ink), StrokeKind::Middle);
+        let text_x = if left { r.min.x + 8.0 } else { r.min.x + 14.0 };
+        painter.galley(Pos2::new(text_x, r.min.y + 3.0), galley, theme::TEXT);
+    }
+    painter.circle_filled(badge, 9.0, ink);
+    painter.text(badge, Align2::CENTER_CENTER, letter, FontId::new(10.0, theme::semibold()), Color32::WHITE);
 }

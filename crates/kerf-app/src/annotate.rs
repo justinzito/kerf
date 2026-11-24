@@ -77,6 +77,100 @@ pub struct Annotation {
     pub pixels_per_point: f32,
     /// What sits under the middle of the mark, if it's on a solid.
     pub anchor_hit: Option<(ObjectId, DVec3)>,
+    /// Claude has acted on it (`kerf send "done 1"`): drawn faded with a check.
+    pub done: bool,
+}
+
+/// Claude's color for its own marks: violet, apart from Justin's four inks.
+pub const CLAUDE_INK: Color32 = Color32::from_rgb(0x7C, 0x4D, 0xE0);
+
+/// A mark Claude puts in the views to point something out, shown in every
+/// view and tagged with a letter (Justin's marks are numbered).
+#[derive(Clone, Debug)]
+pub struct ClaudeMark {
+    pub id: u32,
+    pub target: MarkTarget,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MarkTarget {
+    Point(DVec3),
+    Object(ObjectId),
+}
+
+/// 1 -> A, 26 -> Z, 27 -> AA.
+pub fn letter(mut n: u32) -> String {
+    let mut s = Vec::new();
+    while n > 0 {
+        n -= 1;
+        s.push(b'A' + (n % 26) as u8);
+        n /= 26;
+    }
+    s.reverse();
+    String::from_utf8(s).unwrap_or_default()
+}
+
+/// Letter tag back to its number: "B" -> 2.
+pub fn from_letter(s: &str) -> Option<u32> {
+    let s = s.trim().to_ascii_uppercase();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    Some(s.bytes().fold(0u32, |n, b| n * 26 + (b - b'A' + 1) as u32))
+}
+
+/// Commands for working together, sent with `kerf send` alongside model
+/// commands but not part of the document (no undo step).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Collab {
+    /// `mark #3 note` or `mark x,y[,z] note`
+    Mark(MarkTarget, String),
+    /// `unmark B` / `unmark all`
+    Unmark(Option<u32>),
+    /// `done 1 2` / `reopen 1`
+    Done(Vec<u32>, bool),
+}
+
+impl Collab {
+    pub fn is_collab(cmd: &str) -> bool {
+        matches!(cmd.split_whitespace().next(), Some("mark" | "unmark" | "done" | "reopen"))
+    }
+
+    pub fn parse(cmd: &str) -> Result<Collab, String> {
+        let mut words = cmd.split_whitespace();
+        let name = words.next().unwrap_or_default();
+        let rest: Vec<&str> = words.collect();
+        match name {
+            "mark" => {
+                let usage = "mark #<object> note, or mark x,y[,z] note";
+                let first = rest.first().ok_or(usage)?;
+                let target = if let Some(id) = first.strip_prefix('#') {
+                    MarkTarget::Object(id.parse().map_err(|_| format!("`{first}` is not an object id ({usage})"))?)
+                } else {
+                    MarkTarget::Point(kerf_core::command::parse_point(first).map_err(|_| format!("`{first}` is not a point or #id ({usage})"))?)
+                };
+                let label = rest[1..].join(" ").trim_matches('"').to_string();
+                Ok(Collab::Mark(target, label))
+            }
+            "unmark" => match rest.as_slice() {
+                ["all"] => Ok(Collab::Unmark(None)),
+                [tag] => from_letter(tag).map(|n| Collab::Unmark(Some(n))).ok_or_else(|| format!("`{tag}` is not a mark letter (A, B, ...)")),
+                _ => Err("unmark <letter> or unmark all".into()),
+            },
+            "done" | "reopen" => {
+                let ids = rest
+                    .iter()
+                    .map(|a| a.trim_start_matches('#').parse::<u32>().map_err(|_| format!("`{a}` is not an annotation number")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if ids.is_empty() {
+                    return Err(format!("{name} <annotation number> ..."));
+                }
+                Ok(Collab::Done(ids, name == "done"))
+            }
+            _ => Err(format!("`{name}` is not a collaboration command")),
+        }
+    }
 }
 
 /// A stroke being drawn.
@@ -157,6 +251,7 @@ pub fn build(
         size,
         pixels_per_point: ppp,
         anchor_hit,
+        done: false,
     })
 }
 
@@ -457,6 +552,23 @@ mod tests {
 
     fn draft(pts: Vec<DVec2>) -> StrokeDraft {
         StrokeDraft { pane: 0, start: pts[0], pts, moved: true }
+    }
+
+    #[test]
+    fn collab_commands_parse() {
+        assert_eq!(letter(1), "A");
+        assert_eq!(letter(27), "AA");
+        assert_eq!(from_letter("aa"), Some(27));
+        assert_eq!(Collab::parse("mark #3 this edge?").unwrap(), Collab::Mark(MarkTarget::Object(3), "this edge?".into()));
+        assert_eq!(
+            Collab::parse("mark 1,2,3 \"too thin\"").unwrap(),
+            Collab::Mark(MarkTarget::Point(DVec3::new(1.0, 2.0, 3.0)), "too thin".into())
+        );
+        assert_eq!(Collab::parse("unmark b").unwrap(), Collab::Unmark(Some(2)));
+        assert_eq!(Collab::parse("done 1 #2").unwrap(), Collab::Done(vec![1, 2], true));
+        assert_eq!(Collab::parse("reopen 4").unwrap(), Collab::Done(vec![4], false));
+        assert!(Collab::parse("mark").is_err() && Collab::parse("done").is_err());
+        assert!(Collab::is_collab("mark #1") && !Collab::is_collab("move 1 2,0"));
     }
 
     #[test]
