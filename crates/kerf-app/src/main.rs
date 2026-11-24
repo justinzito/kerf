@@ -5,6 +5,8 @@ mod app;
 mod camera;
 mod icons;
 mod live;
+#[cfg(target_os = "macos")]
+mod macos;
 mod prims;
 mod render;
 mod scene;

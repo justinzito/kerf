@@ -90,47 +90,58 @@ pub enum SegItem<'a> {
 
 /// Segmented control. Returns the index clicked, if any.
 pub fn segmented(ui: &mut Ui, items: &[SegItem], selected: usize) -> Option<usize> {
+    segmented_sized(ui, items, selected, 26.0)
+}
+
+/// `segmented` with a given segment height; the control is 4px taller
+/// (the top bar uses 28 so it lines up with its 32px buttons).
+pub fn segmented_sized(ui: &mut Ui, items: &[SegItem], selected: usize, height: f32) -> Option<usize> {
+    // Measured and allocated as one block (2px padding, 2px between
+    // segments) so it aligns like any other widget, in either direction.
+    const PAD: f32 = 2.0;
+    let fonts: Vec<FontId> = (0..items.len())
+        .map(|i| if i == selected { FontId::new(12.0, theme::medium()) } else { FontId::proportional(12.0) })
+        .collect();
+    let widths: Vec<f32> = items
+        .iter()
+        .zip(&fonts)
+        .map(|(item, font)| match item {
+            SegItem::Text(t) => ui.painter().layout_no_wrap(t.to_string(), font.clone(), theme::TEXT).size().x + 20.0,
+            SegItem::Icon(..) => 28.0,
+        })
+        .collect();
+    let total = widths.iter().sum::<f32>() + PAD * (items.len() as f32 - 1.0) + PAD * 2.0;
+    let (outer, _) = ui.allocate_exact_size(vec2(total, height + PAD * 2.0), Sense::hover());
+    ui.painter().rect_filled(outer, 7, theme::SEGMENTED);
     let mut clicked = None;
-    egui::Frame::new().fill(theme::SEGMENTED).corner_radius(7).inner_margin(2).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        ui.horizontal(|ui| {
-            for (i, item) in items.iter().enumerate() {
-                let on = i == selected;
-                let font = if on { FontId::new(12.0, theme::medium()) } else { FontId::proportional(12.0) };
-                let (w, tip) = match item {
-                    SegItem::Text(t) => {
-                        let galley = ui.painter().layout_no_wrap(t.to_string(), font.clone(), theme::TEXT);
-                        (galley.size().x + 20.0, None)
-                    }
-                    SegItem::Icon(_, tip) => (28.0, Some(*tip)),
-                };
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
-                if on {
-                    ui.painter().rect_filled(rect.translate(vec2(0.0, 1.0)), 5, Color32::from_black_alpha(18));
-                    ui.painter().rect_filled(rect, 5, Color32::WHITE);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 5, Color32::from_white_alpha(140));
-                }
-                let color = if on { theme::TEXT } else { theme::MUTED };
-                match item {
-                    SegItem::Text(t) => {
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *t, font, color);
-                    }
-                    SegItem::Icon(icon, _) => {
-                        let r = egui::Rect::from_center_size(rect.center(), vec2(14.0, 14.0));
-                        icons::paint(ui.painter(), r, *icon, color, 1.6);
-                    }
-                }
-                let resp = match tip {
-                    Some(t) => resp.on_hover_text(t),
-                    None => resp,
-                };
-                if resp.clicked() {
-                    clicked = Some(i);
-                }
+    let mut x = outer.min.x + PAD;
+    for (i, item) in items.iter().enumerate() {
+        let rect = egui::Rect::from_min_size(egui::pos2(x, outer.min.y + PAD), vec2(widths[i], height));
+        x += widths[i] + PAD;
+        let resp = ui.interact(rect, ui.scope_id().with(("segment", outer.min.x as i32, i)), Sense::click());
+        let on = i == selected;
+        if on {
+            ui.painter().rect_filled(rect.translate(vec2(0.0, 1.0)), 5, Color32::from_black_alpha(18));
+            ui.painter().rect_filled(rect, 5, Color32::WHITE);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, 5, Color32::from_white_alpha(140));
+        }
+        let color = if on { theme::TEXT } else { theme::MUTED };
+        let resp = match item {
+            SegItem::Text(t) => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *t, fonts[i].clone(), color);
+                resp
             }
-        });
-    });
+            SegItem::Icon(icon, tip) => {
+                let r = egui::Rect::from_center_size(rect.center(), vec2(14.0, 14.0));
+                icons::paint(ui.painter(), r, *icon, color, 1.6);
+                resp.on_hover_text(*tip)
+            }
+        };
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
     clicked
 }
 
@@ -159,11 +170,7 @@ pub fn chip_response(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> Respo
     resp
 }
 
-/// White pill button used for pane labels and pane controls.
-pub fn pane_button(ui: &mut Ui, rect: egui::Rect, id: egui::Id) -> Response {
-    pane_button_styled(ui, rect, id, false)
-}
-
+/// White pill button used for pane labels.
 /// `active` paints the accent fill used for the active viewport's label.
 pub fn pane_button_styled(ui: &mut Ui, rect: egui::Rect, id: egui::Id, active: bool) -> Response {
     let resp = ui.interact(rect, id, Sense::click());

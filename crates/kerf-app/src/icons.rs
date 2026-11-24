@@ -5,14 +5,9 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
-    Undo,
-    Redo,
     ZoomExtents,
     Grid,
     Ortho,
-    FourPanes,
-    OnePane,
-    Settings,
     Search,
     Select,
     Polyline,
@@ -47,8 +42,6 @@ pub enum Icon {
     PrimCone,
     PrimTruncatedCone,
     PrimTorus,
-    Maximize,
-    Restore,
     Chevron,
 }
 
@@ -62,8 +55,6 @@ use Prim::*;
 
 fn prims(icon: Icon) -> &'static [Prim] {
     match icon {
-        Icon::Undo => &[Path("M9 14L4 9l5-5", false), Path("M4 9h10a6 6 0 0 1 0 12h-3", false)],
-        Icon::Redo => &[Path("M15 14l5-5-5-5", false), Path("M20 9H10a6 6 0 0 0 0 12h3", false)],
         Icon::ZoomExtents => &[Path("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5", false), Rect(9.0, 9.0, 6.0, 6.0)],
         Icon::Grid => &[Path("M4 4h16v16H4zM4 9.33h16M4 14.67h16M9.33 4v16M14.67 4v16", false)],
         // A sphere with a meridian and the equator: isocurves.
@@ -74,12 +65,6 @@ fn prims(icon: Icon) -> &'static [Prim] {
         // A line with one square control point on it.
         Icon::Points => &[Path("M3 12h6M15 12h6", false), Rect(9.0, 9.0, 6.0, 6.0)],
         Icon::Ortho => &[Path("M5 4v15h15", false), Path("M5 12h4v7", false)],
-        Icon::FourPanes => &[Rect(3.0, 3.0, 18.0, 18.0), Path("M12 3v18M3 12h18", false)],
-        Icon::OnePane => &[Rect(3.0, 3.0, 18.0, 18.0)],
-        Icon::Settings => &[
-            Circle(12.0, 12.0, 3.0, false),
-            Path("M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1", false),
-        ],
         Icon::Search => &[Circle(11.0, 11.0, 7.0, false), Path("M20 20l-4-4", false)],
         Icon::Select => &[Path("M6 4l12 7-5.5 1.5L10 18z", false)],
         // Polyline with square control points at its vertices.
@@ -181,8 +166,6 @@ fn prims(icon: Icon) -> &'static [Prim] {
             Path("M8 12.5a4 1.8 0 0 0 8 0", false),
             Path("M9.2 11.6a3 1.2 0 0 1 5.6 0", false),
         ],
-        Icon::Maximize => &[Path("M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7", false)],
-        Icon::Restore => &[Path("M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7", false)],
         Icon::Chevron => &[Path("M6 9l6 6 6-6", false)],
     }
 }

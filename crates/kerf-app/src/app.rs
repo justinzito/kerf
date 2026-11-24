@@ -25,8 +25,8 @@ const SHOW_COMMAND_BAR: bool = false;
 /// The Ortho lock button in the top bar. Hidden for now (Shift covers it);
 /// the lock itself still works if turned on.
 const SHOW_ORTHO_TOGGLE: bool = false;
-/// Pencil 32 + shapes 152 + swatches 96 + show 32 + clear-finished 32 + eraser 32 + gaps.
-const ANNOTATION_BAR_WIDTH: f32 = 420.0;
+/// Top bar height; the macOS traffic lights are centered in it (macos.rs).
+const TOP_BAR_HEIGHT: f32 = 44.0;
 
 /// Toolbar buttons with a hold-for-more flyout.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -158,6 +158,12 @@ pub struct KerfApp {
     /// Marks (Justin's and Claude's) drawn in the views. A view setting,
     /// not saved; the pen and new Claude marks turn it back on.
     show_marks: bool,
+    /// The floating Marks palette (shapes, colors, show/clear), opened by the pencil.
+    marks_palette: bool,
+    /// Bottom center of the pencil button: the palette opens centered under it.
+    palette_at: Option<Pos2>,
+    /// Put the palette back under the pencil the next time it's drawn (on open).
+    palette_reset: bool,
     pane_rects: [Option<Rect>; 4],
     ppp: f32,
     live_key: u64,
@@ -228,6 +234,9 @@ impl KerfApp {
             claude_marks: Vec::new(),
             mark_next: 1,
             show_marks: true,
+            marks_palette: false,
+            palette_at: None,
+            palette_reset: true,
             pane_rects: [None; 4],
             ppp: 2.0,
             live_key: 0,
@@ -500,6 +509,11 @@ impl KerfApp {
         if tool == Tool::Annotate && !self.show_marks {
             self.show_marks = true;
             self.annot_version += 1;
+        }
+        // The pen always comes with its palette (N or the pencil).
+        if tool == Tool::Annotate && !self.marks_palette {
+            self.marks_palette = true;
+            self.palette_reset = true;
         }
         let tool = match tool {
             Tool::Primitive(_) => Tool::Primitive(self.prim),
@@ -913,7 +927,7 @@ impl KerfApp {
 
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            ui.add_space(78.0); // macOS traffic lights
+            ui.add_space(86.0); // macOS traffic lights (placed by macos.rs)
 
             let menu_btn = ui.add(
                 egui::Button::new(egui::RichText::new("Kerf").font(FontId::new(12.0, theme::semibold())))
@@ -960,54 +974,21 @@ impl KerfApp {
             if self.dirty {
                 ui.label(egui::RichText::new("· Edited").color(theme::MUTED));
             }
-            widgets::divider(ui);
 
-            let can_undo = !self.undo.is_empty() || !self.draft.is_empty();
-            if IconButton::new(Icon::Undo, "Undo  ⌘Z").enabled(can_undo).show(ui).clicked() {
-                self.undo();
-            }
-            let can_redo = !self.redo.is_empty() || !self.draft_redo.is_empty();
-            if IconButton::new(Icon::Redo, "Redo  ⇧⌘Z").enabled(can_redo).show(ui).clicked() {
-                self.redo();
-            }
-            widgets::divider(ui);
-
-            if IconButton::new(Icon::ZoomExtents, "Zoom extents  F").show(ui).clicked() {
-                self.fit_pending = true;
-            }
-            widgets::divider(ui);
-
-            let modes = [DisplayMode::Wireframe, DisplayMode::Shaded, DisplayMode::XRay];
-            // Shows and sets the active pane's mode; each pane keeps its own.
-            let sel = modes.iter().position(|m| *m == self.modes[self.active]).unwrap_or(1);
-            if let Some(i) =
-                widgets::segmented(ui, &[SegItem::Text("Wireframe"), SegItem::Text("Shaded"), SegItem::Text("X-ray")], sel)
-            {
-                self.modes[self.active] = modes[i];
-            }
-
-            // Right cluster, laid out right-to-left; the command box takes the middle.
+            // Right cluster, built right to left so it reads:
+            // | marks | zoom, isocurves, points, grid, [Wireframe Shaded X-ray]
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(6.0);
-                let settings = IconButton::new(Icon::Settings, "Settings").show(ui);
-                egui::Popup::menu(&settings).show(|ui| {
-                    ui.set_min_width(200.0);
-                    ui.label(egui::RichText::new("Kerf 0.1").font(FontId::new(12.0, theme::semibold())));
-                    ui.label(egui::RichText::new("Units are millimeters for now.").color(theme::MUTED));
-                    ui.separator();
-                    ui.checkbox(&mut self.grid.adaptive, "Adaptive grid (rescales with zoom)");
-                });
-                ui.label(egui::RichText::new("mm").color(theme::MUTED));
-                ui.add_space(4.0);
-                let sel = if self.layout == Layout::Four { 0 } else { 1 };
-                if let Some(i) = widgets::segmented(
-                    ui,
-                    &[SegItem::Icon(Icon::OnePane, "Single viewport"), SegItem::Icon(Icon::FourPanes, "Four viewports")],
-                    1 - sel,
-                ) {
-                    self.layout = if i == 1 { Layout::Four } else { Layout::Single(self.active) };
+                ui.add_space(10.0);
+                // Display mode of the active pane (each keeps its own), as tall
+                // as the 32px buttons.
+                let modes = [DisplayMode::Wireframe, DisplayMode::Shaded, DisplayMode::XRay];
+                let sel = modes.iter().position(|m| *m == self.modes[self.active]).unwrap_or(1);
+                if let Some(i) =
+                    widgets::segmented_sized(ui, &[SegItem::Text("Wireframe"), SegItem::Text("Shaded"), SegItem::Text("X-ray")], sel, 28.0)
+                {
+                    self.modes[self.active] = modes[i];
                 }
-                widgets::divider(ui);
+                ui.add_space(4.0);
                 if SHOW_ORTHO_TOGGLE && IconButton::new(Icon::Ortho, "Ortho: lock to plane axes").active(self.snaps.ortho).show(ui).clicked() {
                     self.snaps.ortho = !self.snaps.ortho;
                 }
@@ -1020,17 +1001,16 @@ impl KerfApp {
                 if IconButton::new(Icon::Isocurves, "Isocurves on curved solids").active(self.show_isos).show(ui).clicked() {
                     self.show_isos = !self.show_isos;
                 }
+                if IconButton::new(Icon::ZoomExtents, "Zoom extents  F").show(ui).clicked() {
+                    self.fit_pending = true;
+                }
+                widgets::divider(ui);
+                // Marks: the pencil opens the floating palette.
+                self.annotation_bar(ui);
 
                 if SHOW_COMMAND_BAR {
                     ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
                         self.command_box(ui);
-                    });
-                } else {
-                    // Annotation tools, centered in the space left between the clusters.
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let w = ANNOTATION_BAR_WIDTH;
-                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                        self.annotation_bar(ui);
                     });
                 }
             });
@@ -1989,15 +1969,6 @@ impl KerfApp {
             self.toggle_max(i);
         }
 
-        let mrect = Rect::from_min_size(rect.right_top() + vec2(-36.0, 10.0), vec2(26.0, 26.0));
-        let maximized = matches!(self.layout, Layout::Single(_));
-        let mresp = widgets::pane_button(ui, mrect, ui.scope_id().with(("max", i)))
-            .on_hover_text(if maximized { "Back to four views" } else { "Maximize this view" });
-        let icon = if maximized { Icon::Restore } else { Icon::Maximize };
-        icons::paint(ui.painter(), Rect::from_center_size(mrect.center(), vec2(12.0, 12.0)), icon, theme::MUTED, 1.8);
-        if mresp.clicked() {
-            self.toggle_max(i);
-        }
 
     }
 
@@ -2332,60 +2303,129 @@ impl KerfApp {
 
     /// Annotate toggle, shape, color and clear, in the top bar.
     fn annotation_bar(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let on = self.tool == Tool::Annotate;
-        if IconButton::new(Icon::Pencil, "Annotate  N").strong(on).show(ui).clicked() {
-            self.set_tool(if on { Tool::Select } else { Tool::Annotate });
-        }
-        let shapes = [Shape::Free, Shape::Line, Shape::Arrow, Shape::Circle, Shape::Rect];
-        let sel = shapes.iter().position(|s| *s == self.annot_shape).unwrap_or(0);
-        if let Some(k) = widgets::segmented(
-            ui,
-            &[
-                SegItem::Icon(Icon::Squiggle, "Free draw"),
-                SegItem::Icon(Icon::MarkLine, "Line"),
-                SegItem::Icon(Icon::MarkArrow, "Arrow (points where you let go)"),
-                SegItem::Icon(Icon::Circle, "Circle"),
-                SegItem::Icon(Icon::Rectangle, "Rectangle"),
-            ],
-            sel,
-        ) {
-            self.annot_shape = shapes[k];
-            self.set_tool(Tool::Annotate);
-        }
-        ui.add_space(4.0);
-        for ink in Ink::ALL {
-            let (r, resp) = ui.allocate_exact_size(vec2(24.0, 32.0), Sense::click());
-            let c = r.center();
-            if self.annot_ink == ink {
-                ui.painter().circle_stroke(c, 10.0, Stroke::new(1.5, theme::TEXT));
-            } else if resp.hovered() {
-                ui.painter().circle_stroke(c, 10.0, Stroke::new(1.0, theme::BORDER_STRONG));
-            }
-            ui.painter().circle_filled(c, 7.0, ink.color());
-            if resp.on_hover_text(ink.name()).clicked() {
-                self.annot_ink = ink;
+        // The pencil opens (or puts away) the floating Marks palette.
+        let resp = IconButton::new(Icon::Pencil, "Annotate  N").strong(self.marks_palette).show(ui);
+        self.palette_at = Some(resp.rect.center_bottom());
+        if resp.clicked() {
+            if self.marks_palette {
+                self.close_marks_palette();
+            } else {
                 self.set_tool(Tool::Annotate);
             }
         }
-        ui.add_space(4.0);
-        let (icon, tip) = if self.show_marks { (Icon::Eye, "Hide marks") } else { (Icon::EyeOff, "Show marks") };
-        if IconButton::new(icon, tip).show(ui).clicked() {
-            self.show_marks = !self.show_marks;
-            if !self.show_marks && self.tool == Tool::Annotate {
-                self.set_tool(Tool::Select);
-            }
-            self.annot_selected = None;
-            self.annot_version += 1;
-            self.shot_pending = true;
+    }
+
+    fn close_marks_palette(&mut self) {
+        self.marks_palette = false;
+        self.annot_stroke = None;
+        if self.tool == Tool::Annotate {
+            self.set_tool(Tool::Select);
         }
-        let any_done = self.annotations.iter().any(|a| a.done);
-        if IconButton::new(Icon::ClearDone, "Clear finished marks (the ones Claude checked off)").enabled(any_done).show(ui).clicked() {
-            self.clear_done();
+    }
+
+    /// Floating, movable palette: shapes on top; colors, show/hide and
+    /// clearing below. Closing it puts the pen away.
+    fn marks_palette(&mut self, ctx: &egui::Context) {
+        if !self.marks_palette {
+            return;
         }
-        let any = !self.annotations.is_empty() || !self.claude_marks.is_empty();
-        if IconButton::new(Icon::Eraser, "Clear all marks, yours and Claude's").enabled(any).show(ui).clicked() {
-            self.clear_annotations();
+        let mut open = true;
+        let mut win = egui::Window::new("Marks")
+            .id(egui::Id::unique("marks-palette"))
+            .title_bar(false)
+            .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin { left: 4, right: 4, top: 4, bottom: 4 }))
+            .collapsible(false)
+            .resizable(false)
+            .movable(true)
+            .pivot(Align2::CENTER_TOP);
+        // Keep it over the viewports: not on the top bar, status bar or toolbar.
+        let area = self.pane_rects.iter().flatten().copied().reduce(|a, b| a.union(b)).map(|a| a.shrink(4.0));
+        if let Some(area) = area {
+            win = win.constrain_to(area);
+        }
+        // Opens centered under the pencil, tucked against the top of the views;
+        // after that it stays wherever it's dragged.
+        if let Some(p) = self.palette_at {
+            let at = Pos2::new(p.x, area.map_or(p.y + 6.0, |a| a.top()));
+            win = if std::mem::take(&mut self.palette_reset) { win.current_pos(at) } else { win.default_pos(at) };
+        }
+        win.show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // Grip on the left (drag anywhere on the palette to move it).
+                let (r, resp) = ui.allocate_exact_size(vec2(12.0, 32.0), Sense::hover());
+                let dot = if resp.hovered() { theme::MUTED } else { theme::DISABLED };
+                for row in -1..=1 {
+                    for col in [-1.0, 1.0] {
+                        ui.painter().circle_filled(r.center() + vec2(col * 2.5, row as f32 * 5.0), 1.25, dot);
+                    }
+                }
+                let shapes = [Shape::Free, Shape::Line, Shape::Arrow, Shape::Circle, Shape::Rect];
+                let sel = shapes.iter().position(|s| *s == self.annot_shape).unwrap_or(0);
+                if let Some(k) = widgets::segmented(
+                    ui,
+                    &[
+                        SegItem::Icon(Icon::Squiggle, "Free draw"),
+                        SegItem::Icon(Icon::MarkLine, "Line"),
+                        SegItem::Icon(Icon::MarkArrow, "Arrow (points where you click the end)"),
+                        SegItem::Icon(Icon::Circle, "Circle"),
+                        SegItem::Icon(Icon::Rectangle, "Rectangle"),
+                    ],
+                    sel,
+                ) {
+                    self.annot_shape = shapes[k];
+                    self.set_tool(Tool::Annotate);
+                }
+                ui.add_space(4.0);
+                for ink in Ink::ALL {
+                    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 32.0), Sense::click());
+                    let c = r.center();
+                    if self.annot_ink == ink {
+                        ui.painter().circle_stroke(c, 10.0, Stroke::new(1.5, theme::TEXT));
+                    } else if resp.hovered() {
+                        ui.painter().circle_stroke(c, 10.0, Stroke::new(1.0, theme::BORDER_STRONG));
+                    }
+                    ui.painter().circle_filled(c, 7.0, ink.color());
+                    if resp.on_hover_text(ink.name()).clicked() {
+                        self.annot_ink = ink;
+                        self.set_tool(Tool::Annotate);
+                    }
+                }
+                ui.add_space(4.0);
+                let (icon, tip) = if self.show_marks { (Icon::Eye, "Hide marks") } else { (Icon::EyeOff, "Show marks") };
+                if IconButton::new(icon, tip).show(ui).clicked() {
+                    self.show_marks = !self.show_marks;
+                    if !self.show_marks && self.tool == Tool::Annotate {
+                        self.set_tool(Tool::Select);
+                    }
+                    self.annot_selected = None;
+                    self.annot_version += 1;
+                    self.shot_pending = true;
+                }
+                let any_done = self.annotations.iter().any(|a| a.done);
+                if IconButton::new(Icon::ClearDone, "Clear finished marks (the ones Claude checked off)").enabled(any_done).show(ui).clicked() {
+                    self.clear_done();
+                }
+                let any = !self.annotations.is_empty() || !self.claude_marks.is_empty();
+                if IconButton::new(Icon::Eraser, "Clear all marks, yours and Claude's").enabled(any).show(ui).clicked() {
+                    self.clear_annotations();
+                }
+                // Close on the right.
+                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 32.0), Sense::click());
+                let c = if resp.hovered() { theme::TEXT } else { theme::MUTED };
+                if resp.hovered() {
+                    ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(22.0, 22.0)), 4, theme::HOVER);
+                }
+                let k = 4.0;
+                ui.painter().line_segment([r.center() + vec2(-k, -k), r.center() + vec2(k, k)], Stroke::new(1.25, c));
+                ui.painter().line_segment([r.center() + vec2(-k, k), r.center() + vec2(k, -k)], Stroke::new(1.25, c));
+                if resp.on_hover_text("Close (puts the pen away)").clicked() {
+                    open = false;
+                }
+            });
+        });
+        if !open {
+            self.close_marks_palette();
         }
     }
 
@@ -2848,15 +2888,20 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
 }
 
 impl eframe::App for KerfApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Traffic lights centered in the 44 pt top bar.
+        #[cfg(target_os = "macos")]
+        crate::macos::place_traffic_lights(frame, TOP_BAR_HEIGHT as f64, 20.0);
+        #[cfg(not(target_os = "macos"))]
+        let _ = frame;
         self.frames += 1;
         screenshot_hook(&ctx, self.frames);
         self.watch_disk(&ctx);
         self.shortcuts(&ctx);
 
         let bar = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(0, 6));
-        egui::Panel::top("top").exact_size(44.0).frame(bar).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("top").exact_size(TOP_BAR_HEIGHT).frame(bar).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").exact_size(28.0).frame(egui::Frame::new().fill(theme::BG)).show_separator_line(false).show(ui, |ui| {
             self.status_bar(ui)
         });
@@ -2865,6 +2910,7 @@ impl eframe::App for KerfApp {
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui));
         self.primitive_menu(&ctx);
+        self.marks_palette(&ctx);
         self.live_tick(&ctx);
 
         // Hairlines between chrome and content, as in the design.
