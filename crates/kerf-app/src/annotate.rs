@@ -15,6 +15,11 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     Free,
+    /// Straight line from press to release.
+    Line,
+    /// Straight line with an arrowhead where it was released (the tip is
+    /// what it points at).
+    Arrow,
     Circle,
     Rect,
 }
@@ -23,6 +28,8 @@ impl Shape {
     pub fn name(self) -> &'static str {
         match self {
             Shape::Free => "freehand",
+            Shape::Line => "line",
+            Shape::Arrow => "arrow",
             Shape::Circle => "circle",
             Shape::Rect => "rectangle",
         }
@@ -180,12 +187,25 @@ pub struct StrokeDraft {
     pub start: DVec2,
     pub pts: Vec<DVec2>,
     pub moved: bool,
+    /// Line and arrow: placed with two clicks (start, then end) instead of
+    /// a drag; the end follows the cursor in between.
+    pub two_click: bool,
+}
+
+/// Line/arrow end with Shift: the angle from `start` snapped to 15° steps,
+/// keeping the length.
+pub fn snap_15(start: DVec2, end: DVec2) -> DVec2 {
+    let d = end - start;
+    let step = 15f64.to_radians();
+    let ang = (d.y.atan2(d.x) / step).round() * step;
+    start + DVec2::new(ang.cos(), ang.sin()) * d.length()
 }
 
 /// Screen outline for a shape dragged from `a` to `b`.
 pub fn outline(shape: Shape, a: DVec2, b: DVec2, free: &[DVec2]) -> Vec<DVec2> {
     match shape {
         Shape::Free => free.to_vec(),
+        Shape::Line | Shape::Arrow => vec![a, b],
         Shape::Rect => vec![a, DVec2::new(b.x, a.y), b, DVec2::new(a.x, b.y)],
         Shape::Circle => {
             let c = (a + b) * 0.5;
@@ -220,7 +240,8 @@ pub fn build(
     }
     let closed = match shape {
         Shape::Free => screen.len() > 8 && screen[0].distance(*screen.last().unwrap()) < 30.0,
-        _ => true,
+        Shape::Line | Shape::Arrow => false,
+        Shape::Circle | Shape::Rect => true,
     };
     let centroid = screen.iter().copied().sum::<DVec2>() / screen.len() as f64;
     let anchor_hit = tools::surface_hit(cam, size, centroid, doc, cache);
@@ -551,7 +572,7 @@ mod tests {
     }
 
     fn draft(pts: Vec<DVec2>) -> StrokeDraft {
-        StrokeDraft { pane: 0, start: pts[0], pts, moved: true }
+        StrokeDraft { pane: 0, start: pts[0], pts, moved: true, two_click: false }
     }
 
     #[test]
@@ -619,5 +640,36 @@ mod tests {
         assert_eq!(v["objects"][0]["name"], "Line 3", "{v:#}");
         assert_eq!(v["closed"], false);
         assert!(v["nearest_edge_at_tip"]["type"] == "line");
+    }
+
+    #[test]
+    fn shift_snaps_lines_to_15_degrees() {
+        let o = DVec2::new(10.0, 10.0);
+        let e = snap_15(o, o + DVec2::new(100.0, 3.0));
+        assert!((e - (o + DVec2::new(100.045, 0.0))).length() < 0.01, "{e:?}");
+        // 40° is nearest 45°, length kept.
+        let d = DVec2::new(40f64.to_radians().cos(), 40f64.to_radians().sin()) * 50.0;
+        let e = snap_15(o, o + d) - o;
+        assert!((e.y.atan2(e.x).to_degrees() - 45.0).abs() < 1e-9 && (e.length() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn arrow_points_at_what_its_tip_touches() {
+        let doc = doc_with_box_and_line();
+        let mut cache = TessCache::default();
+        let mut cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        cam.fit(DVec3::new(0.0, 0.0, 0.0), DVec3::new(30.0, 10.0, 5.0), size);
+        // Dragged from open space down onto the line; only the two ends matter.
+        let start = cam.project(DVec3::new(25.0, 8.0, 0.0), size).unwrap();
+        let end = cam.project(DVec3::new(25.0, 0.3, 0.0), size).unwrap();
+        let mid = (start + end) * 0.5 + DVec2::new(40.0, 0.0);
+        let mut d = draft(vec![mid, end]);
+        d.start = start;
+        let ann = build(4, 0, &cam, size, 2.0, Shape::Arrow, Ink::Red, &d, &doc, &mut cache).unwrap();
+        assert_eq!(ann.screen, vec![start, end]);
+        let v = analyze(&ann, &doc, &mut cache);
+        assert_eq!((v["shape"].as_str(), v["closed"].as_bool()), (Some("arrow"), Some(false)));
+        assert!(v["nearest_edge_at_tip"]["type"] == "line", "{v:#}");
     }
 }

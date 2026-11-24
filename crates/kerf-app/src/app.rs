@@ -25,8 +25,8 @@ const SHOW_COMMAND_BAR: bool = false;
 /// The Ortho lock button in the top bar. Hidden for now (Shift covers it);
 /// the lock itself still works if turned on.
 const SHOW_ORTHO_TOGGLE: bool = false;
-/// Pencil 32 + shapes 92 + swatches 96 + clear-finished 32 + eraser 32 + gaps.
-const ANNOTATION_BAR_WIDTH: f32 = 324.0;
+/// Pencil 32 + shapes 152 + swatches 96 + clear-finished 32 + eraser 32 + gaps.
+const ANNOTATION_BAR_WIDTH: f32 = 384.0;
 
 /// Toolbar buttons with a hold-for-more flyout.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -762,6 +762,8 @@ impl KerfApp {
                 actions.push(Box::new(|s| {
                     if s.drag.is_some() {
                         s.drag = None;
+                    } else if s.annot_stroke.is_some() {
+                        s.annot_stroke = None;
                     } else if s.annot_selected.is_some() {
                         s.annot_selected = None;
                     } else if !s.draft.is_empty() {
@@ -1495,22 +1497,39 @@ impl KerfApp {
 
         // --- annotate: drag draws with the shape and color picked in the top bar
         if self.tool == Tool::Annotate {
-            let (pressed, down, released, ppos) = ui.input(|inp| {
+            let (pressed, down, released, ppos, hpos, shift_held) = ui.input(|inp| {
                 (
                     inp.pointer.primary_pressed(),
                     inp.pointer.primary_down(),
                     inp.pointer.primary_released(),
                     inp.pointer.interact_pos(),
+                    inp.pointer.hover_pos(),
+                    inp.modifiers.shift,
                 )
             });
-            if pressed && hovered {
+            let two_click = matches!(self.annot_shape, Shape::Line | Shape::Arrow);
+            let mut finished = None;
+            // Line and arrow: click the start, click the end (Shift: 15° steps).
+            let open_line = self.annot_stroke.as_ref().is_some_and(|s| s.two_click && s.pane == i);
+            if open_line {
+                let st = self.annot_stroke.as_mut().unwrap();
+                if let Some(hp) = hpos.filter(|_| hovered) {
+                    let raw = local(hp);
+                    let end = if shift_held { annotate::snap_15(st.start, raw) } else { raw };
+                    st.pts = vec![st.start, end];
+                    st.moved = end.distance(st.start) > 4.0;
+                }
+                if pressed && hovered {
+                    finished = self.annot_stroke.take();
+                }
+                ui.ctx().request_repaint();
+            } else if pressed && hovered {
                 if let Some(pp) = ppos {
                     let p = local(pp);
-                    self.annot_stroke = Some(StrokeDraft { pane: i, start: p, pts: vec![p], moved: false });
+                    self.annot_stroke = Some(StrokeDraft { pane: i, start: p, pts: vec![p], moved: false, two_click });
                 }
             }
-            let mut finished = None;
-            if let Some(st) = self.annot_stroke.as_mut().filter(|s| s.pane == i) {
+            if let Some(st) = self.annot_stroke.as_mut().filter(|s| s.pane == i && !s.two_click) {
                 if down {
                     if let Some(pp) = ppos {
                         let p = local(pp);
@@ -1810,6 +1829,9 @@ impl KerfApp {
                     painter.add(egui::Shape::line(pts.clone(), stroke));
                 }
             }
+            if a.shape == Shape::Arrow {
+                arrowhead(&painter, pts[pts.len() - 2], pts[pts.len() - 1], ink);
+            }
             let tag = pts[0] + vec2(-9.0, -9.0);
             painter.circle_filled(tag, 8.0, ink);
             painter.text(tag, Align2::CENTER_CENTER, a.id.to_string(), FontId::new(10.0, theme::semibold()), Color32::WHITE);
@@ -1859,10 +1881,17 @@ impl KerfApp {
                 .map(|p| rect.min + vec2(p.x as f32, p.y as f32))
                 .collect();
             let stroke = Stroke::new(2.0, self.annot_ink.color());
-            if self.annot_shape == Shape::Free {
-                painter.add(egui::Shape::line(pts, stroke));
-            } else {
-                painter.add(egui::Shape::closed_line(pts, stroke));
+            match self.annot_shape {
+                Shape::Free | Shape::Line => {
+                    painter.add(egui::Shape::line(pts, stroke));
+                }
+                Shape::Arrow => {
+                    arrowhead(&painter, pts[0], pts[1], self.annot_ink.color());
+                    painter.add(egui::Shape::line(pts, stroke));
+                }
+                Shape::Circle | Shape::Rect => {
+                    painter.add(egui::Shape::closed_line(pts, stroke));
+                }
             }
         }
 
@@ -2264,11 +2293,17 @@ impl KerfApp {
         if IconButton::new(Icon::Pencil, "Annotate  N").strong(on).show(ui).clicked() {
             self.set_tool(if on { Tool::Select } else { Tool::Annotate });
         }
-        let shapes = [Shape::Free, Shape::Circle, Shape::Rect];
+        let shapes = [Shape::Free, Shape::Line, Shape::Arrow, Shape::Circle, Shape::Rect];
         let sel = shapes.iter().position(|s| *s == self.annot_shape).unwrap_or(0);
         if let Some(k) = widgets::segmented(
             ui,
-            &[SegItem::Icon(Icon::Squiggle, "Free draw"), SegItem::Icon(Icon::Circle, "Circle"), SegItem::Icon(Icon::Rectangle, "Rectangle")],
+            &[
+                SegItem::Icon(Icon::Squiggle, "Free draw"),
+                SegItem::Icon(Icon::MarkLine, "Line"),
+                SegItem::Icon(Icon::MarkArrow, "Arrow (points where you let go)"),
+                SegItem::Icon(Icon::Circle, "Circle"),
+                SegItem::Icon(Icon::Rectangle, "Rectangle"),
+            ],
             sel,
         ) {
             self.annot_shape = shapes[k];
@@ -2822,4 +2857,17 @@ fn claude_tag(painter: &egui::Painter, pane: Rect, at: Pos2, letter: &str, label
     }
     painter.circle_filled(badge, 9.0, ink);
     painter.text(badge, Align2::CENTER_CENTER, letter, FontId::new(10.0, theme::semibold()), Color32::WHITE);
+}
+
+/// A filled arrowhead at `tip`, pointing away from `from`.
+fn arrowhead(painter: &egui::Painter, from: Pos2, tip: Pos2, color: Color32) {
+    let d = tip - from;
+    if d.length() < 1.0 {
+        return;
+    }
+    let d = d.normalized();
+    let side = vec2(-d.y, d.x);
+    let (len, half) = (12.0, 5.5);
+    let back = tip - d * len;
+    painter.add(egui::Shape::convex_polygon(vec![tip + d * 1.5, back + side * half, back - side * half], color, Stroke::NONE));
 }
