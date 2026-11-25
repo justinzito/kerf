@@ -93,6 +93,8 @@ pub struct KerfApp {
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     revision: u64,
+    /// Curve crossings for the Int snap, worked out once per document change.
+    crossings: (u64, Vec<DVec3>),
     cache: TessCache,
     /// Tessellations of previewed solids (a fillet before it's applied).
     preview_cache: TessCache,
@@ -218,6 +220,7 @@ impl KerfApp {
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 1,
+            crossings: (0, Vec::new()),
             cache: TessCache::default(),
             preview_cache: TessCache::default(),
             edge_pick: None,
@@ -1260,9 +1263,11 @@ impl KerfApp {
                             self.grid.adaptive = true;
                         }
                     });
-                    widgets::chip(ui, "Int", false, false);
                     // Object snaps live here only; hold ⌥ while placing a point to skip them.
                     let tip = "Object snap. Hold ⌥ to ignore object snaps for a click";
+                    if widgets::chip_response(ui, "Int", self.snaps.int, true).on_hover_text("Where curves cross. Hold ⌥ to ignore object snaps for a click").clicked() {
+                        self.snaps.int = !self.snaps.int;
+                    }
                     if widgets::chip_response(ui, "Cen", self.snaps.cen, true).on_hover_text(tip).clicked() {
                         self.snaps.cen = !self.snaps.cen;
                     }
@@ -1466,7 +1471,20 @@ impl KerfApp {
                 // ⌥ held: ignore object snaps for this point (grid/ortho/Shift still apply).
                 let alt = ui.input(|inp| inp.modifiers.alt);
                 let snaps = Snaps { angle_lock: shift, osnap: self.snaps.osnap && !alt, ..self.snaps.clone() };
-                if let Some(s) = tools::snap(
+                if self.snaps.int && self.crossings.0 != self.revision {
+                    let curves: Vec<kerf_core::Curve> = self
+                        .doc
+                        .objects
+                        .iter()
+                        .filter_map(|o| match &o.kind {
+                            ObjectKind::Curve { curve } => Some(curve.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    self.crossings = (self.revision, kerf_core::curves::crossing_points(&curves));
+                }
+                let ints = std::mem::take(&mut self.crossings.1);
+                let snapped = tools::snap(
                     &cam,
                     size,
                     px,
@@ -1476,8 +1494,11 @@ impl KerfApp {
                     step,
                     self.draft.last_point(),
                     &extra,
+                    &ints,
                     DVec3::ZERO,
-                ) {
+                );
+                self.crossings.1 = ints;
+                if let Some(s) = snapped {
                     cursor_point = Some(s.point);
                     self.cursor = Some((i, s.point, s.kind));
                 }
@@ -3202,7 +3223,7 @@ impl KerfApp {
                 // Snap to other objects' points, not this curve's own old ones.
                 let mut others = self.doc.clone();
                 others.remove(id);
-                let snapped = tools::snap(cam, size, px, &others, &mut self.cache, &snaps, step, Some(start), &[], start);
+                let snapped = tools::snap(cam, size, px, &others, &mut self.cache, &snaps, step, Some(start), &[], &[], start);
                 if let Some(sn) = snapped {
                     if let Some(c) = kerf_core::curves::move_grip(original, index, sn.point) {
                         *to = sn.point;

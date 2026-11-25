@@ -145,11 +145,7 @@ pub fn segmented_sized(ui: &mut Ui, items: &[SegItem], selected: usize, height: 
     clicked
 }
 
-/// Status-bar snap chip. Returns true when clicked.
-pub fn chip(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> bool {
-    chip_response(ui, label, on, enabled).clicked()
-}
-
+/// Status-bar snap chip.
 pub fn chip_response(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> Response {
     let font = FontId::proportional(11.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::TEXT);

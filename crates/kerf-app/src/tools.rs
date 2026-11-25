@@ -759,6 +759,8 @@ pub enum SnapKind {
     End,
     Mid,
     Cen,
+    /// Where two curves cross.
+    Int,
     Grid,
 }
 
@@ -768,6 +770,7 @@ impl SnapKind {
             SnapKind::End => "End",
             SnapKind::Mid => "Mid",
             SnapKind::Cen => "Cen",
+            SnapKind::Int => "Int",
             SnapKind::Grid => "Grid",
         }
     }
@@ -780,6 +783,8 @@ pub struct Snaps {
     pub end: bool,
     pub mid: bool,
     pub cen: bool,
+    /// Curve crossings (the app passes them in, cached per document change).
+    pub int: bool,
     pub grid: bool,
     pub ortho: bool,
     /// Shift held: lock to 0/45/90° from the last point (set per event, not a setting).
@@ -788,7 +793,7 @@ pub struct Snaps {
 
 impl Default for Snaps {
     fn default() -> Self {
-        Self { osnap: true, end: true, mid: false, cen: true, grid: true, ortho: false, angle_lock: false }
+        Self { osnap: true, end: true, mid: false, cen: true, int: true, grid: true, ortho: false, angle_lock: false }
     }
 }
 
@@ -989,6 +994,7 @@ pub fn snap(
     grid_step: f64,
     last: Option<DVec3>,
     extra: &[DVec3],
+    ints: &[DVec3],
     plane_origin: DVec3,
 ) -> Option<SnapResult> {
     const RADIUS: f64 = 10.0;
@@ -1004,6 +1010,9 @@ pub fn snap(
         let mut cands = candidates(doc, cache, s);
         // Points of the curve being drawn snap too (to close a polyline).
         cands.extend(extra.iter().map(|p| (*p, SnapKind::End)));
+        if s.int {
+            cands.extend(ints.iter().map(|p| (*p, SnapKind::Int)));
+        }
         for (p, kind) in cands {
             if let Some(sp) = cam.project(p, size) {
                 let dist = sp.distance(px);

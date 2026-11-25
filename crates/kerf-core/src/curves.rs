@@ -380,6 +380,27 @@ fn bbox(pts: &[(f64, DVec3)]) -> (DVec3, DVec3) {
     pts.iter().fold((DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)), |(lo, hi), (_, p)| (lo.min(*p), hi.max(*p)))
 }
 
+/// Points where any two of these curves cross or touch (each pair once,
+/// close duplicates merged). For the Int snap.
+pub fn crossing_points(curves: &[Curve]) -> Vec<DVec3> {
+    let segs: Vec<Vec<Seg>> = curves.iter().map(segments).collect();
+    let mut out: Vec<DVec3> = Vec::new();
+    for i in 0..segs.len() {
+        for j in i + 1..segs.len() {
+            if segs[i].is_empty() || segs[j].is_empty() {
+                continue;
+            }
+            for t in intersections(&segs[i], &segs[j]) {
+                let p = eval_global(&segs[i], t);
+                if !out.iter().any(|q| q.distance(p) < 1e-6) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Global parameters on `a` where it meets `b`.
 pub fn intersections(a: &[Seg], b: &[Seg]) -> Vec<f64> {
     const NEAR: f64 = 0.05;
@@ -879,6 +900,20 @@ mod tests {
         assert!(modify_corner(&rect, v(4.0, 0.0), CornerOp::Fillet(r)).is_ok());
         assert!(modify_corner(&rect, v(4.0, 0.0), CornerOp::Fillet(r + 0.01)).is_err());
         assert!((corner_max(&rect, v(4.0, 0.0), true).unwrap() - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn crossing_points_of_a_rectangle_and_a_circle() {
+        // A 10x10 square and a circle of radius 5 at its corner: the circle
+        // crosses the two sides that meet there.
+        let sq = Curve::Polyline { points: vec![v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)], closed: true };
+        let c = Curve::Circle { center: v(10.0, 10.0), normal: DVec3::Z, radius: 5.0 };
+        let line = Curve::Line { a: v(-5.0, 2.0), b: v(20.0, 2.0) };
+        let pts = crossing_points(&[sq, c, line]);
+        let has = |p: DVec3| pts.iter().any(|q| q.distance(p) < 1e-6);
+        assert!(has(v(10.0, 5.0)) && has(v(5.0, 10.0)), "{pts:?}");
+        assert!(has(v(0.0, 2.0)) && has(v(10.0, 2.0)), "{pts:?}");
+        assert_eq!(pts.len(), 4, "{pts:?}");
     }
 
     #[test]
