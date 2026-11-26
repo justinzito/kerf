@@ -252,6 +252,13 @@ pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
                 boolean_raw(recipe)
             }
         }
+        SolidRecipe::Ellipsoid { center, axes } => {
+            anyhow::ensure!(axes.iter().all(|a| a.length() > 1e-9), "ellipsoid radii must be positive");
+            // A unit sphere mapped onto the three semi-axes.
+            let unit = build(&SolidRecipe::Sphere { center: DVec3::ZERO, radius: 1.0 })?;
+            let rows = [0, 1, 2].map(|r| [axes[0][r], axes[1][r], axes[2][r], center[r]]);
+            unit.try_general_transform(rows).ok_or_else(|| anyhow!("couldn't build that ellipsoid"))
+        }
         SolidRecipe::Fillet { base, edges, radius } => {
             anyhow::ensure!(*radius > 0.0, "fillet radius must be positive");
             let shape = build(base)?;

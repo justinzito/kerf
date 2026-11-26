@@ -18,6 +18,7 @@ pub enum Prim {
     Cone,
     TruncatedCone,
     Torus,
+    Ellipsoid,
 }
 
 /// What the next click sets.
@@ -32,7 +33,7 @@ pub enum Stage {
 }
 
 impl Prim {
-    pub const ALL: [Prim; 6] = [Prim::Box, Prim::Cylinder, Prim::Sphere, Prim::Cone, Prim::TruncatedCone, Prim::Torus];
+    pub const ALL: [Prim; 7] = [Prim::Box, Prim::Cylinder, Prim::Sphere, Prim::Ellipsoid, Prim::Cone, Prim::TruncatedCone, Prim::Torus];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -42,6 +43,7 @@ impl Prim {
             Prim::Cone => "Cone",
             Prim::TruncatedCone => "Truncated cone",
             Prim::Torus => "Torus",
+            Prim::Ellipsoid => "Ellipsoid",
         }
     }
 
@@ -53,6 +55,7 @@ impl Prim {
             Prim::Cone => Icon::PrimCone,
             Prim::TruncatedCone => Icon::PrimTruncatedCone,
             Prim::Torus => Icon::PrimTorus,
+            Prim::Ellipsoid => Icon::PrimEllipsoid,
         }
     }
 
@@ -60,6 +63,7 @@ impl Prim {
         let n = d.points.len();
         match self {
             Prim::Sphere | Prim::Torus => Stage::Point,
+            Prim::Ellipsoid if n >= 3 => Stage::Height,
             Prim::Box | Prim::Cylinder | Prim::Cone if n >= 2 => Stage::Height,
             Prim::TruncatedCone if n >= 2 && d.height_locked.is_some() => Stage::TopRadius,
             Prim::TruncatedCone if n >= 2 => Stage::Height,
@@ -70,6 +74,11 @@ impl Prim {
     pub fn prompt(self, d: &Draft) -> &'static str {
         let n = d.points.len();
         match (self, self.stage(d)) {
+            (Prim::Ellipsoid, Stage::Height) => "Move to set the third radius (out of the plane), or type it, then click",
+            (Prim::Ellipsoid, _) => {
+                ["Pick center", "Pick the first radius (its direction too), or type it", "Pick the second radius, square to the first, or type it"]
+                    [n.min(2)]
+            }
             (_, Stage::Height) => "Move to set the height (or type it), click to place",
             (_, Stage::TopRadius) => "Pick the top radius",
             (Prim::Box, _) => ["Pick first corner", "Pick opposite corner, or type width,height"][n.min(1)],
@@ -122,6 +131,21 @@ impl Prim {
             Prim::Sphere => {
                 let r = cursor.or_else(|| p.get(1).copied()).map(|q| (q - p[0]).length())?;
                 (r > 1e-9).then_some(SolidRecipe::Sphere { center: *p.first()?, radius: r })
+            }
+            Prim::Ellipsoid => {
+                let c = *p.first()?;
+                let ua = flat(*p.get(1)? - c, n);
+                let a = ua.length();
+                if a < 1e-9 {
+                    return None;
+                }
+                let u = ua / a;
+                let v = n.cross(u);
+                let q = p.get(2).copied().or(cursor)?;
+                let b = flat(q - c, n).dot(v).abs();
+                // Until the third radius is pulled, show it as round as the second.
+                let cz = if p.len() >= 3 { h.abs() } else { b };
+                (b > 1e-9 && cz > 1e-9).then_some(SolidRecipe::Ellipsoid { center: c, axes: [u * a, v * b, n * cz] })
             }
             Prim::Torus => {
                 let major = radius(*p.first()?, *p.get(1)?);
@@ -228,6 +252,12 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
                 out.push(vec![*base + d * *base_radius, top + d * *top_radius]);
             }
         }
+        SolidRecipe::Ellipsoid { center, axes } => {
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                let n = axes[i].cross(axes[j]);
+                out.push(kerf_core::geom::ellipse(*center, n, axes[i], axes[j].length()).sample(0.02));
+            }
+        }
         SolidRecipe::Boolean { target, .. } => out.extend(wire(target)),
         SolidRecipe::Fillet { base, .. } | SolidRecipe::Chamfer { base, .. } => out.extend(wire(base)),
         // Primitives never produce a revolve; drawn as its profile for completeness.
@@ -250,6 +280,13 @@ pub fn preview(prim: Prim, d: &Draft, view: ViewKind, cursor: Option<DVec3>) -> 
     let n = view.plane_normal().abs();
     let p = &d.points;
     let stage = prim.stage(d);
+    // Ellipsoid's second radius: the cursor is that radius, live (as a
+    // placed point it would jump ahead to the third-radius step).
+    if prim == Prim::Ellipsoid && stage == Stage::Point && p.len() == 2 {
+        if let Some(r) = prim.recipe(d, view, cursor) {
+            return wire(&r);
+        }
+    }
     // Fill in the point the cursor is about to place.
     let mut probe = d.clone();
     if stage == Stage::Point {
@@ -260,6 +297,7 @@ pub fn preview(prim: Prim, d: &Draft, view: ViewKind, cursor: Option<DVec3>) -> 
     let solid_ready = match prim {
         Prim::Sphere => probe.points.len() >= 2,
         Prim::Torus => probe.points.len() >= 3,
+        Prim::Ellipsoid => probe.points.len() >= 3,
         _ => stage != Stage::Point,
     };
     if solid_ready {
@@ -284,6 +322,18 @@ mod tests {
 
     fn v(x: f64, y: f64) -> DVec3 {
         DVec3::new(x, y, 0.0)
+    }
+
+    #[test]
+    fn ellipsoid_previews_while_picking_the_second_radius() {
+        let mut d = Draft::default();
+        Prim::Ellipsoid.click(&mut d, v(0.0, 0.0), ViewKind::Top);
+        Prim::Ellipsoid.click(&mut d, v(10.0, 0.0), ViewKind::Top);
+        // Cursor 4 off the first axis: a 10 x 4 x 4 preview, three ellipses.
+        let wires = preview(Prim::Ellipsoid, &d, ViewKind::Top, Some(v(3.0, 4.0)));
+        assert_eq!(wires.len(), 3);
+        let max_y = wires.iter().flatten().map(|p| p.y).fold(f64::MIN, f64::max);
+        assert!((max_y - 4.0).abs() < 1e-3, "{max_y}");
     }
 
     #[test]

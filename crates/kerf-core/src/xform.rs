@@ -123,6 +123,9 @@ impl SolidRecipe {
                 tools: tools.iter().map(|t| t.transformed(x)).collect(),
                 piece: piece.map(|p| x.point(p)),
             },
+            SolidRecipe::Ellipsoid { center, axes } => {
+                SolidRecipe::Ellipsoid { center: x.point(*center), axes: axes.map(|a| x.vector(a)) }
+            }
             SolidRecipe::Fillet { base, edges, radius } => SolidRecipe::Fillet {
                 base: Box::new(base.transformed(x)),
                 edges: edges.iter().map(|p| x.point(*p)).collect(),

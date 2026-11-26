@@ -31,6 +31,10 @@ pub enum Tool {
     Boolean(BoolOp),
     /// Scale the selection from a base point (Rhino-style).
     Scale,
+    /// Regular polygon: center, then a corner (↑/↓ sides, Tab size mode).
+    Polygon,
+    /// Ellipse: center, end of the first axis, then the second radius.
+    Ellipse,
     /// Round a curve's corner (hover a corner, click).
     Fillet,
     /// Cut a curve's corner back.
@@ -38,7 +42,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 16] = [
+    pub const ALL: [Tool; 18] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -55,6 +59,8 @@ impl Tool {
         Tool::Fillet,
         Tool::Chamfer,
         Tool::Scale,
+        Tool::Polygon,
+        Tool::Ellipse,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -79,6 +85,8 @@ impl Tool {
             Tool::Boolean(op) => op.name(),
             Tool::Fillet => "Fillet",
             Tool::Scale => "Scale",
+            Tool::Polygon => "Polygon",
+            Tool::Ellipse => "Ellipse",
             Tool::Chamfer => "Chamfer",
         }
     }
@@ -98,6 +106,8 @@ impl Tool {
             Tool::Revolve => Icon::Revolve,
             Tool::Mirror => Icon::Mirror,
             Tool::Scale => Icon::Scale,
+            Tool::Polygon => Icon::Polygon,
+            Tool::Ellipse => Icon::Ellipse,
             Tool::Boolean(op) => bool_icon(op),
             Tool::Fillet => Icon::Fillet,
             Tool::Chamfer => Icon::Chamfer,
@@ -120,7 +130,7 @@ impl Tool {
             Tool::Mirror => 'M',
             Tool::Boolean(_) => 'U',
             Tool::Scale => 'S',
-            Tool::Fillet | Tool::Chamfer => return None,
+            Tool::Fillet | Tool::Chamfer | Tool::Polygon | Tool::Ellipse => return None,
         })
     }
 }
@@ -178,6 +188,9 @@ pub struct Draft {
     pub angle: f64,
     /// Scale tool: the live factor (from the cursor or typed).
     pub factor: f64,
+    /// Polygon: number of sides and what the size means (set by the app).
+    pub sides: usize,
+    pub poly_size: Option<kerf_core::geom::PolySize>,
     /// Revolve: the curves being revolved and their shapes (for the preview).
     pub targets: Vec<ObjectId>,
     pub profiles: Vec<Curve>,
@@ -286,6 +299,8 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             _ => "Pick next point or type a length (Shift locks 45°), click the start to close, Enter to finish",
         },
         Tool::Circle => ["Pick center", "Pick radius, or type it"][n.min(1)],
+        Tool::Polygon => ["Pick center", "Pick a corner, or type the size. ↑/↓ change the sides, Tab what the size means"][n.min(1)],
+        Tool::Ellipse => ["Pick center", "Pick the end of the first axis, or type its radius", "Pick the second radius, or type it"][n.min(2)],
         Tool::Rectangle => ["Pick first corner", "Pick opposite corner, or type width,height and click"][n.min(1)],
         Tool::Curve => match d.nodes.len() {
             0 => "Click for a corner point, drag for a smooth point",
@@ -396,6 +411,33 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
                 return Step::Continue;
             }
             d.points.push(p);
+        }
+        Tool::Polygon => {
+            d.points.push(p);
+            if d.points.len() == 2 {
+                return match polygon(d, d.points[0], p, plane) {
+                    Some(c) => Step::Done(Command::AddCurve(c)),
+                    None => {
+                        d.points.pop();
+                        Step::Invalid("The polygon needs a size".into())
+                    }
+                };
+            }
+        }
+        Tool::Ellipse => {
+            if d.points.len() == 1 && p.distance(d.points[0]) < 1e-9 {
+                return Step::Invalid("Pick a point away from the center".into());
+            }
+            d.points.push(p);
+            if d.points.len() == 3 {
+                return match ellipse_of(d.points[0], d.points[1], p, plane) {
+                    Some(c) => Step::Done(Command::AddCurve(c)),
+                    None => {
+                        d.points.pop();
+                        Step::Invalid("The second radius can't be zero".into())
+                    }
+                };
+            }
         }
         Tool::Circle => {
             d.points.push(p);
@@ -544,6 +586,32 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
             Ok(c + typed_direction(d, c, cursor, view) * r)
         }
         Tool::Primitive(Prim::Box) if d.points.len() == 1 => typed_point(Tool::Rectangle, d, text, cursor, view),
+        Tool::Ellipse if d.points.len() == 1 => typed_point(Tool::Circle, d, text, cursor, view),
+        Tool::Primitive(Prim::Ellipsoid) | Tool::Ellipse if d.points.len() == 2 => {
+            // Second radius: square to the first axis, on the cursor's side.
+            let b: f64 = t.parse().map_err(|_| format!("`{t}` isn't a radius"))?;
+            if b <= 0.0 {
+                return Err("Radius must be positive".into());
+            }
+            let (c, n) = (d.points[0], view.plane_normal().abs());
+            let u = (d.points[1] - c).normalize_or_zero();
+            let v = n.cross(u);
+            let side = cursor.map_or(1.0, |q| if (q - c).dot(v) < 0.0 { -1.0 } else { 1.0 });
+            Ok(c + v * b * side)
+        }
+        Tool::Polygon if d.points.len() == 1 => {
+            // The cursor point that gives this size in the current mode.
+            let s: f64 = t.parse().map_err(|_| format!("`{t}` isn't a size"))?;
+            if s <= 0.0 {
+                return Err("Size must be positive".into());
+            }
+            let mode = d.poly_size.unwrap_or(kerf_core::geom::PolySize::Corner);
+            let sides = d.sides.max(3);
+            let r = mode.circumradius(sides, s);
+            let dist = if mode == kerf_core::geom::PolySize::Flats { r * (std::f64::consts::PI / sides as f64).cos() } else { r };
+            let c = d.points[0];
+            Ok(c + typed_direction(d, c, cursor, view) * dist)
+        }
         Tool::Primitive(p) if d.points.len() == 1 && p != Prim::Box => typed_point(Tool::Circle, d, text, cursor, view),
         Tool::Rectangle if d.points.len() == 1 => {
             let wh: Vec<f64> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
@@ -556,6 +624,39 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
         }
         _ => Err(format!("`{t}` doesn't fit this step")),
     }
+}
+
+/// The polygon with its center at `c` and the cursor at `q`: the cursor
+/// sits on a corner (corner and side modes) or the middle of a side
+/// (across-flats mode), which also sets the turn.
+pub fn polygon(d: &Draft, c: DVec3, q: DVec3, plane: ViewKind) -> Option<Curve> {
+    use kerf_core::geom::PolySize;
+    let n = plane.plane_normal().abs();
+    let dir = (q - c) - n * (q - c).dot(n);
+    let dist = dir.length();
+    if dist < 1e-9 {
+        return None;
+    }
+    let sides = d.sides.max(3);
+    let half = std::f64::consts::PI / sides as f64;
+    let (r, first) = match d.poly_size.unwrap_or(PolySize::Corner) {
+        PolySize::Flats => (dist / half.cos(), kerf_core::xform::Xform::rotation(DVec3::ZERO, n, half).vector(dir)),
+        _ => (dist, dir),
+    };
+    Some(kerf_core::geom::regular_polygon(c, n, first, sides, r))
+}
+
+/// The ellipse with center `c`, first axis ending at `a`, and the second
+/// radius from `q`'s distance off that axis.
+pub fn ellipse_of(c: DVec3, a: DVec3, q: DVec3, plane: ViewKind) -> Option<Curve> {
+    let n = plane.plane_normal().abs();
+    let u = (a - c) - n * (a - c).dot(n);
+    if u.length() < 1e-9 {
+        return None;
+    }
+    let v = n.cross(u.normalize());
+    let b = (q - c).dot(v).abs();
+    (b > 1e-9).then(|| kerf_core::geom::ellipse(c, n, u, b))
 }
 
 /// A typed number while drawing: radius for circles, distance for extrude.
@@ -792,6 +893,24 @@ pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> 
                 out.push(ci.sample(0.01));
             }
             out.push(vec![pts[0], c]);
+        }
+        Tool::Polygon if pts.len() == 1 => {
+            if let Some(pg) = polygon(d, pts[0], c, plane) {
+                out.push(pg.sample(0.0));
+            }
+            out.push(vec![pts[0], c]);
+        }
+        Tool::Ellipse if pts.len() == 1 => {
+            if let Some(ci) = circle(pts[0], pts[0].distance(c), plane) {
+                out.push(ci.sample(0.01));
+            }
+            out.push(vec![pts[0], c]);
+        }
+        Tool::Ellipse if pts.len() == 2 => {
+            if let Some(e) = ellipse_of(pts[0], pts[1], c, plane) {
+                out.push(e.sample(0.01));
+            }
+            out.push(vec![pts[0], pts[1]]);
         }
         _ => {}
     }
@@ -1426,6 +1545,29 @@ mod pen_tests {
             panic!()
         };
         assert!(center == v(0.0, 0.0) && (factor - 1.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn polygon_modes_and_ellipse_clicks() {
+        use kerf_core::geom::PolySize;
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        // Across flats: the cursor sits on a side's middle, 5 from the center,
+        // so opposite sides are 10 apart.
+        let d = Draft { sides: 6, poly_size: Some(PolySize::Flats), ..Draft::default() };
+        let Some(Curve::Polyline { points, .. }) = polygon(&d, v(0.0, 0.0), v(5.0, 0.0), ViewKind::Top) else { panic!() };
+        let xs = points.iter().map(|p| p.x).fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        assert!((xs.1 - 5.0).abs() < 1e-9 && (xs.0 + 5.0).abs() < 1e-9, "{xs:?}");
+        // Corner mode: the cursor is a corner.
+        let d = Draft { sides: 5, poly_size: Some(PolySize::Corner), ..Draft::default() };
+        let Some(Curve::Polyline { points, .. }) = polygon(&d, v(0.0, 0.0), v(0.0, 7.0), ViewKind::Top) else { panic!() };
+        assert!(points.len() == 5 && points[0].distance(v(0.0, 7.0)) < 1e-9);
+        // Ellipse: center, axis end, second radius.
+        let mut d = Draft::default();
+        assert!(matches!(add_point(Tool::Ellipse, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9), Step::Continue));
+        assert!(matches!(add_point(Tool::Ellipse, &mut d, v(10.0, 0.0), ViewKind::Top, 1e-9), Step::Continue));
+        let Step::Done(Command::AddCurve(e)) = add_point(Tool::Ellipse, &mut d, v(3.0, 4.0), ViewKind::Top, 1e-9) else { panic!() };
+        let ys = e.sample(0.01).iter().map(|p| p.y).fold(f64::MIN, f64::max);
+        assert!((ys - 4.0).abs() < 1e-3, "second radius 4, got {ys}");
     }
 
     #[test]

@@ -816,6 +816,20 @@ impl Shape {
         out
     }
 
+    /// Kerf: apply a general affine map (rows of [m | t], so non-uniform
+    /// scaling works, e.g. a sphere into an ellipsoid). None if OCC fails.
+    pub fn try_general_transform(&self, rows: [[f64; 4]; 3]) -> Option<Self> {
+        let mut g = ffi::gp::new_gp_GTrsf();
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                g.pin_mut().SetValue(r as i32 + 1, c as i32 + 1, *v);
+            }
+        }
+        let mut t = ffi::b_rep_builder_api::BRepBuilderAPI_GTransform_new(&self.inner, &g, true);
+        t.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
+        t.IsDone().then(|| Self::from_shape(t.pin_mut().Shape()))
+    }
+
     /// Kerf: enclosed volume (0 or less for a broken or open shape).
     pub fn volume(&self) -> f64 {
         let mut props = ffi::g_prop::GProps_new();

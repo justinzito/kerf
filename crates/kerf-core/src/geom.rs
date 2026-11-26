@@ -208,6 +208,77 @@ pub fn arc_frame(a: DVec3, b: DVec3, c: DVec3) -> Option<ArcFrame> {
 }
 
 /// Orthonormal basis perpendicular to `n`.
+/// What a regular polygon's size means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolySize {
+    /// Center to a corner.
+    Corner,
+    /// Across flats: side to opposite side (hex stock, wrench sizes).
+    Flats,
+    /// Length of one side.
+    Side,
+}
+
+impl PolySize {
+    /// Center-to-corner radius for this size.
+    pub fn circumradius(self, sides: usize, size: f64) -> f64 {
+        let half = std::f64::consts::PI / sides as f64;
+        match self {
+            PolySize::Corner => size,
+            PolySize::Flats => size / 2.0 / half.cos(),
+            PolySize::Side => size / (2.0 * half.sin()),
+        }
+    }
+
+    /// The size shown for a center-to-corner radius.
+    pub fn from_circumradius(self, sides: usize, r: f64) -> f64 {
+        let half = std::f64::consts::PI / sides as f64;
+        match self {
+            PolySize::Corner => r,
+            PolySize::Flats => 2.0 * r * half.cos(),
+            PolySize::Side => 2.0 * r * half.sin(),
+        }
+    }
+}
+
+/// A closed regular polygon: `first` points from the center to the first
+/// corner (its length is ignored), `r` is center to corner.
+pub fn regular_polygon(center: DVec3, normal: DVec3, first: DVec3, sides: usize, r: f64) -> Curve {
+    let n = normal.normalize();
+    let u = (first - n * first.dot(n)).normalize();
+    let v = n.cross(u);
+    let points = (0..sides)
+        .map(|k| {
+            let a = k as f64 / sides as f64 * std::f64::consts::TAU;
+            center + (u * a.cos() + v * a.sin()) * r
+        })
+        .collect();
+    Curve::Polyline { points, closed: true }
+}
+
+/// An ellipse as a closed Bezier: `axis` is the first semi-axis (direction
+/// and length), `b` the second. Eight cubic pieces (an affine image of a
+/// circle's), within about a millionth of the radius of the true ellipse.
+pub fn ellipse(center: DVec3, normal: DVec3, axis: DVec3, b: f64) -> Curve {
+    let n = normal.normalize();
+    let u = axis - n * axis.dot(n);
+    let a = u.length();
+    let (u, v) = (u / a, n.cross(u / a));
+    const K: usize = 8;
+    let step = std::f64::consts::TAU / K as f64;
+    let h = 4.0 / 3.0 * (step / 4.0).tan();
+    let at = |t: f64| center + u * (a * t.cos()) + v * (b * t.sin());
+    let tangent = |t: f64| u * (-a * t.sin()) + v * (b * t.cos());
+    let nodes = (0..K)
+        .map(|k| {
+            let t = k as f64 * step;
+            let p = at(t);
+            BezierNode { p, h_in: p - tangent(t) * h, h_out: p + tangent(t) * h }
+        })
+        .collect();
+    Curve::Bezier { nodes, closed: true }
+}
+
 pub fn basis(n: DVec3) -> (DVec3, DVec3) {
     let n = n.normalize();
     let helper = if n.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };

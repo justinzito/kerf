@@ -32,6 +32,9 @@
 //! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
+//! polygon 0,0 6 10 [flats|side]   (center, sides, size: corner radius by default)
+//! ellipse 0,0 10 5 [30]  (center, two radii, optional rotation in degrees; Top plane)
+//! ellipsoid 0,0,5 10 6 4 (center, radii along x, y, z)
 //! box 0,0 10,5 3        (corners on the Top plane, then height)
 //! cylinder 0,0 4 10     (center, radius, height)
 //! sphere 0,0,5 5        (center, radius)
@@ -94,7 +97,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -207,6 +210,42 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 }
             };
             Command::Boolean { op, targets, tools }
+        }
+        "polygon" => {
+            ensure!(args.len() >= 3, "polygon needs a center, sides and a size: polygon x,y 6 10 [flats|side]");
+            let center = parse_point(args[0])?;
+            let sides: usize = args[1].parse().context("sides must be a whole number")?;
+            ensure!((3..=200).contains(&sides), "a polygon needs 3 to 200 sides");
+            let size: f64 = args[2].parse().context("size must be a number")?;
+            ensure!(size > 0.0, "size must be positive");
+            let mode = match args.get(3).map(|a| a.to_ascii_lowercase()) {
+                Some(m) if m.starts_with("flat") || m == "af" => crate::geom::PolySize::Flats,
+                Some(m) if m.starts_with("side") => crate::geom::PolySize::Side,
+                _ => crate::geom::PolySize::Corner,
+            };
+            // A flat side along the bottom.
+            let a0 = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI / sides as f64;
+            let first = DVec3::new(a0.cos(), a0.sin(), 0.0);
+            let r = mode.circumradius(sides, size);
+            Command::AddCurve(crate::geom::regular_polygon(center, DVec3::Z, first, sides, r))
+        }
+        "ellipse" => {
+            ensure!(args.len() >= 3, "ellipse needs a center and two radii: ellipse x,y 10 5 [angle]");
+            let center = parse_point(args[0])?;
+            let (a, b): (f64, f64) = (args[1].parse().context("radius must be a number")?, args[2].parse().context("radius must be a number")?);
+            ensure!(a > 0.0 && b > 0.0, "radii must be positive");
+            let ang = match args.get(3) {
+                Some(t) => crate::xform::parse_angle(t)?,
+                None => 0.0,
+            };
+            Command::AddCurve(crate::geom::ellipse(center, DVec3::Z, DVec3::new(ang.cos(), ang.sin(), 0.0) * a, b))
+        }
+        "ellipsoid" => {
+            ensure!(args.len() == 4, "ellipsoid needs a center and three radii: ellipsoid x,y[,z] 10 6 4");
+            let center = parse_point(args[0])?;
+            let r: Vec<f64> = args[1..].iter().map(|a| a.parse::<f64>().context("radius must be a number")).collect::<anyhow::Result<_>>()?;
+            ensure!(r.iter().all(|v| *v > 0.0), "radii must be positive");
+            Command::AddSolid(SolidRecipe::Ellipsoid { center, axes: [DVec3::X * r[0], DVec3::Y * r[1], DVec3::Z * r[2]] })
         }
         "scale" => {
             ensure!(args.len() >= 3, "scale needs objects, a base point and a factor: scale <id> ... x,y 1.5");
@@ -407,6 +446,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Cone { top_radius, .. } if *top_radius > 0.0 => "Truncated cone",
                 SolidRecipe::Cone { .. } => "Cone",
                 SolidRecipe::Torus { .. } => "Torus",
+                SolidRecipe::Ellipsoid { .. } => "Ellipsoid",
                 SolidRecipe::Revolve { .. } => "Revolve",
                 SolidRecipe::Boolean { operation: BoolOp::Union, .. } => "Union",
                 SolidRecipe::Boolean { operation: BoolOp::Intersect, .. } => "Intersection",
@@ -1078,6 +1118,34 @@ mod tests {
         let ObjectKind::Solid { recipe: SolidRecipe::Fillet { radius, .. } } = &d.get(3).unwrap().kind else { panic!() };
         assert!((radius - 2.0).abs() < 1e-9);
         assert!(run(&mut d, "scale 1 0,0 0").is_err());
+    }
+
+    #[test]
+    fn polygon_ellipse_and_ellipsoid() {
+        use crate::geom::PolySize;
+        let mut d = Document::new();
+        // Hex across flats 10: opposite sides 10 apart, flat at the bottom.
+        run(&mut d, "polygon 0,0 6 10 flats").unwrap();
+        let Curve::Polyline { points, closed: true } = curve_of(&d, 1).unwrap().clone() else { panic!() };
+        assert_eq!(points.len(), 6);
+        let (lo, hi) = points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        assert!((hi - lo - 10.0).abs() < 1e-9, "{lo} {hi}");
+        assert!((PolySize::Side.from_circumradius(6, 5.0) - 5.0).abs() < 1e-12, "a hexagon's side equals its radius");
+        // Ellipse: radii 10 and 4, the curve passes through (±10,0) and (0,±4).
+        run(&mut d, "ellipse 0,0 10 4").unwrap();
+        let e = curve_of(&d, 2).unwrap().clone();
+        let pts = e.sample(0.001);
+        let worst = pts.iter().map(|p| ((p.x / 10.0).powi(2) + (p.y / 4.0).powi(2) - 1.0).abs()).fold(0.0, f64::max);
+        assert!(worst < 1e-5, "off the true ellipse by {worst}");
+        assert!(e.is_closed());
+        // Extrudes like any closed curve.
+        assert!(run(&mut d, "extrude 2 3").is_ok());
+        // Ellipsoid with radii 10, 6, 4.
+        run(&mut d, "ellipsoid 0,0,5 10 6 4").unwrap();
+        let ObjectKind::Solid { recipe } = &d.get(d.last_id().unwrap()).unwrap().kind else { panic!() };
+        let t = crate::kernel::tessellate_recipe(recipe).unwrap();
+        let ok = (t.max[0] - 10.0).abs() < 0.05 && (t.max[1] - 6.0).abs() < 0.05 && (t.max[2] - 9.0).abs() < 0.05 && (t.min[2] - 1.0).abs() < 0.05;
+        assert!(ok, "{:?} {:?}", t.min, t.max);
     }
 
     #[test]

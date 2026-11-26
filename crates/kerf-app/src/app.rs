@@ -19,9 +19,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-/// The ⌘K command box is hidden for now; the annotation tools sit in its
-/// spot. Flip this to bring it back (text commands still work in the CLI).
-const SHOW_COMMAND_BAR: bool = false;
+/// The ⌘K command box in the middle of the top bar (click or ⌘K to type a
+/// text command). Typed numbers go to the tools' size/length readouts, not here.
+const SHOW_COMMAND_BAR: bool = true;
 /// The Ortho lock button in the top bar. Hidden for now (Shift covers it);
 /// the lock itself still works if turned on.
 const SHOW_ORTHO_TOGGLE: bool = false;
@@ -33,6 +33,32 @@ const TOP_BAR_HEIGHT: f32 = 44.0;
 enum Group {
     Prim,
     Bool,
+    /// Rectangle / Polygon.
+    Rect,
+    /// Circle / Ellipse.
+    Round,
+    /// Fillet / Chamfer.
+    Edge,
+}
+
+impl Group {
+    /// The tools in a simple tool group (not primitives or booleans).
+    fn tools(self) -> &'static [Tool] {
+        match self {
+            Group::Rect => &[Tool::Rectangle, Tool::Polygon],
+            Group::Round => &[Tool::Circle, Tool::Ellipse],
+            Group::Edge => &[Tool::Fillet, Tool::Chamfer],
+            Group::Prim | Group::Bool => &[],
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Group::Rect => 0,
+            Group::Round => 1,
+            _ => 2,
+        }
+    }
 }
 
 /// One undo step: the document as it was, or the annotations as they were.
@@ -137,6 +163,8 @@ pub struct KerfApp {
     tool: Tool,
     /// The primitive the toolbar button makes (its flyout changes it).
     prim: Prim,
+    /// The tool each two-tool toolbar button shows (Rect, Round, Edge groups).
+    group_pick: [Tool; 3],
     /// The boolean the toolbar's boolean button runs (its flyout picks another).
     bool_op: BoolOp,
     /// Which toolbar flyout `prim_menu` is showing.
@@ -153,6 +181,8 @@ pub struct KerfApp {
 
     command_text: String,
     focus_command: bool,
+    /// Highlighted suggestion in the command box (↑/↓).
+    suggest_index: usize,
     message: Option<Message>,
     fit_pending: bool,
     frames: u64,
@@ -164,6 +194,9 @@ pub struct KerfApp {
     /// Last fillet radius and chamfer distance (typing a number changes them).
     fillet_size: f64,
     chamfer_size: f64,
+    /// Polygon tool: sides and what the size means, kept between uses.
+    poly_sides: usize,
+    poly_size: kerf_core::geom::PolySize,
     /// The size is being typed (or was backspaced away): show what's typed,
     /// "-" when empty, instead of the remembered size.
     corner_editing: bool,
@@ -252,6 +285,7 @@ impl KerfApp {
             frame_keys: [0; 4],
             tool: Tool::Select,
             prim: Prim::Box,
+            group_pick: [Tool::Rectangle, Tool::Circle, Tool::Fillet],
             bool_op: BoolOp::Union,
             menu_group: Group::Prim,
             prim_menu: None,
@@ -262,6 +296,7 @@ impl KerfApp {
             cursor: None,
             command_text: String::new(),
             focus_command: false,
+            suggest_index: 0,
             message: None,
             fit_pending: false,
             frames: 0,
@@ -269,6 +304,8 @@ impl KerfApp {
             corner_preview: None,
             fillet_size: 1.0,
             chamfer_size: 1.0,
+            poly_sides: 6,
+            poly_size: kerf_core::geom::PolySize::Corner,
             corner_editing: false,
             corner_drag: None,
             corner_pinned: None,
@@ -562,6 +599,11 @@ impl KerfApp {
             self.annot_version += 1;
         }
         // The pen always comes with its palette (N or the pencil).
+        for g in [Group::Rect, Group::Round, Group::Edge] {
+            if g.tools().contains(&tool) {
+                self.group_pick[g.index()] = tool;
+            }
+        }
         self.corner_editing = false;
         self.corner_pinned = None;
         self.edge_pick = None;
@@ -644,6 +686,7 @@ impl KerfApp {
             Tool::Primitive(_) => !self.draft.points.is_empty(),
             Tool::Rotate | Tool::Revolve => self.draft.points.len() == 2,
             Tool::Scale => !self.draft.points.is_empty(),
+            Tool::Polygon | Tool::Ellipse => !self.draft.points.is_empty(),
             Tool::Fillet | Tool::Chamfer => true,
             _ => false,
         }
@@ -654,7 +697,7 @@ impl KerfApp {
     /// a click places it. Enter doesn't.
     fn typed_target(&self) -> Option<DVec3> {
         if self.typed.trim().is_empty()
-            || !matches!(self.tool, Tool::Polyline | Tool::Curve | Tool::Rectangle | Tool::Circle | Tool::Primitive(_))
+            || !matches!(self.tool, Tool::Polyline | Tool::Curve | Tool::Rectangle | Tool::Circle | Tool::Primitive(_) | Tool::Polygon | Tool::Ellipse)
         {
             return None;
         }
@@ -685,7 +728,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale);
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Polygon | Tool::Ellipse | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale);
                 if let (true, Some(outcome)) = (one_shot, outcome) {
                     match outcome {
                         Outcome::Created(id) => self.selection = [id].into(),
@@ -723,10 +766,13 @@ impl KerfApp {
                 return;
             }
         }
-        let tool = Tool::ALL
-            .into_iter()
-            .find(|tl| tl.name().eq_ignore_ascii_case(&lower) || (lower == "rect" && *tl == Tool::Rectangle));
-        if let Some(tool) = tool {
+        // A bare word that names a tool starts it (sphere, revolve, union...).
+        if let Some(tool) = command_entries().iter().find(|e| e.word == lower).and_then(|e| e.tool) {
+            match tool {
+                Tool::Primitive(p) => self.prim = p,
+                Tool::Boolean(op) => self.bool_op = op,
+                _ => {}
+            }
             self.set_tool(tool);
             return;
         }
@@ -953,6 +999,24 @@ impl KerfApp {
             if has_typed || angle_input {
                 return;
             }
+            if self.tool == Tool::Polygon {
+                if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    actions.push(Box::new(|s| s.poly_sides = (s.poly_sides + 1).min(64)));
+                }
+                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    actions.push(Box::new(|s| s.poly_sides = s.poly_sides.saturating_sub(1).max(3)));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Tab) {
+                    actions.push(Box::new(|s| {
+                        use kerf_core::geom::PolySize;
+                        s.poly_size = match s.poly_size {
+                            PolySize::Corner => PolySize::Flats,
+                            PolySize::Flats => PolySize::Side,
+                            PolySize::Side => PolySize::Corner,
+                        };
+                    }));
+                }
+            }
             if self.tool == Tool::Mirror && i.consume_key(Modifiers::NONE, Key::Tab) {
                 actions.push(Box::new(|s| s.draft.mirror_delete = !s.draft.mirror_delete));
             }
@@ -974,18 +1038,6 @@ impl KerfApp {
                 if let Some(key) = key {
                     if i.consume_key(Modifiers::NONE, key) {
                         actions.push(Box::new(move |s| s.set_tool(tool)));
-                    }
-                }
-            }
-            // Typing a number or coordinate starts the command box with it.
-            for e in i.events.iter().filter(|_| SHOW_COMMAND_BAR) {
-                if let egui::Event::Text(t) = e {
-                    if t.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.') && !t.is_empty() {
-                        let t = t.clone();
-                        actions.push(Box::new(move |s| {
-                            s.command_text = t;
-                            s.focus_command = true;
-                        }));
                     }
                 }
             }
@@ -1108,10 +1160,11 @@ impl KerfApp {
                 // Marks: the pencil opens the floating palette.
                 self.annotation_bar(ui);
 
+                // The command box sits just left of the pencil (this cluster
+                // lays out right to left), not centered in the gap.
                 if SHOW_COMMAND_BAR {
-                    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                        self.command_box(ui);
-                    });
+                    ui.add_space(8.0);
+                    self.command_box(ui);
                 }
             });
         });
@@ -1131,6 +1184,42 @@ impl KerfApp {
 
         let edit_rect = Rect::from_min_max(rect.min + vec2(32.0, 0.0), Pos2::new(chip.min.x - 6.0, rect.max.y));
         let id = ui.scope_id().with("command");
+        // Suggestions for the word being typed (before any arguments).
+        let focused = ui.memory(|m| m.has_focus(id));
+        let word = self.command_text.trim_start().to_ascii_lowercase();
+        let suggestions: Vec<&'static CommandEntry> = if focused && !word.is_empty() && !word.contains(' ') {
+            suggest(&word)
+        } else {
+            Vec::new()
+        };
+        if self.suggest_index >= suggestions.len() {
+            self.suggest_index = 0;
+        }
+        let mut picked: Option<&'static CommandEntry> = None;
+        if !suggestions.is_empty() {
+            ui.input_mut(|i| {
+                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    self.suggest_index = (self.suggest_index + 1) % suggestions.len();
+                }
+                if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    self.suggest_index = (self.suggest_index + suggestions.len() - 1) % suggestions.len();
+                }
+                if i.consume_key(Modifiers::NONE, Key::Tab) {
+                    picked = Some(suggestions[self.suggest_index]);
+                }
+                // Enter on a partial word takes the highlighted suggestion: a
+                // tool starts, a command waits for its arguments.
+                let e = suggestions[self.suggest_index];
+                if e.word != word && i.key_pressed(Key::Enter) {
+                    if e.tool.is_some() || e.usage.is_empty() {
+                        self.command_text = e.word.to_string();
+                    } else {
+                        i.consume_key(Modifiers::NONE, Key::Enter);
+                        picked = Some(e);
+                    }
+                }
+            });
+        }
         let resp = ui.put(
             edit_rect,
             egui::TextEdit::singleline(&mut self.command_text)
@@ -1151,30 +1240,57 @@ impl KerfApp {
             self.focus_command = false;
         }
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let before = self.tool;
             self.submit_command();
-            resp.request_focus();
+            // Stay in the box for more commands, unless a tool just started
+            // (then keys go to it: typed lengths, Esc...).
+            if self.tool == before {
+                resp.request_focus();
+            }
         }
         if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
             self.command_text.clear();
             resp.surrender_focus();
         }
 
-        // Suggestions while typing a command name.
-        let word = self.command_text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        if resp.has_focus() && !word.is_empty() && !self.command_text.contains(' ') {
-            let matches: Vec<&str> = command::COMMAND_NAMES.iter().copied().filter(|c| c.starts_with(&word)).collect();
-            if !matches.is_empty() && !(matches.len() == 1 && matches[0] == word) {
-                egui::Area::new(id.with("suggest"))
-                    .fixed_pos(rect.left_bottom() + vec2(0.0, 4.0))
-                    .order(egui::Order::Foreground)
-                    .show(ui.ctx(), |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(width - 16.0);
-                            for m in matches {
-                                ui.label(egui::RichText::new(command_hint(m)).font(FontId::monospace(11.5)));
+        // The suggestion list: name, what it does, and the typed form.
+        if !suggestions.is_empty() {
+            egui::Area::new(id.with("suggest"))
+                .fixed_pos(rect.left_bottom() + vec2(0.0, 4.0))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).fill(theme::BG).inner_margin(4).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let w = width.max(380.0) - 8.0;
+                        for (k, e) in suggestions.iter().enumerate() {
+                            let h = if e.usage.is_empty() { 24.0 } else { 36.0 };
+                            let (row, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+                            let on = k == self.suggest_index;
+                            if on || resp.hovered() {
+                                ui.painter().rect_filled(row, 5, if on { theme::ACCENT_SOFT } else { theme::HOVER });
                             }
-                        });
+                            let p = ui.painter();
+                            p.text(row.left_top() + vec2(10.0, 5.0), Align2::LEFT_TOP, e.word, FontId::new(12.5, theme::semibold()), theme::TEXT);
+                            p.text(row.left_top() + vec2(110.0, 5.0), Align2::LEFT_TOP, e.what, FontId::proportional(12.0), theme::MUTED);
+                            if !e.usage.is_empty() {
+                                p.text(row.left_top() + vec2(10.0, 21.0), Align2::LEFT_TOP, e.usage, FontId::monospace(10.5), theme::MUTED);
+                            }
+                            if resp.clicked() {
+                                picked = Some(*e);
+                            }
+                        }
                     });
+                });
+        }
+        // Picking fills the word; a tool name with nothing else to type starts it.
+        if let Some(e) = picked {
+            self.suggest_index = 0;
+            if e.tool.is_some() && e.usage.is_empty() {
+                self.command_text = e.word.to_string();
+                self.submit_command();
+            } else {
+                self.command_text = format!("{} ", e.word);
+                self.focus_command = true;
             }
         }
     }
@@ -1191,9 +1307,11 @@ impl KerfApp {
             };
             tool_btn(self, ui, Tool::Select);
             widgets::hdivider(ui);
-            for t in [Tool::Polyline, Tool::Curve, Tool::Rectangle, Tool::Circle] {
+            for t in [Tool::Polyline, Tool::Curve] {
                 tool_btn(self, ui, t);
             }
+            self.flyout_button(ui, Group::Rect);
+            self.flyout_button(ui, Group::Round);
             self.primitive_button(ui);
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Trim);
@@ -1213,8 +1331,7 @@ impl KerfApp {
             widgets::hdivider(ui);
             self.flyout_button(ui, Group::Bool);
             widgets::hdivider(ui);
-            tool_btn(self, ui, Tool::Fillet);
-            tool_btn(self, ui, Tool::Chamfer);
+            self.flyout_button(ui, Group::Edge);
         });
     }
 
@@ -2053,7 +2170,34 @@ impl KerfApp {
                                 format!("{:.2} × {:.2}", d.dot(r).abs(), d.dot(u).abs())
                             }
                             // Other primitives: the step here is a radius.
+                            Tool::Primitive(Prim::Ellipsoid) if self.draft.points.len() == 2 => {
+                                let n = self.draft.plane.unwrap_or(cam.kind).plane_normal().abs();
+                                let c = self.draft.points[0];
+                                let v = n.cross((self.draft.points[1] - c).normalize_or_zero());
+                                format!("r {:.2}", (p - c).dot(v).abs())
+                            }
                             Tool::Primitive(_) => format!("r {:.2}", last.distance(p)),
+                            Tool::Polygon => {
+                                use kerf_core::geom::PolySize;
+                                let c = self.draft.points[0];
+                                let n = self.draft.plane.unwrap_or(cam.kind).plane_normal().abs();
+                                let dist = ((p - c) - n * (p - c).dot(n)).length();
+                                let k = self.poly_sides;
+                                let r = if self.poly_size == PolySize::Flats { dist / (std::f64::consts::PI / k as f64).cos() } else { dist };
+                                let (label, next) = match self.poly_size {
+                                    PolySize::Corner => ("r", "across flats"),
+                                    PolySize::Flats => ("across flats", "side"),
+                                    PolySize::Side => ("side", "corner r"),
+                                };
+                                format!("{k} sides  {label} {:.2}   ↑↓ sides · Tab {next}", self.poly_size.from_circumradius(k, r))
+                            }
+                            Tool::Ellipse if self.draft.points.len() == 2 => {
+                                let n = self.draft.plane.unwrap_or(cam.kind).plane_normal().abs();
+                                let c = self.draft.points[0];
+                                let v = n.cross((self.draft.points[1] - c).normalize_or_zero());
+                                format!("r {:.2}", (p - c).dot(v).abs())
+                            }
+                            Tool::Ellipse => format!("r {:.2}", last.distance(p)),
                             _ => format!("{:.2}", last.distance(p)),
                         };
                         tag(&painter, s, &text);
@@ -2306,6 +2450,7 @@ impl KerfApp {
         let (tool, on) = match group {
             Group::Prim => (Tool::Primitive(self.prim), matches!(self.tool, Tool::Primitive(_))),
             Group::Bool => (Tool::Boolean(self.bool_op), matches!(self.tool, Tool::Boolean(_))),
+            g => (self.group_pick[g.index()], g.tools().contains(&self.tool)),
         };
         let key = tool.shortcut().map(|c| format!("  {c}")).unwrap_or_default();
         let tip = format!("{}{key}\nHold or right-click for more", tool.name());
@@ -2349,6 +2494,10 @@ impl KerfApp {
                 BoolOp::ALL.iter().map(|o| (tools::bool_icon(*o), o.name())).collect(),
                 BoolOp::ALL.iter().position(|o| *o == self.bool_op).unwrap_or(0),
             ),
+            g => (
+                g.tools().iter().map(|t| (t.icon(), t.name())).collect(),
+                g.tools().iter().position(|t| *t == self.group_pick[g.index()]).unwrap_or(0),
+            ),
         };
         let area = egui::Area::new(egui::Id::unique("primitive-menu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
@@ -2391,6 +2540,7 @@ impl KerfApp {
                     self.bool_op = BoolOp::ALL[k];
                     self.set_tool(Tool::Boolean(self.bool_op));
                 }
+                g => self.set_tool(g.tools()[k]),
             }
             return;
         }
@@ -3393,17 +3543,82 @@ fn tag_colored(painter: &egui::Painter, at: Pos2, text: &str, color: Color32) {
     painter.galley(r.min + vec2(8.0, 4.0), galley, Color32::WHITE);
 }
 
-fn command_hint(name: &str) -> &'static str {
-    match name {
-        "line" => "line x,y x,y",
-        "polyline" => "polyline x,y x,y … [close]",
-        "rect" => "rect x,y x,y",
-        "circle" => "circle x,y radius",
-        "arc" => "arc start through end",
-        "extrude" => "extrude <id|last> distance",
-        "delete" => "delete <id> …",
-        _ => "",
+/// One thing the command box knows: a tool to start, a text command, or both.
+struct CommandEntry {
+    word: &'static str,
+    what: &'static str,
+    /// The typed form, empty when it's only a tool or action.
+    usage: &'static str,
+    tool: Option<Tool>,
+}
+
+/// Everything the command box can do. A bare word starts the tool; with
+/// arguments it runs the text command (same grammar as `kerf send`).
+fn command_entries() -> &'static [CommandEntry] {
+    use std::sync::OnceLock;
+    static ENTRIES: OnceLock<Vec<CommandEntry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let e = |word, what, usage, tool| CommandEntry { word, what, usage, tool };
+        vec![
+            e("polyline", "draw lines point to point", "polyline x,y x,y … [close]", Some(Tool::Polyline)),
+            e("line", "a single line", "line x,y x,y", None),
+            e("rect", "rectangle from two corners", "rect x,y x,y", Some(Tool::Rectangle)),
+            e("circle", "circle from center and radius", "circle x,y radius", Some(Tool::Circle)),
+            e("arc", "arc through three points", "arc start through end", None),
+            e("polygon", "regular polygon (hexagon...)", "polygon x,y sides size [flats|side]", Some(Tool::Polygon)),
+            e("ellipse", "ellipse from center and two radii", "ellipse x,y rx ry [angle]", Some(Tool::Ellipse)),
+            e("ellipsoid", "ellipsoid primitive", "ellipsoid x,y[,z] rx ry rz", Some(Tool::Primitive(Prim::Ellipsoid))),
+            e("bezier", "smooth curve (pen)", "bezier x,y x,y>hx,hy … [close]", Some(Tool::Curve)),
+            e("trim", "cut a curve back to where others cross it", "trim <curve> x,y (piece to remove)", Some(Tool::Trim)),
+            e("join", "chain curves whose ends touch", "join <id> <id> …", None),
+            e("explode", "break a curve into its pieces", "explode <id>", None),
+            e("extrude", "pull a closed curve into a solid", "extrude <id|last> distance", Some(Tool::Extrude)),
+            e("revolve", "spin a curve around an axis", "revolve <ids> x,y x,y [angle]", Some(Tool::Revolve)),
+            e("box", "box primitive", "box x,y x,y height", Some(Tool::Primitive(Prim::Box))),
+            e("cylinder", "cylinder primitive", "cylinder x,y radius height", Some(Tool::Primitive(Prim::Cylinder))),
+            e("sphere", "sphere primitive", "sphere x,y[,z] radius", Some(Tool::Primitive(Prim::Sphere))),
+            e("cone", "cone primitive", "cone x,y radius height", Some(Tool::Primitive(Prim::Cone))),
+            e("tcone", "truncated cone primitive", "tcone x,y r1 r2 height", Some(Tool::Primitive(Prim::TruncatedCone))),
+            e("torus", "torus primitive", "torus x,y ring tube", Some(Tool::Primitive(Prim::Torus))),
+            e("union", "merge solids", "union <id> <id> …", Some(Tool::Boolean(BoolOp::Union))),
+            e("subtract", "cut solids out of a solid", "subtract <target> <cutters…>", Some(Tool::Boolean(BoolOp::Subtract))),
+            e("intersect", "keep only what solids share", "intersect <id> <id> …", Some(Tool::Boolean(BoolOp::Intersect))),
+            e("split", "separate a boolean result's pieces", "split <id> …", None),
+            e("fillet", "round a corner or solid edges", "fillet <id> r x,y | x,y,z …", Some(Tool::Fillet)),
+            e("chamfer", "cut a corner or solid edges back", "chamfer <id> d x,y | x,y,z …", Some(Tool::Chamfer)),
+            e("move", "move objects", "move <ids> dx,dy[,dz]", None),
+            e("copy", "copy objects with an offset", "copy <ids> dx,dy[,dz]", None),
+            e("rotate", "rotate around a point", "rotate <ids> x,y angle [x|y|z]", Some(Tool::Rotate)),
+            e("mirror", "mirror across a line", "mirror <ids> x,y x,y [x|y|z] [delete]", Some(Tool::Mirror)),
+            e("scale", "scale from a base point", "scale <ids> x,y factor", Some(Tool::Scale)),
+            e("grip", "move a curve's control point", "grip <curve> <index> x,y", None),
+            e("delete", "delete objects", "delete <id> …", None),
+            e("annotate", "mark up the views", "", Some(Tool::Annotate)),
+            e("select", "select tool", "", Some(Tool::Select)),
+            e("undo", "undo the last change", "", None),
+            e("redo", "redo", "", None),
+            e("zoom", "zoom to fit everything", "", None),
+            e("save", "save the file", "", None),
+        ]
+    })
+}
+
+/// Entries for a partly typed word: names that start with it first, then
+/// names or descriptions that contain it. At most 8.
+fn suggest(word: &str) -> Vec<&'static CommandEntry> {
+    let all = command_entries();
+    let mut out: Vec<&CommandEntry> = all.iter().filter(|e| e.word.starts_with(word)).collect();
+    for e in all {
+        if !out.iter().any(|o| o.word == e.word) && (e.word.contains(word) || (word.len() >= 3 && e.what.contains(word))) {
+            out.push(e);
+        }
     }
+    // An exact match with nothing more to show needs no list.
+    if out.len() == 1 && out[0].word == word {
+        return Vec::new();
+    }
+    out.truncate(8);
+    out
 }
 
 /// `KERF_SCREENSHOT=out.png` saves the window after startup, so scripts (and
@@ -3450,6 +3665,9 @@ impl eframe::App for KerfApp {
         // Traffic lights centered in the 44 pt top bar.
         #[cfg(target_os = "macos")]
         crate::macos::place_traffic_lights(frame, TOP_BAR_HEIGHT as f64, 20.0);
+        // The polygon tool reads its sides and size mode from the draft.
+        self.draft.sides = self.poly_sides;
+        self.draft.poly_size = Some(self.poly_size);
         #[cfg(not(target_os = "macos"))]
         let _ = frame;
         self.frames += 1;
@@ -3528,4 +3746,25 @@ fn arrowhead(painter: &egui::Painter, from: Pos2, tip: Pos2, color: Color32) {
     let (len, half) = (12.0, 5.5);
     let back = tip - d * len;
     painter.add(egui::Shape::convex_polygon(vec![tip + d * 1.5, back + side * half, back - side * half], color, Stroke::NONE));
+}
+
+#[cfg(test)]
+mod command_box_tests {
+    use super::*;
+
+    #[test]
+    fn suggestions_rank_prefix_matches_first() {
+        let words = |w: &str| suggest(w).iter().map(|e| e.word).collect::<Vec<_>>();
+        assert_eq!(words("sph")[0], "sphere");
+        assert_eq!(words("rev")[0], "revolve");
+        assert!(words("cyl").contains(&"cylinder"));
+        // "round" finds fillet by its description.
+        assert!(words("round").contains(&"fillet"));
+        // An exact word with nothing else to offer shows no list.
+        assert!(suggest("sphere").is_empty());
+        // Every text command the core knows is in the box.
+        for c in command::COMMAND_NAMES {
+            assert!(command_entries().iter().any(|e| e.word == *c), "{c} missing from the command box");
+        }
+    }
 }

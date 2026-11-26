@@ -90,6 +90,12 @@ pub enum SolidRecipe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         piece: Option<DVec3>,
     },
+    /// A sphere stretched along three perpendicular semi-axes (each a
+    /// direction times its radius).
+    Ellipsoid {
+        center: DVec3,
+        axes: [DVec3; 3],
+    },
     /// Round edges of a solid (baked, like booleans: the base stays inside).
     /// Edges are points on them; the rebuilt base's nearest edges are used,
     /// so they follow moves, rotations and mirrors.
@@ -163,6 +169,7 @@ impl SolidRecipe {
                 tools: tools.iter().map(|t| t.translated(d)).collect(),
                 piece: piece.map(|p| p + d),
             },
+            SolidRecipe::Ellipsoid { center, axes } => SolidRecipe::Ellipsoid { center: *center + d, axes: *axes },
             SolidRecipe::Fillet { base, edges, radius } => SolidRecipe::Fillet {
                 base: Box::new(base.translated(d)),
                 edges: edges.iter().map(|p| *p + d).collect(),

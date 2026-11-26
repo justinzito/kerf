@@ -43,6 +43,9 @@ pub enum Icon {
     PrimCone,
     PrimTruncatedCone,
     PrimTorus,
+    PrimEllipsoid,
+    Polygon,
+    Ellipse,
     Chevron,
 }
 
@@ -169,6 +172,9 @@ fn prims(icon: Icon) -> &'static [Prim] {
             Path("M8 12.5a4 1.8 0 0 0 8 0", false),
             Path("M9.2 11.6a3 1.2 0 0 1 5.6 0", false),
         ],
+        Icon::PrimEllipsoid => &[Path("M3 12a9 6 0 1 0 18 0a9 6 0 1 0 -18 0", false), Path("M3 12a9 2.2 0 0 0 18 0", false), Path("M12 6a3 6 0 0 0 0 12", false)],
+        Icon::Polygon => &[Path("M7.5 4.2h9L21 12l-4.5 7.8h-9L3 12z", false)],
+        Icon::Ellipse => &[Path("M3 12a9 5.5 0 1 0 18 0a9 5.5 0 1 0 -18 0", false)],
         Icon::Chevron => &[Path("M6 9l6 6 6-6", false)],
     }
 }

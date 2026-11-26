@@ -15,3 +15,4 @@ Kerf uses these to draw isocurves at fixed parameter spacing.
   `IsDone`, return None on failure (the stock versions read `Shape()`
   unconditionally, which throws when the fillet fails).
 - `Shape::volume()`: sanity check for fillet/chamfer results.
+- `Shape::try_general_transform()`: non-uniform scaling (ellipsoids).
