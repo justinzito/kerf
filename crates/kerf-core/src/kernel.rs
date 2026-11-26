@@ -620,7 +620,19 @@ fn unique_edges(shape: &Shape, hide_smooth: bool) -> Vec<Vec<[f32; 3]>> {
 /// Build and tessellate in one go. Tolerance scales with the part's size.
 pub fn tessellate_recipe(recipe: &SolidRecipe) -> anyhow::Result<Tessellation> {
     let shape = build(recipe)?;
-    tessellate_with(&shape, 0.01, matches!(recipe, SolidRecipe::Boolean { .. }))
+    let mut t = tessellate_with(&shape, 0.01, matches!(recipe, SolidRecipe::Boolean { .. }))?;
+    // An ellipsoid's surface is a B-spline whose parameters aren't angles, so
+    // draw its isocurves from the shape: the three ellipses in its main
+    // planes (equator and two meridians), like a sphere's two crosses.
+    if let SolidRecipe::Ellipsoid { center, axes } = recipe {
+        t.isos.clear();
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            let e = crate::geom::ellipse(*center, axes[i].cross(axes[j]), axes[i], axes[j].length());
+            let pts = e.sample(0.005);
+            t.isos.extend(pts.windows(2).map(|w| [f(o(w[0])), f(o(w[1]))]));
+        }
+    }
+    Ok(t)
 }
 
 /// Export every solid in the document. Format from the extension: .step/.stp or .stl.
@@ -819,6 +831,19 @@ mod tests {
     }
 
     #[test]
+    fn ellipsoid_isocurves_lie_in_its_main_planes() {
+        let r = SolidRecipe::Ellipsoid { center: DVec3::ZERO, axes: [DVec3::X * 10.0, DVec3::Y * 6.0, DVec3::Z * 4.0] };
+        let t = tessellate_recipe(&r).unwrap();
+        assert!(!t.isos.is_empty());
+        // Every iso point is on one of the planes x=0, y=0 or z=0, and on the surface.
+        for p in t.isos.iter().flatten() {
+            let (x, y, z) = (p[0] as f64, p[1] as f64, p[2] as f64);
+            assert!(x.abs().min(y.abs()).min(z.abs()) < 1e-4, "{p:?}");
+            assert!(((x / 10.0).powi(2) + (y / 6.0).powi(2) + (z / 4.0).powi(2) - 1.0).abs() < 1e-4, "{p:?}");
+        }
+    }
+
+    #[test]
     fn intersected_spheres_can_be_drawn() {
         let s = |x: f64| SolidRecipe::Sphere { center: DVec3::new(x, 10.0, 0.0), radius: 3.0 };
         let r = SolidRecipe::Boolean { operation: crate::doc::BoolOp::Intersect, target: Box::new(s(0.0)), tools: vec![s(3.0)], piece: None };
@@ -837,6 +862,7 @@ mod tests {
         assert!((t.max[0] - 2.0).abs() < 1e-2);
     }
 }
+
 
 
 
