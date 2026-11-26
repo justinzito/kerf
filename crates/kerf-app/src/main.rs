@@ -5,6 +5,7 @@ mod app;
 mod camera;
 mod icons;
 mod live;
+mod measure;
 #[cfg(target_os = "macos")]
 mod macos;
 mod prims;

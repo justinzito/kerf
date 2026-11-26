@@ -3,6 +3,7 @@
 use crate::annotate::{self, Annotation, ClaudeMark, Collab, Ink, MarkTarget, Shape, StrokeDraft};
 use crate::camera::{Camera, ViewKind};
 use crate::live;
+use crate::measure::{self, Measurement};
 use crate::prims::{Prim, Stage};
 use crate::icons::{self, Icon};
 use crate::render::{self, DisplayMode, PaneFrame, Renderer, Segment};
@@ -198,6 +199,12 @@ pub struct KerfApp {
     /// Last fillet radius and chamfer distance (typing a number changes them).
     fillet_size: f64,
     chamfer_size: f64,
+    /// Measure tool: mode, points clicked so far, the pinned results, and
+    /// the edge under the cursor in edge mode.
+    measure_mode: measure::Mode,
+    measure_pts: Vec<DVec3>,
+    measures: Vec<Measurement>,
+    measure_hover: Option<(usize, Measurement)>,
     /// Polygon tool: sides and what the size means, kept between uses.
     poly_sides: usize,
     poly_size: kerf_core::geom::PolySize,
@@ -309,6 +316,10 @@ impl KerfApp {
             corner_preview: None,
             fillet_size: 1.0,
             chamfer_size: 1.0,
+            measure_mode: measure::Mode::Distance,
+            measure_pts: Vec::new(),
+            measures: Vec::new(),
+            measure_hover: None,
             poly_sides: 6,
             poly_size: kerf_core::geom::PolySize::Corner,
             corner_editing: false,
@@ -956,6 +967,11 @@ impl KerfApp {
                 actions.push(Box::new(|s| {
                     if s.drag.is_some() {
                         s.drag = None;
+                    } else if s.tool == Tool::Measure && !s.measure_pts.is_empty() {
+                        s.measure_pts.clear();
+                    } else if s.tool == Tool::Measure && !s.measures.is_empty() {
+                        s.measures.clear();
+                        s.annot_version += 1;
                     } else if s.edge_pick.is_some() {
                         s.edge_pick = None;
                         s.typed.clear();
@@ -1013,6 +1029,23 @@ impl KerfApp {
             // angle can be), so `pi/2` doesn't switch tools.
             if has_typed || angle_input {
                 return;
+            }
+            if self.tool == Tool::Measure {
+                if i.consume_key(Modifiers::NONE, Key::Tab) {
+                    actions.push(Box::new(|s| {
+                        s.measure_mode = s.measure_mode.next();
+                        s.measure_pts.clear();
+                        s.say(format!("Measure {}", s.measure_mode.name()), false);
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) || i.consume_key(Modifiers::NONE, Key::Delete) {
+                    actions.push(Box::new(|s| {
+                        if s.measure_pts.pop().is_none() {
+                            s.measures.pop();
+                            s.annot_version += 1;
+                        }
+                    }));
+                }
             }
             if self.tool == Tool::Polygon {
                 if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
@@ -1341,6 +1374,8 @@ impl KerfApp {
             tool_btn(self, ui, Tool::Revolve);
             widgets::hdivider(ui);
             self.flyout_button(ui, Group::Bool);
+            widgets::hdivider(ui);
+            tool_btn(self, ui, Tool::Measure);
         });
     }
 
@@ -1651,6 +1686,14 @@ impl KerfApp {
                 if self.tool == Tool::Scale && !self.draft.points.is_empty() {
                     self.draft.factor = self.scale_factor(cursor_point);
                 }
+                if self.tool == Tool::Measure {
+                    self.measure_hover = if self.measure_mode == measure::Mode::Edge {
+                        let occlude = self.modes[i] == DisplayMode::Shaded;
+                        self.edge_measure_at(&cam, size, px, occlude).map(|m| (i, m))
+                    } else {
+                        None
+                    };
+                }
                 if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
                     let typed = (!self.typed.trim().is_empty()).then(|| kerf_core::xform::parse_angle(&self.typed).ok()).flatten();
                     self.draft.angle = typed.filter(|a| a.abs() > 1e-9).unwrap_or(std::f64::consts::TAU);
@@ -1819,6 +1862,7 @@ impl KerfApp {
                     }
                 }
                 Tool::Scale if self.draft.points.len() == 1 && !self.typed.trim().is_empty() => self.scale_typed(),
+                Tool::Measure => self.measure_click(cursor_point),
                 tool => {
                     if let Some(p) = self.typed_target().or(cursor_point) {
                         let close_tol = cam.units_per_pixel(size) * 10.0;
@@ -1976,6 +2020,29 @@ impl KerfApp {
         let silhouette = self.sil_cache[i].1.clone();
         let mut overlay: Vec<Segment> = Vec::new();
         let cursor_here = self.cursor.filter(|c| c.0 == i).map(|c| c.1);
+        // Measurements: pinned ones, the one in progress, the hovered edge.
+        {
+            let f = |p: &DVec3| [p.x as f32, p.y as f32, p.z as f32];
+            for m in &self.measures {
+                for l in m.lines() {
+                    render::polyline(&mut overlay, &l.iter().map(f).collect::<Vec<_>>(), theme::MEASURE, 1.5);
+                }
+            }
+            if self.tool == Tool::Measure {
+                if let Some(m) = self.measure_live(cursor_point) {
+                    for l in m.lines() {
+                        render::polyline(&mut overlay, &l.iter().map(f).collect::<Vec<_>>(), theme::MEASURE, 1.5);
+                    }
+                }
+                if let Some((pi, m)) = &self.measure_hover {
+                    if *pi == i {
+                        for l in m.lines() {
+                            render::polyline(&mut overlay, &l.iter().map(f).collect::<Vec<_>>(), theme::MEASURE, 2.5);
+                        }
+                    }
+                }
+            }
+        }
         // Fillet/Chamfer on solids: the hovered edge, and the picked ones.
         if matches!(self.tool, Tool::Fillet | Tool::Chamfer) {
             let f = |p: &DVec3| [p.x as f32, p.y as f32, p.z as f32];
@@ -2292,6 +2359,26 @@ impl KerfApp {
                 // Keep this corner picked once the cursor leaves it.
                 if let Some((p, id, at, _)) = &self.corner_preview {
                     self.corner_pinned = Some((*p, *id, *at));
+                }
+            }
+        }
+        // Measurement labels.
+        {
+            let mut labels: Vec<(DVec3, String)> = self.measures.iter().map(|m| (m.anchor(), m.label())).collect();
+            if self.tool == Tool::Measure {
+                if let Some(m) = self.measure_live(self.cursor.filter(|c| c.0 == i).map(|c| c.1)) {
+                    labels.push((m.anchor(), m.label()));
+                }
+                if let Some((pi, m)) = &self.measure_hover {
+                    if *pi == i {
+                        labels.push((m.anchor(), m.label()));
+                    }
+                }
+            }
+            let mut placed: Vec<Rect> = Vec::new();
+            for (at, text) in labels {
+                if let Some(s) = to_screen(at) {
+                    measure_label(&painter, s, &text, &mut placed);
                 }
             }
         }
@@ -2957,6 +3044,57 @@ impl KerfApp {
         self.handle_step(Step::Done(Command::Scale { ids, center, factor: f }));
     }
 
+    /// The measurement the clicks so far would make with the cursor next.
+    fn measure_live(&self, cursor: Option<DVec3>) -> Option<Measurement> {
+        let q = cursor?;
+        match (self.measure_mode, self.measure_pts.as_slice()) {
+            (measure::Mode::Distance, [a]) => Some(Measurement::Distance { a: *a, b: q }),
+            (measure::Mode::Angle, [a, v]) => Some(Measurement::Angle { a: *a, v: *v, c: q }),
+            (measure::Mode::Angle, [a]) => Some(Measurement::Distance { a: *a, b: q }),
+            _ => None,
+        }
+    }
+
+    fn measure_click(&mut self, cursor: Option<DVec3>) {
+        let pinned = match self.measure_mode {
+            measure::Mode::Edge => match self.measure_hover.take() {
+                Some((_, m)) => Some(m),
+                None => return self.say("Hover a curve or an edge of a solid", false),
+            },
+            _ => {
+                let Some(p) = cursor else { return };
+                self.measure_pts.push(p);
+                let need = if self.measure_mode == measure::Mode::Angle { 3 } else { 2 };
+                if self.measure_pts.len() < need {
+                    return;
+                }
+                let pts = std::mem::take(&mut self.measure_pts);
+                Some(match pts.as_slice() {
+                    [a, b] => Measurement::Distance { a: *a, b: *b },
+                    [a, v, c] => Measurement::Angle { a: *a, v: *v, c: *c },
+                    _ => return,
+                })
+            }
+        };
+        if let Some(m) = pinned {
+            self.say(format!("Measured: {}", m.label()), false);
+            self.measures.push(m);
+            self.annot_version += 1;
+        }
+    }
+
+    /// The curve or visible solid edge under the cursor, measured.
+    fn edge_measure_at(&mut self, cam: &Camera, size: DVec2, px: DVec2, occlude: bool) -> Option<Measurement> {
+        if let Some(id) = tools::pick(cam, size, px, &self.doc, &mut self.cache) {
+            if let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| &o.kind) {
+                return Some(Measurement::Edge { pts: curve.sample(0.01), info: measure::EdgeInfo::of_curve(curve) });
+            }
+        }
+        let (_, pts) = self.edge_at(cam, size, px, occlude)?;
+        let info = measure::EdgeInfo::of_points(&pts);
+        Some(Measurement::Edge { pts, info })
+    }
+
     /// Round or cut the corner under the cursor (click or Enter).
     fn apply_corner(&mut self) {
         match self.corner_preview.take() {
@@ -3373,6 +3511,7 @@ impl KerfApp {
             "panes": panes,
             "annotations": annotations,
             "claude_marks": claude_marks,
+            "measurements": self.measures.iter().map(|m| m.json()).collect::<Vec<_>>(),
             "marks_visible": self.show_marks,
         })
     }
@@ -3622,6 +3761,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("grip", "move a curve's control point", "grip <curve> <index> x,y", None),
             e("delete", "delete objects", "delete <id> …", None),
             e("annotate", "mark up the views", "", Some(Tool::Annotate)),
+            e("measure", "distances, angles, edge lengths and radii", "", Some(Tool::Measure)),
             e("select", "select tool", "", Some(Tool::Select)),
             e("undo", "undo the last change", "", None),
             e("redo", "redo", "", None),
@@ -3795,4 +3935,20 @@ mod command_box_tests {
             assert!(command_entries().iter().any(|e| e.word == *c), "{c} missing from the command box");
         }
     }
+}
+
+/// A pinned measurement's label: dark text on a white pill with a thin
+/// border. Labels already `placed` in this view push it down so none overlap.
+fn measure_label(painter: &egui::Painter, at: Pos2, text: &str, placed: &mut Vec<Rect>) {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::monospace(11.5), theme::TEXT);
+    let mut r = Rect::from_min_size(at + vec2(8.0, -26.0), galley.size() + vec2(14.0, 8.0));
+    for _ in 0..12 {
+        if !placed.iter().any(|p| p.expand(2.0).intersects(r)) {
+            break;
+        }
+        r = r.translate(vec2(0.0, r.height() + 3.0));
+    }
+    placed.push(r);
+    painter.rect(r, 5, Color32::WHITE, Stroke::new(1.0, Color32::from_rgb(0x2E, 0x7D, 0x9A)), StrokeKind::Middle);
+    painter.galley(r.min + vec2(7.0, 4.0), galley, theme::TEXT);
 }

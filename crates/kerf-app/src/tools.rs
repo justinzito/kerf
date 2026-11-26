@@ -35,6 +35,8 @@ pub enum Tool {
     Polygon,
     /// Ellipse: center, end of the first axis, then the second radius.
     Ellipse,
+    /// Measure distances, angles and edges (Tab switches).
+    Measure,
     /// Round a curve's corner (hover a corner, click).
     Fillet,
     /// Cut a curve's corner back.
@@ -42,7 +44,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 18] = [
+    pub const ALL: [Tool; 19] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -61,6 +63,7 @@ impl Tool {
         Tool::Scale,
         Tool::Polygon,
         Tool::Ellipse,
+        Tool::Measure,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -87,6 +90,7 @@ impl Tool {
             Tool::Scale => "Scale",
             Tool::Polygon => "Polygon",
             Tool::Ellipse => "Ellipse",
+            Tool::Measure => "Measure",
             Tool::Chamfer => "Chamfer",
         }
     }
@@ -108,6 +112,7 @@ impl Tool {
             Tool::Scale => Icon::Scale,
             Tool::Polygon => Icon::Polygon,
             Tool::Ellipse => Icon::Ellipse,
+            Tool::Measure => Icon::Measure,
             Tool::Boolean(op) => bool_icon(op),
             Tool::Fillet => Icon::Fillet,
             Tool::Chamfer => Icon::Chamfer,
@@ -130,6 +135,7 @@ impl Tool {
             Tool::Mirror => 'M',
             Tool::Boolean(_) => 'U',
             Tool::Scale => 'S',
+            Tool::Measure => 'D',
             Tool::Fillet | Tool::Chamfer | Tool::Polygon | Tool::Ellipse => return None,
         })
     }
@@ -282,6 +288,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             (_, false) => "Pick the second point (Shift: vertical, horizontal or 45°). Tab: delete the original",
             (_, true) => "Pick the second point (Shift: vertical, horizontal or 45°). Tab: keep the original",
         },
+        Tool::Measure => "Distance: click two points. Tab switches to angle (three points) and edge (hover, click). Backspace removes the last, Esc clears",
         Tool::Scale => match n {
             0 => "Pick the base point (what stays put)",
             1 => "Type a factor (1.5 = 150%) and click or Enter, or pick a reference point",
@@ -468,7 +475,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure => {}
     }
     Step::Continue
 }

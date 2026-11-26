@@ -34,6 +34,8 @@ pub const AXIS_Z: [f32; 4] = rgb(0x3E, 0x63, 0xDD);
 pub const EDGE: [f32; 4] = rgb(0x3A, 0x3A, 0x3A);
 /// Isocurves: lighter than edges so creases still read first.
 pub const ISO: [f32; 4] = rgb(0x8E, 0x8E, 0x8E);
+/// Measurement lines.
+pub const MEASURE: [f32; 4] = rgb(0x2E, 0x7D, 0x9A);
 /// Objects Claude has marked (`mark #3`): its violet, as in its tags.
 pub const CLAUDE: [f32; 4] = rgb(0x7C, 0x4D, 0xE0);
 pub const FACE_CLAUDE: [f32; 4] = rgb(0xE6, 0xE1, 0xF2);
