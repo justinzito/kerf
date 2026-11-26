@@ -29,6 +29,8 @@ pub enum Tool {
     Mirror,
     /// Union, subtract or intersect solids; which one is the toolbar's current default.
     Boolean(BoolOp),
+    /// Scale the selection from a base point (Rhino-style).
+    Scale,
     /// Round a curve's corner (hover a corner, click).
     Fillet,
     /// Cut a curve's corner back.
@@ -36,7 +38,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 15] = [
+    pub const ALL: [Tool; 16] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -52,6 +54,7 @@ impl Tool {
         Tool::Boolean(BoolOp::Union),
         Tool::Fillet,
         Tool::Chamfer,
+        Tool::Scale,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -75,6 +78,7 @@ impl Tool {
             Tool::Mirror => "Mirror",
             Tool::Boolean(op) => op.name(),
             Tool::Fillet => "Fillet",
+            Tool::Scale => "Scale",
             Tool::Chamfer => "Chamfer",
         }
     }
@@ -93,6 +97,7 @@ impl Tool {
             Tool::Rotate => Icon::Rotate,
             Tool::Revolve => Icon::Revolve,
             Tool::Mirror => Icon::Mirror,
+            Tool::Scale => Icon::Scale,
             Tool::Boolean(op) => bool_icon(op),
             Tool::Fillet => Icon::Fillet,
             Tool::Chamfer => Icon::Chamfer,
@@ -114,6 +119,7 @@ impl Tool {
             Tool::Revolve => 'W',
             Tool::Mirror => 'M',
             Tool::Boolean(_) => 'U',
+            Tool::Scale => 'S',
             Tool::Fillet | Tool::Chamfer => return None,
         })
     }
@@ -170,6 +176,8 @@ pub struct Draft {
     pub height_locked: Option<f64>,
     /// Rotate tool: the live angle in radians (from the cursor or typed).
     pub angle: f64,
+    /// Scale tool: the live factor (from the cursor or typed).
+    pub factor: f64,
     /// Revolve: the curves being revolved and their shapes (for the preview).
     pub targets: Vec<ObjectId>,
     pub profiles: Vec<Curve>,
@@ -261,6 +269,11 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             (_, false) => "Pick the second point (Shift: vertical, horizontal or 45°). Tab: delete the original",
             (_, true) => "Pick the second point (Shift: vertical, horizontal or 45°). Tab: keep the original",
         },
+        Tool::Scale => match n {
+            0 => "Pick the base point (what stays put)",
+            1 => "Type a factor (1.5 = 150%) and click or Enter, or pick a reference point",
+            _ => "Move to scale, or type the new length of the reference, then click or Enter",
+        },
         Tool::Rotate => match n {
             0 => "Pick the center of rotation",
             1 => "Pick a reference point (the starting direction)",
@@ -338,6 +351,24 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             _ => Step::Done(Command::Mirror { ids: vec![], a: d.points[0], b: p, normal: view.plane_normal(), keep: !d.mirror_delete }),
         };
     }
+    if tool == Tool::Scale {
+        d.plane.get_or_insert(view);
+        return match d.points.len() {
+            0 => {
+                d.points.push(p);
+                d.factor = 1.0;
+                Step::Continue
+            }
+            1 if p.distance(d.points[0]) < 1e-9 => Step::Invalid("Pick a reference point away from the base".into()),
+            1 => {
+                d.points.push(p);
+                Step::Continue
+            }
+            _ if d.factor <= 1e-9 => Step::Invalid("Move away from the base to set a size".into()),
+            // ids are filled in from the selection by the app.
+            _ => Step::Done(Command::Scale { ids: vec![], center: d.points[0], factor: d.factor }),
+        };
+    }
     if tool == Tool::Rotate {
         let view = *d.plane.get_or_insert(view);
         return match d.points.len() {
@@ -395,7 +426,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale => {}
     }
     Step::Continue
 }
@@ -672,6 +703,19 @@ pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> 
             }
             _ => vec![],
         };
+    }
+    if tool == Tool::Scale {
+        // Base to reference, and base to where it's scaled to.
+        let mut out = Vec::new();
+        if let Some(&c) = d.points.first() {
+            if let Some(&r) = d.points.get(1) {
+                out.push(vec![c, r]);
+                out.push(vec![c, c + (r - c) * d.factor]);
+            } else if let Some(q) = cursor {
+                out.push(vec![c, q]);
+            }
+        }
+        return out;
     }
     if tool == Tool::Rotate {
         // Spokes from the center: reference, and where it's swung to.
@@ -1120,6 +1164,10 @@ pub fn pick(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut Te
     let mut hit: Option<(f64, ObjectId)> = None;
     for obj in &doc.objects {
         if let Some(Ok(t)) = cache.get(obj) {
+            // Skip solids the ray misses entirely before testing triangles.
+            if !ray_hits_box(o, d, t.min, t.max) {
+                continue;
+            }
             let v = |i: u32| DVec3::from(t.positions[i as usize].map(f64::from));
             for tri in t.indices.chunks_exact(3) {
                 if let Some(dist) = ray_tri(o, d, v(tri[0]), v(tri[1]), v(tri[2])) {
@@ -1159,6 +1207,10 @@ pub fn surface_hit(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: 
     let mut hit: Option<(f64, ObjectId)> = None;
     for obj in &doc.objects {
         if let Some(Ok(t)) = cache.get(obj) {
+            // Skip solids the ray misses entirely before testing triangles.
+            if !ray_hits_box(o, d, t.min, t.max) {
+                continue;
+            }
             let v = |i: u32| DVec3::from(t.positions[i as usize].map(f64::from));
             for tri in t.indices.chunks_exact(3) {
                 if let Some(dist) = ray_tri(o, d, v(tri[0]), v(tri[1]), v(tri[2])) {
@@ -1170,6 +1222,24 @@ pub fn surface_hit(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: 
         }
     }
     hit.map(|(t, id)| (id, o + d * t))
+}
+
+/// Does the ray pass through the (slightly padded) box?
+fn ray_hits_box(o: DVec3, d: DVec3, min: [f32; 3], max: [f32; 3]) -> bool {
+    let (mut t0, mut t1) = (f64::MIN, f64::MAX);
+    for k in 0..3 {
+        let (lo, hi) = (min[k] as f64 - 1e-3, max[k] as f64 + 1e-3);
+        if d[k].abs() < 1e-12 {
+            if o[k] < lo || o[k] > hi {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = ((lo - o[k]) / d[k], (hi - o[k]) / d[k]);
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+    }
+    t0 <= t1 && t1 >= 0.0
 }
 
 fn ray_tri(o: DVec3, d: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
@@ -1342,6 +1412,20 @@ mod pen_tests {
         let px = cam.project(v(0.0, 4.5), size).unwrap();
         let p = nearest_on_curve(&c, &cam, size, px).unwrap();
         assert!(p.distance(v(0.0, 4.5)) < 1e-6, "{p:?}");
+    }
+
+    #[test]
+    fn scale_takes_base_reference_then_size() {
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        let mut d = Draft::default();
+        assert!(matches!(add_point(Tool::Scale, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9), Step::Continue));
+        assert!(matches!(add_point(Tool::Scale, &mut d, v(0.0, 0.0), ViewKind::Top, 1e-9), Step::Invalid(_)));
+        assert!(matches!(add_point(Tool::Scale, &mut d, v(4.0, 0.0), ViewKind::Top, 1e-9), Step::Continue));
+        d.factor = 1.5; // the app sets it from the cursor or typed length
+        let Step::Done(Command::Scale { center, factor, .. }) = add_point(Tool::Scale, &mut d, v(6.0, 0.0), ViewKind::Top, 1e-9) else {
+            panic!()
+        };
+        assert!(center == v(0.0, 0.0) && (factor - 1.5).abs() < 1e-12);
     }
 
     #[test]

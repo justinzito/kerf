@@ -17,6 +17,7 @@ pub enum Icon {
     Extrude,
     Revolve,
     Mirror,
+    Scale,
     Points,
     Isocurves,
     Union,
@@ -86,6 +87,8 @@ fn prims(icon: Icon) -> &'static [Prim] {
         ],
         Icon::Extrude => &[Path("M12 3l8 4.5v9L12 21l-8-4.5v-9z", false), Path("M4 7.5l8 4.5 8-4.5M12 12v9", false)],
         // Mirror: a curve and its reflection across a dashed line.
+        // A small square growing into a big one from a shared corner.
+        Icon::Scale => &[Rect(3.0, 13.0, 8.0, 8.0), Path("M3 21V3h18v18H11", false), Path("M11 13l6-6M13 7h4v4", false)],
         Icon::Mirror => &[Path("M12 3v18", true), Path("M8 6c-3 2-3 10 0 12M16 6c3 2 3 10 0 12", false)],
         // Revolve: an oval turn arrow around a dashed axis, its head
         // pointing right across the front.

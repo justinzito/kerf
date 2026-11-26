@@ -110,6 +110,11 @@ pub struct KerfApp {
     scene_key: Option<(u64, BTreeSet<ObjectId>, Option<ObjectId>, u64, bool, BTreeSet<ObjectId>)>,
     /// Candidate outline edges of curved solids; each pane picks its silhouette.
     sil_edges: Vec<crate::render::SilTri>,
+    /// Bumped whenever the scene (and so `sil_edges`) is rebuilt.
+    sil_gen: u64,
+    /// Each pane's outline, kept until its camera, size or the scene changes
+    /// (it walks every curved triangle, too slow to redo every frame).
+    sil_cache: [(u64, Vec<Segment>); 4],
     drag: Option<Drag>,
     /// Objects copied with ⌘C/⌘X (also on the system clipboard as JSON).
     clipboard: Vec<ObjectKind>,
@@ -230,6 +235,8 @@ impl KerfApp {
             hover: None,
             scene_key: None,
             sil_edges: Vec::new(),
+            sil_gen: 0,
+            sil_cache: Default::default(),
             drag: None,
             clipboard: Vec::new(),
             clipboard_out: None,
@@ -323,6 +330,7 @@ impl KerfApp {
             Command::Corner { .. } => "Chamfered",
             Command::Move { .. } => "Moved",
             Command::Rotate { .. } => "Rotated",
+            Command::Scale { .. } => "Scaled",
             Command::Mirror { keep: true, .. } => "Mirrored a copy of",
             Command::Mirror { .. } => "Mirrored",
             Command::Revolve { .. } => "Revolved",
@@ -586,6 +594,10 @@ impl KerfApp {
             self.start_revolve(&selected);
             return;
         }
+        if tool == Tool::Scale && self.selection.is_empty() {
+            self.say("Select what to scale first, then pick Scale", true);
+            return;
+        }
         if tool == Tool::Rotate && self.selection.is_empty() {
             self.say("Select what to rotate first, then pick Rotate", true);
             return;
@@ -631,6 +643,7 @@ impl KerfApp {
             Tool::Extrude => self.draft.extrude.is_some(),
             Tool::Primitive(_) => !self.draft.points.is_empty(),
             Tool::Rotate | Tool::Revolve => self.draft.points.len() == 2,
+            Tool::Scale => !self.draft.points.is_empty(),
             Tool::Fillet | Tool::Chamfer => true,
             _ => false,
         }
@@ -651,6 +664,9 @@ impl KerfApp {
     fn handle_step(&mut self, step: Step) {
         // Rotate's command applies to the current selection.
         let step = match step {
+            Step::Done(Command::Scale { ids, center, factor }) if ids.is_empty() => {
+                Step::Done(Command::Scale { ids: self.selection.iter().copied().collect(), center, factor })
+            }
             Step::Done(Command::Rotate { ids, center, axis, angle }) if ids.is_empty() => {
                 Step::Done(Command::Rotate { ids: self.selection.iter().copied().collect(), center, axis, angle })
             }
@@ -669,7 +685,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_));
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale);
                 if let (true, Some(outcome)) = (one_shot, outcome) {
                     match outcome {
                         Outcome::Created(id) => self.selection = [id].into(),
@@ -852,6 +868,8 @@ impl KerfApp {
                     actions.push(Box::new(|s| {
                         if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
                             if s.edge_pick.is_some() { s.apply_edges() } else { s.apply_corner() }
+                        } else if s.tool == Tool::Scale && !s.draft.points.is_empty() {
+                            s.scale_typed();
                         } else if s.tool == Tool::Revolve && s.draft.points.len() == 2 {
                             if let Ok(a) = kerf_core::xform::parse_angle(&s.typed) {
                                 s.draft.angle = a;
@@ -1188,6 +1206,7 @@ impl KerfApp {
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Rotate);
             tool_btn(self, ui, Tool::Mirror);
+            tool_btn(self, ui, Tool::Scale);
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Extrude);
             tool_btn(self, ui, Tool::Revolve);
@@ -1337,6 +1356,7 @@ impl KerfApp {
         if self.scene_key.as_ref() != Some(&key) {
             let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview, self.show_isos, &marked, &mut self.preview_cache);
             self.sil_edges = std::mem::take(&mut data.silhouette);
+            self.sil_gen += 1;
             self.renderer.set_scene(&self.render_state.device, &data);
             if let Some(e) = errors.first() {
                 self.say(e.clone(), true);
@@ -1501,6 +1521,9 @@ impl KerfApp {
                 if let Some(s) = snapped {
                     cursor_point = Some(s.point);
                     self.cursor = Some((i, s.point, s.kind));
+                }
+                if self.tool == Tool::Scale && !self.draft.points.is_empty() {
+                    self.draft.factor = self.scale_factor(cursor_point);
                 }
                 if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
                     let typed = (!self.typed.trim().is_empty()).then(|| kerf_core::xform::parse_angle(&self.typed).ok()).flatten();
@@ -1669,6 +1692,7 @@ impl KerfApp {
                         self.hover = None;
                     }
                 }
+                Tool::Scale if self.draft.points.len() == 1 && !self.typed.trim().is_empty() => self.scale_typed(),
                 tool => {
                     if let Some(p) = self.typed_target().or(cursor_point) {
                         let close_tol = cam.units_per_pixel(size) * 10.0;
@@ -1813,7 +1837,17 @@ impl KerfApp {
 
         // --- render
         let grid = scene::grid(&cam, size, self.show_grid, self.grid);
-        let silhouette = scene::silhouettes(&self.sil_edges, &cam);
+        let sil_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.sil_gen.hash(&mut h);
+            bytemuck::cast_slice::<f32, u8>(&cam.view_proj_f32(size).to_cols_array()).hash(&mut h);
+            h.finish()
+        };
+        if self.sil_cache[i].0 != sil_key {
+            self.sil_cache[i] = (sil_key, scene::silhouettes(&self.sil_edges, &cam));
+        }
+        let silhouette = self.sil_cache[i].1.clone();
         let mut overlay: Vec<Segment> = Vec::new();
         let cursor_here = self.cursor.filter(|c| c.0 == i).map(|c| c.1);
         // Fillet/Chamfer on solids: the hovered edge, and the picked ones.
@@ -1991,7 +2025,16 @@ impl KerfApp {
                         }
                     }
                     let height_step = matches!(self.tool, Tool::Primitive(p) if p.stage(&self.draft) == Stage::Height);
-                    if !self.typed.is_empty() {
+                    if self.tool == Tool::Scale && !self.draft.points.is_empty() {
+                        let f = self.draft.factor;
+                        let text = match (self.draft.points.len(), self.typed.is_empty()) {
+                            (1, true) => "type a factor, or pick a reference".to_string(),
+                            (1, false) => format!("× {}▏", self.typed),
+                            (_, true) => format!("× {f:.3}"),
+                            (_, false) => format!("{}▏  (× {f:.3})", self.typed),
+                        };
+                        tag(&painter, s, &text);
+                    } else if !self.typed.is_empty() {
                         tag(&painter, s, &format!("{}▏  click to place", self.typed));
                     } else if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
                         tag(&painter, s, &format!("{:.0}°", self.draft.angle.to_degrees()));
@@ -2709,6 +2752,33 @@ impl KerfApp {
         }
     }
 
+    /// Scale factor now: after the base, a typed number is the factor; after
+    /// the reference, a typed number is the reference's new length, else
+    /// the cursor's distance from the base over the reference's.
+    fn scale_factor(&self, cursor: Option<DVec3>) -> f64 {
+        let d = &self.draft;
+        let typed = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0);
+        match (d.points.as_slice(), typed) {
+            ([_], Some(f)) => f,
+            ([_], None) => 1.0,
+            ([c, r, ..], Some(len)) => len / c.distance(*r).max(1e-12),
+            ([c, r, ..], None) => cursor.map_or(d.factor, |q| q.distance(*c) / c.distance(*r).max(1e-12)),
+            _ => 1.0,
+        }
+    }
+
+    /// Apply the typed factor (after the base) or length (after the reference).
+    fn scale_typed(&mut self) {
+        let f = self.scale_factor(None);
+        if self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0).is_none() {
+            return self.say("Type a number above 0", true);
+        }
+        self.typed.clear();
+        let ids = self.selection.iter().copied().collect();
+        let center = self.draft.points[0];
+        self.handle_step(Step::Done(Command::Scale { ids, center, factor: f }));
+    }
+
     /// Round or cut the corner under the cursor (click or Enter).
     fn apply_corner(&mut self) {
         match self.corner_preview.take() {
@@ -3133,6 +3203,10 @@ impl KerfApp {
         match &self.drag {
             Some(Drag::Move { ids, delta, .. }) => Preview { offset: Some((ids.clone(), *delta)), ..Preview::default() },
             Some(Drag::Grip { id, current, .. }) => Preview { replace: Some((*id, current.clone())), ..Preview::default() },
+            Some(Drag::Box { .. }) | None if self.tool == Tool::Scale && !self.draft.points.is_empty() && (self.draft.factor - 1.0).abs() > 1e-9 => {
+                let x = kerf_core::xform::Xform::scaling(self.draft.points[0], self.draft.factor);
+                Preview { xform: Some((self.selection.clone(), x)), ..Preview::default() }
+            }
             Some(Drag::Box { .. }) | None if self.tool == Tool::Rotate && self.draft.points.len() == 2 => {
                 let axis = self.draft.plane.unwrap_or(ViewKind::Top).plane_normal();
                 let x = kerf_core::xform::Xform::rotation(self.draft.points[0], axis, self.draft.angle);

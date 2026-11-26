@@ -183,7 +183,7 @@ pub fn build(
 /// A tessellation moved by a transform, for live previews (no kernel work).
 fn transform_tess(t: &Tessellation, x: &kerf_core::xform::Xform) -> Tessellation {
     let p = |v: &[f32; 3]| f3(x.point(DVec3::from(v.map(f64::from))));
-    let n = |v: &[f32; 3]| f3(x.vector(DVec3::from(v.map(f64::from))));
+    let n = |v: &[f32; 3]| f3(x.dir(DVec3::from(v.map(f64::from))));
     Tessellation {
         positions: t.positions.iter().map(p).collect(),
         normals: t.normals.iter().map(n).collect(),

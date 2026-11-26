@@ -28,6 +28,7 @@
 //! intersect 1 2       (keep only what all of them share; a result that falls
 //!                        apart becomes one object per separate solid)
 //! split 4             (break an older boolean result that fell apart into its pieces)
+//! scale 1 2 0,0 1.5     (objects, base point, factor: grows everything from the base)
 //! grip 3 2 15,9         (move curve 3's control point #2 to 15,9)
 //! join 1 2 3
 //! explode 4
@@ -69,6 +70,8 @@ pub enum Command {
     Boolean { op: BoolOp, targets: Vec<ObjectId>, tools: Vec<ObjectId> },
     /// Break boolean results made of separate solids into one object each.
     Split(Vec<ObjectId>),
+    /// Scale objects uniformly by `factor` about `center`.
+    Scale { ids: Vec<ObjectId>, center: DVec3, factor: f64 },
     /// Mirror objects across the line `a`-`b` in the plane with this normal.
     /// `keep` leaves the originals and adds mirrored copies.
     Mirror { ids: Vec<ObjectId>, a: DVec3, b: DVec3, normal: DVec3, keep: bool },
@@ -91,7 +94,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -204,6 +207,13 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 }
             };
             Command::Boolean { op, targets, tools }
+        }
+        "scale" => {
+            ensure!(args.len() >= 3, "scale needs objects, a base point and a factor: scale <id> ... x,y 1.5");
+            let factor: f64 = args[args.len() - 1].parse().context("factor must be a number (1.5 = 150%)")?;
+            let center = parse_point(args[args.len() - 2])?;
+            let ids = args[..args.len() - 2].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            Command::Scale { ids, center, factor }
         }
         "split" => {
             ensure!(!args.is_empty(), "split needs objects: split <id> ...");
@@ -497,6 +507,24 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             }
             let created = results.into_iter().map(|(r, name)| doc.add(&name, ObjectKind::Solid { recipe: r })).collect();
             Ok(Outcome::Changed { created, deleted: all })
+        }
+        Command::Scale { ids, center, factor } => {
+            ensure!(factor > 1e-9, "the factor must be more than 0");
+            ensure!(!ids.is_empty(), "nothing to scale");
+            let x = crate::xform::Xform::scaling(center, factor);
+            let kinds = ids
+                .iter()
+                .map(|id| doc.get(*id).map(|o| o.kind.transformed(&x)).ok_or_else(|| anyhow!("no object {id}")))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            for k in &kinds {
+                if let ObjectKind::Solid { recipe } = k {
+                    crate::kernel::build(recipe).map_err(|e| anyhow!("kernel couldn't scale it: {e}"))?;
+                }
+            }
+            for (id, k) in ids.iter().zip(kinds) {
+                doc.get_mut(*id).unwrap().kind = k;
+            }
+            Ok(Outcome::Modified(ids))
         }
         Command::Split(ids) => {
             let (mut created, mut deleted) = (Vec::new(), Vec::new());
@@ -1020,6 +1048,36 @@ mod tests {
         run(&mut d, "rect 20,0 30,10").unwrap();
         let r = d.last_id().unwrap();
         assert!(run(&mut d, &format!("fillet {r} 2 30,10")).is_ok());
+    }
+
+    #[test]
+    fn scale_command() {
+        use crate::kernel::tessellate_recipe;
+        let bbox = |d: &Document, id: ObjectId| match &d.get(id).unwrap().kind {
+            ObjectKind::Solid { recipe } => {
+                let t = tessellate_recipe(recipe).unwrap();
+                (t.min, t.max)
+            }
+            _ => panic!(),
+        };
+        let mut d = Document::new();
+        run(&mut d, "circle 10,0 2").unwrap();
+        run(&mut d, "sphere 0,0,5 5").unwrap();
+        run(&mut d, "box 20,0 30,10 4").unwrap();
+        run(&mut d, "fillet 3 1 25,0,4").unwrap();
+        assert!(matches!(run(&mut d, "scale 1 2 3 0,0 2").unwrap(), Outcome::Modified(_)));
+        // The circle moves out from the base and its radius doubles.
+        let Curve::Circle { center, radius, normal } = curve_of(&d, 1).unwrap().clone() else { panic!() };
+        assert!(center.distance(DVec3::new(20.0, 0.0, 0.0)) < 1e-9 && (radius - 4.0).abs() < 1e-9 && (normal.length() - 1.0).abs() < 1e-9);
+        // Sphere: radius 10 around (0,0,10).
+        let (min, max) = bbox(&d, 2);
+        assert!((max[2] - 20.0).abs() < 0.05 && (min[2] - 0.0).abs() < 0.05, "{min:?} {max:?}");
+        // Filleted box: 40..60 by 0..20 by 0..8, the fillet scaled with it.
+        let (min, max) = bbox(&d, 3);
+        assert!((min[0] - 40.0).abs() < 1e-3 && (max[0] - 60.0).abs() < 1e-3 && (max[2] - 8.0).abs() < 1e-3, "{min:?} {max:?}");
+        let ObjectKind::Solid { recipe: SolidRecipe::Fillet { radius, .. } } = &d.get(3).unwrap().kind else { panic!() };
+        assert!((radius - 2.0).abs() < 1e-9);
+        assert!(run(&mut d, "scale 1 0,0 0").is_err());
     }
 
     #[test]

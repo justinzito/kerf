@@ -1,4 +1,4 @@
-//! Rigid transforms of curves and solids (rotate and mirror): an
+//! Transforms of curves and solids (rotate, mirror, uniform scale): an
 //! affine map p -> M p + t, with directions mapped by M alone.
 
 use crate::curves::Seg;
@@ -29,6 +29,23 @@ impl Xform {
         Some(Self { m, t: 2.0 * n * n.dot(a) })
     }
 
+    /// Uniform scale by `factor` about `center`.
+    pub fn scaling(center: DVec3, factor: f64) -> Self {
+        let m = DMat3::from_diagonal(DVec3::splat(factor));
+        Self { m, t: center - m * center }
+    }
+
+    /// How much lengths grow (1 for rotations and mirrors). Kerf's
+    /// transforms are all similarities, so any axis tells.
+    pub fn scale(&self) -> f64 {
+        self.m.x_axis.length()
+    }
+
+    /// A direction (normal, axis), kept unit length.
+    pub fn dir(&self, v: DVec3) -> DVec3 {
+        (self.m * v).normalize_or_zero()
+    }
+
     /// True for a reflection (it turns right-handed into left-handed).
     pub fn flips(&self) -> bool {
         self.m.determinant() < 0.0
@@ -50,7 +67,7 @@ impl Seg {
             Seg::Line { a, b } => Seg::Line { a: p(a), b: p(b) },
             Seg::Arc { start, mid, end } => Seg::Arc { start: p(start), mid: p(mid), end: p(end) },
             Seg::Cubic { c } => Seg::Cubic { c: c.map(p) },
-            Seg::Circle { center, normal, radius } => Seg::Circle { center: p(center), normal: x.vector(normal), radius },
+            Seg::Circle { center, normal, radius } => Seg::Circle { center: p(center), normal: x.dir(normal), radius: radius * x.scale() },
         }
     }
 }
@@ -61,7 +78,9 @@ impl Curve {
         match self {
             Curve::Line { a, b } => Curve::Line { a: p(*a), b: p(*b) },
             Curve::Arc { start, mid, end } => Curve::Arc { start: p(*start), mid: p(*mid), end: p(*end) },
-            Curve::Circle { center, normal, radius } => Curve::Circle { center: p(*center), normal: x.vector(*normal), radius: *radius },
+            Curve::Circle { center, normal, radius } => {
+                Curve::Circle { center: p(*center), normal: x.dir(*normal), radius: *radius * x.scale() }
+            }
             Curve::Polyline { points, closed } => Curve::Polyline { points: points.iter().map(|q| p(*q)).collect(), closed: *closed },
             Curve::Bezier { nodes, closed } => Curve::Bezier {
                 nodes: nodes.iter().map(|n| BezierNode { p: p(n.p), h_in: p(n.h_in), h_out: p(n.h_out) }).collect(),
@@ -80,21 +99,21 @@ impl SolidRecipe {
                 holes: holes.iter().map(|h| h.transformed(x)).collect(),
                 direction: x.vector(*direction),
             },
-            SolidRecipe::Sphere { center, radius } => SolidRecipe::Sphere { center: x.point(*center), radius: *radius },
+            SolidRecipe::Sphere { center, radius } => SolidRecipe::Sphere { center: x.point(*center), radius: *radius * x.scale() },
             SolidRecipe::Cone { base, axis, base_radius, top_radius } => SolidRecipe::Cone {
                 base: x.point(*base),
                 axis: x.vector(*axis),
-                base_radius: *base_radius,
-                top_radius: *top_radius,
+                base_radius: *base_radius * x.scale(),
+                top_radius: *top_radius * x.scale(),
             },
             SolidRecipe::Torus { center, normal, major, minor } => {
-                SolidRecipe::Torus { center: x.point(*center), normal: x.vector(*normal), major: *major, minor: *minor }
+                SolidRecipe::Torus { center: x.point(*center), normal: x.dir(*normal), major: *major * x.scale(), minor: *minor * x.scale() }
             }
             SolidRecipe::Revolve { profile, holes, origin, axis, angle } => SolidRecipe::Revolve {
                 profile: profile.transformed(x),
                 holes: holes.iter().map(|h| h.transformed(x)).collect(),
                 origin: x.point(*origin),
-                axis: x.vector(*axis),
+                axis: x.dir(*axis),
                 // A mirrored turn runs the other way about the mirrored axis.
                 angle: if x.flips() { -*angle } else { *angle },
             },
@@ -107,12 +126,12 @@ impl SolidRecipe {
             SolidRecipe::Fillet { base, edges, radius } => SolidRecipe::Fillet {
                 base: Box::new(base.transformed(x)),
                 edges: edges.iter().map(|p| x.point(*p)).collect(),
-                radius: *radius,
+                radius: *radius * x.scale(),
             },
             SolidRecipe::Chamfer { base, edges, distance } => SolidRecipe::Chamfer {
                 base: Box::new(base.transformed(x)),
                 edges: edges.iter().map(|p| x.point(*p)).collect(),
-                distance: *distance,
+                distance: *distance * x.scale(),
             },
         }
     }
