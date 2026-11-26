@@ -36,6 +36,15 @@ pub fn take_commands() -> Option<(String, Vec<String>)> {
     Some((id, cmds))
 }
 
+/// Claude's "I'm working" note (`kerf live`/`look`/`send` refresh it, `kerf
+/// send "busy ..."` sets what it says). Some(label) while under 30 s old.
+pub fn claude_busy() -> Option<String> {
+    let text = std::fs::read_to_string(dir().join("claude-busy.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let at = v["at_ms"].as_f64()? as u128;
+    (now_ms().saturating_sub(at) < 30_000).then(|| v["label"].as_str().unwrap_or("").to_string())
+}
+
 /// True once per `kerf look` request (the request file is consumed).
 pub fn take_look_request() -> bool {
     std::fs::remove_file(dir().join("look-request")).is_ok()

@@ -205,6 +205,8 @@ pub struct KerfApp {
     measure_pts: Vec<DVec3>,
     measures: Vec<Measurement>,
     measure_hover: Option<(usize, Measurement)>,
+    /// Claude is working (its note is fresh): what it says it's doing.
+    claude_busy: Option<String>,
     /// Polygon tool: sides and what the size means, kept between uses.
     poly_sides: usize,
     poly_size: kerf_core::geom::PolySize,
@@ -320,6 +322,7 @@ impl KerfApp {
             measure_pts: Vec::new(),
             measures: Vec::new(),
             measure_hover: None,
+            claude_busy: None,
             poly_sides: 6,
             poly_size: kerf_core::geom::PolySize::Corner,
             corner_editing: false,
@@ -1212,7 +1215,24 @@ impl KerfApp {
                 // lays out right to left), not centered in the gap.
                 if SHOW_COMMAND_BAR {
                     ui.add_space(8.0);
-                    self.command_box(ui);
+                    // Its own scope: the text field inside is placed by hand,
+                    // which would otherwise drag the layout cursor into the box.
+                    ui.scope(|ui| self.command_box(ui));
+                }
+                // Claude at work: a pulsing violet dot and what it's doing.
+                if let Some(label) = self.claude_busy.clone() {
+                    ui.add_space(14.0);
+                    let text = if label.is_empty() { "Claude is working".to_string() } else { format!("Claude: {label}") };
+                    let text: String = if text.chars().count() > 48 { text.chars().take(47).chain(['…']).collect() } else { text };
+                    let galley = ui.painter().layout_no_wrap(text, FontId::proportional(12.0), annotate::CLAUDE_INK);
+                    let (r, _) = ui.allocate_exact_size(vec2(galley.size().x + 22.0, 24.0), Sense::hover());
+                    let t = ui.input(|i| i.time);
+                    let pulse = (0.5 + 0.5 * (t * 4.0).sin()) as f32;
+                    let dot = r.left_center() + vec2(6.0, 0.0);
+                    ui.painter().circle_filled(dot, 4.0 + 3.0 * pulse, annotate::CLAUDE_INK.gamma_multiply(0.25 * (1.0 - pulse)));
+                    ui.painter().circle_filled(dot, 4.0, annotate::CLAUDE_INK);
+                    ui.painter().galley(Pos2::new(r.left() + 18.0, r.center().y - galley.size().y / 2.0), galley, annotate::CLAUDE_INK);
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
                 }
             });
         });
@@ -3288,6 +3308,7 @@ impl KerfApp {
         ctx.request_repaint_after(Duration::from_millis(300));
         if self.look_checked.elapsed() > Duration::from_millis(250) {
             self.look_checked = Instant::now();
+            self.claude_busy = live::claude_busy();
             if live::take_look_request() {
                 self.shot_pending = true;
                 self.live_key = 0;

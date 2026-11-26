@@ -125,11 +125,28 @@ fn now_ms() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
+/// Claude-at-work indicator: `claude-busy.json` with a timestamp and an
+/// optional "what I'm doing". The app pulses a dot while it's under 30 s old.
+/// `label` None keeps the label already there (looks and sends just refresh).
+fn touch_busy(label: Option<&str>) {
+    let dir = live_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("claude-busy.json");
+    let keep = read_json(&path).ok().and_then(|v| v["label"].as_str().map(String::from));
+    let label = label.map(String::from).or(keep).unwrap_or_default();
+    let _ = std::fs::write(path, serde_json::json!({ "at_ms": now_ms() as u64, "label": label }).to_string());
+}
+
+fn busy_off() {
+    let _ = std::fs::remove_file(live_dir().join("claude-busy.json"));
+}
+
 fn read_json(path: &std::path::Path) -> anyhow::Result<Value> {
     Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
 }
 
 fn live(raw: bool) -> anyhow::Result<()> {
+    touch_busy(None);
     let dir = live_dir();
     let state = read_json(&dir.join("state.json")).context("no live state; is the Kerf app running?")?;
     if raw {
@@ -190,6 +207,7 @@ fn live(raw: bool) -> anyhow::Result<()> {
 }
 
 fn look() -> anyhow::Result<()> {
+    touch_busy(None);
     let dir = live_dir();
     std::fs::create_dir_all(&dir)?;
     let asked = now_ms();
@@ -211,6 +229,25 @@ fn look() -> anyhow::Result<()> {
 }
 
 fn send(commands: Vec<String>) -> anyhow::Result<()> {
+    // `busy <what I'm doing>` / `busy off` are handled here, not by the app.
+    let (busy, commands): (Vec<String>, Vec<String>) =
+        commands.into_iter().partition(|c| c.split_whitespace().next() == Some("busy"));
+    for b in &busy {
+        let rest = b.trim_start_matches("busy").trim();
+        if rest == "off" {
+            busy_off();
+            println!("{b} -> indicator off");
+        } else {
+            touch_busy(Some(rest));
+            println!("{b} -> indicator on");
+        }
+    }
+    if commands.is_empty() {
+        return Ok(());
+    }
+    if !busy.iter().any(|b| b.trim_end().ends_with("off")) {
+        touch_busy(None);
+    }
     let dir = live_dir();
     std::fs::create_dir_all(&dir)?;
     let id = format!("{}-{}", now_ms(), std::process::id());
