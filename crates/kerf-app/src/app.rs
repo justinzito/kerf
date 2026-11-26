@@ -39,6 +39,8 @@ enum Group {
     Round,
     /// Fillet / Chamfer.
     Edge,
+    /// Join / Explode (actions on the selected curves, not tools).
+    Ops,
 }
 
 impl Group {
@@ -48,7 +50,7 @@ impl Group {
             Group::Rect => &[Tool::Rectangle, Tool::Polygon],
             Group::Round => &[Tool::Circle, Tool::Ellipse],
             Group::Edge => &[Tool::Fillet, Tool::Chamfer],
-            Group::Prim | Group::Bool => &[],
+            Group::Prim | Group::Bool | Group::Ops => &[],
         }
     }
 
@@ -165,6 +167,8 @@ pub struct KerfApp {
     prim: Prim,
     /// The tool each two-tool toolbar button shows (Rect, Round, Edge groups).
     group_pick: [Tool; 3],
+    /// Join/Explode button: which action it shows (false = Join).
+    ops_explode: bool,
     /// The boolean the toolbar's boolean button runs (its flyout picks another).
     bool_op: BoolOp,
     /// Which toolbar flyout `prim_menu` is showing.
@@ -286,6 +290,7 @@ impl KerfApp {
             tool: Tool::Select,
             prim: Prim::Box,
             group_pick: [Tool::Rectangle, Tool::Circle, Tool::Fillet],
+            ops_explode: false,
             bool_op: BoolOp::Union,
             menu_group: Group::Prim,
             prim_menu: None,
@@ -802,6 +807,16 @@ impl KerfApp {
             .collect()
     }
 
+    /// Join or Explode the selected curves; the toolbar button then shows it.
+    fn run_op(&mut self, explode: bool) {
+        self.ops_explode = explode;
+        if explode {
+            self.explode_selection();
+        } else {
+            self.join_selection();
+        }
+    }
+
     fn join_selection(&mut self) {
         let ids = self.selected_curves();
         if ids.len() < 2 {
@@ -1313,14 +1328,10 @@ impl KerfApp {
             self.flyout_button(ui, Group::Rect);
             self.flyout_button(ui, Group::Round);
             self.primitive_button(ui);
+            self.flyout_button(ui, Group::Edge);
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Trim);
-            if IconButton::new(Icon::Join, "Join selected curves  J").tool().show(ui).clicked() {
-                self.join_selection();
-            }
-            if IconButton::new(Icon::Explode, "Explode selected curves  X").tool().show(ui).clicked() {
-                self.explode_selection();
-            }
+            self.flyout_button(ui, Group::Ops);
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Rotate);
             tool_btn(self, ui, Tool::Mirror);
@@ -1330,8 +1341,6 @@ impl KerfApp {
             tool_btn(self, ui, Tool::Revolve);
             widgets::hdivider(ui);
             self.flyout_button(ui, Group::Bool);
-            widgets::hdivider(ui);
-            self.flyout_button(ui, Group::Edge);
         });
     }
 
@@ -2447,6 +2456,18 @@ impl KerfApp {
     /// A toolbar button that runs its group's current tool on click, and
     /// opens the group's menu when held or right-clicked.
     fn flyout_button(&mut self, ui: &mut egui::Ui, group: Group) {
+        if group == Group::Ops {
+            let (icon, tip) = if self.ops_explode {
+                (Icon::Explode, "Explode selected curves  X\nHold or right-click for Join")
+            } else {
+                (Icon::Join, "Join selected curves  J\nHold or right-click for Explode")
+            };
+            let resp = IconButton::new(icon, tip).tool().show(ui);
+            if self.flyout_press(ui, &resp, group) {
+                self.run_op(self.ops_explode);
+            }
+            return;
+        }
         let (tool, on) = match group {
             Group::Prim => (Tool::Primitive(self.prim), matches!(self.tool, Tool::Primitive(_))),
             Group::Bool => (Tool::Boolean(self.bool_op), matches!(self.tool, Tool::Boolean(_))),
@@ -2455,12 +2476,19 @@ impl KerfApp {
         let key = tool.shortcut().map(|c| format!("  {c}")).unwrap_or_default();
         let tip = format!("{}{key}\nHold or right-click for more", tool.name());
         let resp = IconButton::new(tool.icon(), tip).tool().strong(on).show(ui);
+        if self.flyout_press(ui, &resp, group) {
+            self.set_tool(tool);
+        }
+    }
+
+    /// Shared by the flyout buttons: the corner mark, and hold or right-click
+    /// to open the group's menu beside the button. True for a plain click.
+    fn flyout_press(&mut self, ui: &egui::Ui, resp: &egui::Response, group: Group) -> bool {
         // Flyout mark in the corner, like Illustrator's tool groups.
         let r = resp.rect;
-        let mark = theme::MUTED;
         ui.painter().add(egui::Shape::convex_polygon(
             vec![r.right_bottom() + vec2(-4.0, -10.0), r.right_bottom() + vec2(-4.0, -4.0), r.right_bottom() + vec2(-10.0, -4.0)],
-            mark,
+            theme::MUTED,
             Stroke::NONE,
         ));
         if resp.is_pointer_button_down_on() {
@@ -2477,9 +2505,7 @@ impl KerfApp {
             self.prim_menu_held = false;
             self.menu_group = group;
         }
-        if resp.clicked() && self.prim_menu.is_none() {
-            self.set_tool(tool);
-        }
+        resp.clicked() && self.prim_menu.is_none()
     }
 
     fn primitive_menu(&mut self, ctx: &egui::Context) {
@@ -2494,6 +2520,7 @@ impl KerfApp {
                 BoolOp::ALL.iter().map(|o| (tools::bool_icon(*o), o.name())).collect(),
                 BoolOp::ALL.iter().position(|o| *o == self.bool_op).unwrap_or(0),
             ),
+            Group::Ops => (vec![(Icon::Join, "Join  J"), (Icon::Explode, "Explode  X")], self.ops_explode as usize),
             g => (
                 g.tools().iter().map(|t| (t.icon(), t.name())).collect(),
                 g.tools().iter().position(|t| *t == self.group_pick[g.index()]).unwrap_or(0),
@@ -2540,6 +2567,7 @@ impl KerfApp {
                     self.bool_op = BoolOp::ALL[k];
                     self.set_tool(Tool::Boolean(self.bool_op));
                 }
+                Group::Ops => self.run_op(k == 1),
                 g => self.set_tool(g.tools()[k]),
             }
             return;

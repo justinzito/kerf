@@ -88,7 +88,12 @@ fn prims(icon: Icon) -> &'static [Prim] {
             Rect(10.6, 10.6, 2.8, 2.8),
             Rect(18.6, 4.6, 2.8, 2.8),
         ],
-        Icon::Extrude => &[Path("M12 3l8 4.5v9L12 21l-8-4.5v-9z", false), Path("M4 7.5l8 4.5 8-4.5M12 12v9", false)],
+        // A low slab with an arrow rising from its top face.
+        Icon::Extrude => &[
+            Path("M3 14.5L12 10l9 4.5L12 19z", false),
+            Path("M3 14.5V18l9 4.5 9-4.5v-3.5M12 19v3.5", false),
+            Path("M12 14.5V2.5M8.5 6L12 2.5 15.5 6", false),
+        ],
         // Mirror: a curve and its reflection across a dashed line.
         // A small square growing into a big one from a shared corner.
         Icon::Scale => &[Rect(3.0, 13.0, 8.0, 8.0), Path("M3 21V3h18v18H11", false), Path("M11 13l6-6M13 7h4v4", false)],
