@@ -35,6 +35,10 @@
 //! polygon 0,0 6 10 [flats|side]   (center, sides, size: corner radius by default)
 //! ellipse 0,0 10 5 [30]  (center, two radii, optional rotation in degrees; Top plane)
 //! ellipsoid 0,0,5 10 6 4 (center, radii along x, y, z)
+//! cut 4 -2 [7]          (extrude curve 4 by -2 and subtract it from the solids it meets, or 7)
+//! boss 4 3 [7]          (extrude curve 4 by 3 and join it to the solids it meets, or 7)
+//! hole 10,6,6 5 8 [-z] [7]   (drill ⌀5, 8 deep, from a point on a surface; default straight down)
+//! recess torx T6 0,0,4 1   /  recess hex 2.5 0,0,4 2   (drive socket, depth, down from the point)
 //! box 0,0 10,5 3        (corners on the Top plane, then height)
 //! cylinder 0,0 4 10     (center, radius, height)
 //! sphere 0,0,5 5        (center, radius)
@@ -73,6 +77,12 @@ pub enum Command {
     Boolean { op: BoolOp, targets: Vec<ObjectId>, tools: Vec<ObjectId> },
     /// Break boolean results made of separate solids into one object each.
     Split(Vec<ObjectId>),
+    /// Extrude a curve and subtract it from (or `join` it to) solids: the
+    /// given ones, or every solid it overlaps.
+    Feature { curve: ObjectId, distance: f64, join: bool, targets: Vec<ObjectId> },
+    /// A cutting solid (hole, recess) subtracted from the given solids, or the
+    /// ones it overlaps.
+    CutWith { cutter: SolidRecipe, targets: Vec<ObjectId>, what: &'static str },
     /// Scale objects uniformly by `factor` about `center`.
     Scale { ids: Vec<ObjectId>, center: DVec3, factor: f64 },
     /// Mirror objects across the line `a`-`b` in the plane with this normal.
@@ -97,7 +107,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -210,6 +220,52 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 }
             };
             Command::Boolean { op, targets, tools }
+        }
+        "cut" | "boss" => {
+            ensure!(args.len() >= 2, "{name} needs a curve and a distance: {name} <curve> -2 [<solid> ...]");
+            let curve = parse_id(args[0], doc)?;
+            let distance: f64 = args[1].parse().context("distance must be a number")?;
+            let targets = args[2..].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            Command::Feature { curve, distance, join: name == "boss", targets }
+        }
+        "hole" => {
+            ensure!(args.len() >= 3, "hole needs a point on a surface, a diameter and a depth: hole x,y,z 5 8 [-z] [<solid>]");
+            let at = parse_point(args[0])?;
+            let dia: f64 = args[1].parse().context("diameter must be a number")?;
+            let depth: f64 = args[2].parse().context("depth must be a number")?;
+            ensure!(dia > 0.0 && depth > 0.0, "diameter and depth must be positive");
+            let (axis, rest) = axis_arg(&args[3..]);
+            let targets = rest.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            let profile = Curve::Circle { center: at - axis * OVERSHOOT, normal: axis, radius: dia / 2.0 };
+            Command::CutWith { cutter: SolidRecipe::Extrude { profile, holes: vec![], direction: axis * (depth + OVERSHOOT) }, targets, what: "hole" }
+        }
+        "recess" => {
+            ensure!(args.len() >= 4, "recess needs a kind, size, point and depth: recess torx T6 x,y,z 1 | recess hex 2.5 x,y,z 2");
+            let at = parse_point(args[2])?;
+            let depth: f64 = args[3].parse().context("depth must be a number")?;
+            ensure!(depth > 0.0, "depth must be positive");
+            let (axis, rest) = axis_arg(&args[4..]);
+            let targets = rest.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            let top = at - axis * OVERSHOOT;
+            let profile = match args[0].to_ascii_lowercase().as_str() {
+                "torx" => {
+                    let size = args[1].to_ascii_uppercase();
+                    let (_, a, b) = crate::geom::TORX
+                        .iter()
+                        .find(|t| t.0 == size)
+                        .ok_or_else(|| anyhow!("unknown Torx size {size} (T5-T60)"))?;
+                    crate::geom::torx(top, axis, *a, *b)
+                }
+                "hex" => {
+                    // Hex socket sized across flats, a flat along the first axis.
+                    let af: f64 = args[1].parse().context("hex size (across flats) must be a number")?;
+                    let (u, _) = crate::geom::basis(axis);
+                    let r = crate::geom::PolySize::Flats.circumradius(6, af);
+                    crate::geom::regular_polygon(top, axis, u, 6, r)
+                }
+                k => bail!("unknown recess `{k}` (torx or hex)"),
+            };
+            Command::CutWith { cutter: SolidRecipe::Extrude { profile, holes: vec![], direction: axis * (depth + OVERSHOOT) }, targets, what: "recess" }
         }
         "polygon" => {
             ensure!(args.len() >= 3, "polygon needs a center, sides and a size: polygon x,y 6 10 [flats|side]");
@@ -548,6 +604,30 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             let created = results.into_iter().map(|(r, name)| doc.add(&name, ObjectKind::Solid { recipe: r })).collect();
             Ok(Outcome::Changed { created, deleted: all })
         }
+        Command::Feature { curve, distance, join, targets } => {
+            ensure!(distance.abs() > 1e-9, "distance can't be zero");
+            curve_of(doc, curve)?;
+            let made = apply(Command::Extrude { ids: vec![curve], distance }, doc)?;
+            let tools: Vec<ObjectId> = match made {
+                Outcome::Created(id) => vec![id],
+                Outcome::Changed { created, .. } => created,
+                _ => bail!("extrude made nothing"),
+            };
+            let targets = if targets.is_empty() { overlapping(doc, &tools) } else { targets };
+            ensure!(!targets.is_empty(), "the {} doesn't touch any solid; name one: {} {curve} {distance} <solid>", if join { "boss" } else { "cut" }, if join { "boss" } else { "cut" });
+            let op = if join { BoolOp::Union } else { BoolOp::Subtract };
+            apply(Command::Boolean { op, targets, tools }, doc)
+        }
+        Command::CutWith { cutter, targets, what } => {
+            crate::kernel::build(&cutter).map_err(|e| anyhow!("couldn't build the {what}: {e}"))?;
+            let tool = doc.add("Cutter", ObjectKind::Solid { recipe: cutter });
+            let targets = if targets.is_empty() { overlapping(doc, &[tool]) } else { targets };
+            if targets.is_empty() {
+                doc.remove(tool);
+                bail!("the {what} doesn't reach any solid (is the point on a surface?)");
+            }
+            apply(Command::Boolean { op: BoolOp::Subtract, targets, tools: vec![tool] }, doc)
+        }
         Command::Scale { ids, center, factor } => {
             ensure!(factor > 1e-9, "the factor must be more than 0");
             ensure!(!ids.is_empty(), "nothing to scale");
@@ -747,6 +827,47 @@ pub fn check_revolve_profile(c: &Curve, a: DVec3, dir: DVec3) -> Result<(), Stri
     Ok(())
 }
 
+/// Cutters start this far above the surface so they don't share a face with it.
+const OVERSHOOT: f64 = 0.05;
+
+/// An optional direction word (x, -x, y, -y, z, -z) at the front of `args`;
+/// straight down by default.
+fn axis_arg<'a>(args: &'a [&'a str]) -> (DVec3, &'a [&'a str]) {
+    let axis = match args.first().map(|a| a.to_ascii_lowercase()) {
+        Some(a) if a == "x" || a == "+x" => Some(DVec3::X),
+        Some(a) if a == "-x" => Some(DVec3::NEG_X),
+        Some(a) if a == "y" || a == "+y" => Some(DVec3::Y),
+        Some(a) if a == "-y" => Some(DVec3::NEG_Y),
+        Some(a) if a == "z" || a == "+z" => Some(DVec3::Z),
+        Some(a) if a == "-z" => Some(DVec3::NEG_Z),
+        _ => None,
+    };
+    match axis {
+        Some(d) => (d, &args[1..]),
+        None => (DVec3::NEG_Z, args),
+    }
+}
+
+/// Solids (other than `tools`) whose bounding box overlaps any tool's.
+fn overlapping(doc: &mut Document, tools: &[ObjectId]) -> Vec<ObjectId> {
+    let bbox = |doc: &Document, id: ObjectId| -> Option<(DVec3, DVec3)> {
+        let ObjectKind::Solid { recipe } = &doc.get(id)?.kind else { return None };
+        let t = crate::kernel::tessellate_recipe(recipe).ok()?;
+        Some((DVec3::from(t.min.map(f64::from)), DVec3::from(t.max.map(f64::from))))
+    };
+    let tool_boxes: Vec<_> = tools.iter().filter_map(|t| bbox(doc, *t)).collect();
+    doc.objects
+        .iter()
+        .filter(|o| !tools.contains(&o.id) && matches!(o.kind, ObjectKind::Solid { .. }))
+        .map(|o| o.id)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter(|id| {
+            bbox(doc, *id).is_some_and(|(lo, hi)| tool_boxes.iter().any(|(tl, th)| lo.cmple(*th + 1e-6).all() && tl.cmple(hi + 1e-6).all()))
+        })
+        .collect()
+}
+
 fn obj_recipe(obj: &crate::doc::Object) -> SolidRecipe {
     match &obj.kind {
         ObjectKind::Solid { recipe } => recipe.clone(),
@@ -815,6 +936,50 @@ pub fn parse_node(s: &str) -> anyhow::Result<BezierNode> {
         (None, None) => (p, p),
     };
     Ok(BezierNode { p, h_in, h_out })
+}
+
+/// Run lines in order as one batch. `$1`, `$2`, … stand for the objects
+/// created earlier in the batch (in order) and `$last` for the latest, so a
+/// multi-step build needs no ids up front. New solids are built right away
+/// so a bad one fails here. Returns one report line per command; on error
+/// the document may be part-way (callers keep a copy to restore).
+pub fn run_batch(doc: &mut Document, lines: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut made: Vec<ObjectId> = Vec::new();
+    let mut out = Vec::new();
+    for line in lines {
+        let line = line
+            .split_whitespace()
+            .map(|w| match w.strip_prefix('$') {
+                Some("last") => made.last().map(|id| id.to_string()).ok_or_else(|| anyhow!("`$last`: nothing created yet in this batch")),
+                Some(n) if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() => {
+                    let k: usize = n.parse().unwrap();
+                    made.get(k.wrapping_sub(1)).map(|id| id.to_string()).ok_or_else(|| anyhow!("`${k}`: only {} object(s) created so far in this batch", made.len()))
+                }
+                _ => Ok(w.to_string()),
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+            .with_context(|| format!("in `{line}`"))?
+            .join(" ");
+        let outcome = parse(&line, doc).and_then(|c| apply(c, doc)).with_context(|| format!("in `{line}`"))?;
+        let created: Vec<ObjectId> = match &outcome {
+            Outcome::Created(id) => vec![*id],
+            Outcome::Changed { created, .. } => created.clone(),
+            _ => vec![],
+        };
+        for id in &created {
+            if let Some(ObjectKind::Solid { recipe }) = doc.get(*id).map(|o| &o.kind) {
+                crate::kernel::build(recipe).with_context(|| format!("in `{line}`: kernel couldn't build it"))?;
+            }
+        }
+        made.extend(created);
+        out.push(match outcome {
+            Outcome::Created(id) => format!("{line} -> created #{id}"),
+            Outcome::Deleted(ids) => format!("{line} -> deleted {ids:?}"),
+            Outcome::Modified(ids) => format!("{line} -> modified {ids:?}"),
+            Outcome::Changed { created, deleted } => format!("{line} -> created {created:?}, removed {deleted:?}"),
+        });
+    }
+    Ok(out)
 }
 
 fn parse_id(s: &str, doc: &Document) -> anyhow::Result<ObjectId> {
@@ -1146,6 +1311,52 @@ mod tests {
         let t = crate::kernel::tessellate_recipe(recipe).unwrap();
         let ok = (t.max[0] - 10.0).abs() < 0.05 && (t.max[1] - 6.0).abs() < 0.05 && (t.max[2] - 9.0).abs() < 0.05 && (t.min[2] - 1.0).abs() < 0.05;
         assert!(ok, "{:?} {:?}", t.min, t.max);
+    }
+
+    #[test]
+    fn batch_refers_back_to_what_it_made() {
+        let mut d = Document::new();
+        run(&mut d, "box 0,0 10,10 4").unwrap();
+        // Draw a square on top, join nothing, extrude it down and cut: one batch.
+        let lines: Vec<String> = ["rect 3,3,4.5 7,7,4.5", "extrude $1 -1.5", "subtract 1 $last"].iter().map(|s| s.to_string()).collect();
+        let out = run_batch(&mut d, &lines).unwrap();
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(out[1].starts_with("extrude 2 -1.5"), "{out:?}");
+        assert_eq!(d.objects.len(), 1, "the extrude used up its profile and the cut merged into the box");
+        // Bad references are clear errors.
+        let bad = run_batch(&mut d, &["move $3 1,0".to_string()]).unwrap_err().to_string();
+        assert!(bad.contains("$3"), "{bad}");
+    }
+
+    #[test]
+    fn cut_boss_hole_and_recess() {
+        let volume = |d: &Document, id: ObjectId| match &d.get(id).unwrap().kind {
+            ObjectKind::Solid { recipe } => crate::kernel::inspect(recipe).unwrap()["volume"].as_f64().unwrap(),
+            _ => panic!(),
+        };
+        let mut d = Document::new();
+        run(&mut d, "box 0,0 20,12 6").unwrap();
+        // Cut a 4x4 pocket 2 deep from a square drawn on the top face.
+        let out = run_batch(&mut d, &["rect 2,2,6 6,6,6".into(), "cut $1 -2".into()]).unwrap();
+        assert!(out[1].contains("removed"), "{out:?}");
+        let id = d.last_id().unwrap();
+        assert!((volume(&d, id) - (1440.0 - 32.0)).abs() < 0.01);
+        // Boss: a 2x2 block 3 tall on top, joined.
+        run_batch(&mut d, &["rect 14,4,6 16,6,6".into(), "boss $1 3".into()]).unwrap();
+        let id = d.last_id().unwrap();
+        assert!((volume(&d, id) - (1440.0 - 32.0 + 12.0)).abs() < 0.01);
+        // Hole ⌀4, 5 deep, from the top face.
+        run(&mut d, "hole 10,8,6 4 5").unwrap();
+        let id = d.last_id().unwrap();
+        let hole = std::f64::consts::PI * 4.0 * 5.0;
+        assert!((volume(&d, id) - (1420.0 - hole)).abs() < 0.05, "{}", volume(&d, id));
+        // Torx T6 recess and a hex socket; unknown sizes are clear errors.
+        assert!(run(&mut d, "recess torx T6 4,10,6 1").is_ok());
+        assert!(run(&mut d, "recess hex 2.5 16,10,6 2").is_ok());
+        assert!(run(&mut d, "recess torx T99 4,10,6 1").unwrap_err().to_string().contains("T99"));
+        // Far from any solid: refused.
+        assert!(run(&mut d, "hole 100,100,0 2 2").unwrap_err().to_string().contains("doesn't reach"));
+        assert_eq!(d.objects.len(), 1);
     }
 
     #[test]

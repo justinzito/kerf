@@ -310,6 +310,12 @@ impl Face {
         dvec3(normal.X(), normal.Y(), normal.Z())
     }
 
+    /// Kerf: the face's surface type, e.g. "Geom_Plane", "Geom_CylindricalSurface".
+    pub fn surface_kind(&self) -> String {
+        let surface = ffi::b_rep::BRep_Tool_Surface(&self.inner);
+        ffi::standard::type_name(ffi::geom::DynamicType(&surface))
+    }
+
     pub fn normal_at_center(&self) -> DVec3 {
         let center = self.center_of_mass();
         self.normal_at(center)

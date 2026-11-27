@@ -161,6 +161,85 @@ pub fn snap_to_edges(recipe: &SolidRecipe, pts: &[DVec3], within: f64) -> anyhow
         .collect()
 }
 
+/// A solid's real faces and edges, for `kerf inspect`: what each face is
+/// (plane, cylinder...), where it is and which way it faces; each edge's
+/// kind, ends, length and radius. Plus overall size and volume.
+pub fn inspect(recipe: &SolidRecipe) -> anyhow::Result<serde_json::Value> {
+    use serde_json::json;
+    let r3 = |p: DVec3| [p.x, p.y, p.z].map(|v| (v * 1000.0).round() / 1000.0 + 0.0);
+    let shape = build(recipe)?;
+    let t = tessellate_with(&shape, 0.01, matches!(recipe, SolidRecipe::Boolean { .. }))?;
+    let kind = |k: &str| {
+        match k {
+            "Geom_Plane" => "plane",
+            "Geom_CylindricalSurface" => "cylinder",
+            "Geom_ConicalSurface" => "cone",
+            "Geom_SphericalSurface" => "sphere",
+            "Geom_ToroidalSurface" => "torus",
+            "Geom_SurfaceOfRevolution" => "revolved",
+            "Geom_SurfaceOfLinearExtrusion" => "extruded",
+            "Geom_BSplineSurface" => "freeform",
+            _ => "other",
+        }
+        .to_string()
+    };
+    let faces: Vec<_> = shape
+        .faces()
+        .enumerate()
+        .map(|(i, f)| {
+            let k = kind(&f.surface_kind());
+            let mut v = json!({ "face": i + 1, "kind": k, "center": r3(o2d(f.center_of_mass())), "area": (f.surface_area() * 1000.0).round() / 1000.0 });
+            // Only planes: a round face's center of mass is off the surface (a
+            // hole wall's is on its axis), where OCC's projection throws.
+            if k == "plane" {
+                let n = o2d(f.normal_at_center()).normalize_or_zero();
+                v["normal"] = json!(r3(n));
+            }
+            v
+        })
+        .collect();
+    let edges: Vec<_> = t
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let pts: Vec<DVec3> = e.iter().map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)).collect();
+            let length: f64 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+            let closed = pts.len() > 2 && pts[0].distance(*pts.last().unwrap()) < 1e-6;
+            // Circular if every point is on one circle (and so are the segment middles).
+            let radius = (pts.len() >= 8)
+                .then(|| {
+                    let n = pts.len();
+                    let f = crate::geom::arc_frame(pts[0], pts[n / 3], pts[2 * n / 3])?;
+                    let on = |p: DVec3, tol: f64| (p.distance(f.center) - f.radius).abs() < tol;
+                    (pts.iter().all(|p| on(*p, 1e-3 * f.radius.max(1.0))) && pts.windows(2).all(|w| on((w[0] + w[1]) * 0.5, (0.02 * f.radius).max(0.02))))
+                        .then_some((f.radius, f.center))
+                })
+                .flatten();
+            let mut v = json!({
+                "edge": i + 1,
+                "kind": if radius.is_some() { if closed { "circle" } else { "arc" } } else if pts.len() == 2 { "line" } else { "curve" },
+                "start": r3(pts[0]),
+                "end": r3(*pts.last().unwrap()),
+                "middle": r3(polyline_mid(&pts).unwrap_or_default()),
+                "length": (length * 1000.0).round() / 1000.0,
+            });
+            if let Some((r, c)) = radius {
+                v["radius"] = json!((r * 1000.0).round() / 1000.0);
+                v["center"] = json!(r3(c));
+            }
+            v
+        })
+        .collect();
+    Ok(json!({
+        "bbox": { "min": t.min, "max": t.max },
+        "size": [t.max[0] - t.min[0], t.max[1] - t.min[1], t.max[2] - t.min[2]],
+        "volume": (shape.volume() * 1000.0).round() / 1000.0,
+        "faces": faces,
+        "edges": edges,
+    }))
+}
+
 fn o2d(v: OVec3) -> DVec3 {
     DVec3::new(v.x, v.y, v.z)
 }
@@ -841,6 +920,26 @@ mod tests {
             assert!(x.abs().min(y.abs()).min(z.abs()) < 1e-4, "{p:?}");
             assert!(((x / 10.0).powi(2) + (y / 6.0).powi(2) + (z / 4.0).powi(2) - 1.0).abs() < 1e-4, "{p:?}");
         }
+    }
+
+    #[test]
+    fn inspect_a_box_with_a_hole() {
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        let profile = Curve::Polyline { points: vec![v(0.0, 0.0), v(20.0, 0.0), v(20.0, 12.0), v(0.0, 12.0)], closed: true };
+        let hole = Curve::Circle { center: v(10.0, 6.0), normal: DVec3::Z, radius: 3.0 };
+        let r = SolidRecipe::Extrude { profile, holes: vec![hole], direction: DVec3::Z * 6.0 };
+        let j = inspect(&r).unwrap();
+        let faces = j["faces"].as_array().unwrap();
+        // 6 box faces + the hole wall.
+        assert_eq!(faces.iter().filter(|f| f["kind"] == "plane").count(), 6, "{j:#}");
+        assert!(faces.iter().any(|f| f["kind"] == "cylinder"));
+        let top = faces.iter().find(|f| f["kind"] == "plane" && f["normal"][2].as_f64().unwrap().abs() > 0.9 && f["center"][2].as_f64().unwrap() > 5.0).unwrap();
+        assert!((top["area"].as_f64().unwrap() - (240.0 - std::f64::consts::PI * 9.0)).abs() < 0.01);
+        // The hole's rims are circles of radius 3.
+        let circles: Vec<_> = j["edges"].as_array().unwrap().iter().filter(|e| e["kind"] == "circle").collect();
+        assert_eq!(circles.len(), 2, "{j:#}");
+        assert!(circles.iter().all(|e| (e["radius"].as_f64().unwrap() - 3.0).abs() < 1e-3));
+        assert!((j["volume"].as_f64().unwrap() - (1440.0 - std::f64::consts::PI * 9.0 * 6.0)).abs() < 0.05);
     }
 
     #[test]

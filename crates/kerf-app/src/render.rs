@@ -103,6 +103,8 @@ struct Target {
     msaa: wgpu::TextureView,
     depth: wgpu::TextureView,
     resolve: wgpu::TextureView,
+    /// The resolved image itself, kept so it can be read back (`read_pane`).
+    resolve_tex: wgpu::Texture,
     texture_id: egui::TextureId,
 }
 
@@ -300,6 +302,41 @@ impl Renderer {
         self.scene.line_count = data.lines.len() as u32;
     }
 
+    /// Read back pane `index`'s last render as RGBA rows (width, height, pixels).
+    /// Blocks until the GPU is done; for off-screen renders (`kerf look --fit`).
+    pub fn read_pane(&self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> Option<(u32, u32, Vec<u8>)> {
+        let t = self.panes.get(index)?.target.as_ref()?;
+        let [w, h] = t.size;
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pane readback"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &t.resolve_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = slice.get_mapped_range().ok()?;
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as usize {
+            out.extend_from_slice(&data[y * row as usize..y * row as usize + (w * 4) as usize]);
+        }
+        drop(data);
+        buf.unmap();
+        Some((w, h, out))
+    }
+
     /// The texture from the last render of pane `index`.
     pub fn texture_for(&self, index: usize) -> Option<egui::TextureId> {
         self.panes.get(index)?.target.as_ref().map(|t| t.texture_id)
@@ -348,12 +385,17 @@ impl Renderer {
             };
             let msaa = tex("pane msaa", COLOR_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
             let depth = tex("pane depth", DEPTH_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
-            let resolve = tex(
-                "pane color",
-                COLOR_FORMAT,
-                1,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            );
+            let resolve_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pane color"),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: COLOR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let resolve = resolve_tex.create_view(&Default::default());
             let texture_id = match pane.target.take() {
                 Some(old) => {
                     egui_renderer.update_egui_texture_from_wgpu_texture(
@@ -366,7 +408,7 @@ impl Renderer {
                 }
                 None => egui_renderer.register_native_texture(device, &resolve, wgpu::FilterMode::Nearest),
             };
-            pane.target = Some(Target { size, msaa, depth, resolve, texture_id });
+            pane.target = Some(Target { size, msaa, depth, resolve, resolve_tex, texture_id });
         }
 
         let persp = f.eye[3] > 0.5;

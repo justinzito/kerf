@@ -208,6 +208,63 @@ pub fn arc_frame(a: DVec3, b: DVec3, c: DVec3) -> Option<ArcFrame> {
 }
 
 /// Orthonormal basis perpendicular to `n`.
+/// Nominal Torx (hexalobular) sizes: point-to-point A and across-flutes B,
+/// in mm (ISO 10664, nominal).
+pub const TORX: &[(&str, f64, f64)] = &[
+    ("T5", 1.42, 1.02),
+    ("T6", 1.75, 1.27),
+    ("T7", 1.97, 1.42),
+    ("T8", 2.40, 1.75),
+    ("T9", 2.58, 1.87),
+    ("T10", 2.80, 2.05),
+    ("T15", 3.35, 2.40),
+    ("T20", 3.95, 2.85),
+    ("T25", 4.50, 3.25),
+    ("T27", 5.10, 3.65),
+    ("T30", 5.60, 4.05),
+    ("T40", 6.75, 4.85),
+    ("T45", 7.93, 5.64),
+    ("T50", 8.95, 6.45),
+    ("T55", 11.35, 7.75),
+    ("T60", 13.45, 9.65),
+];
+
+/// A Torx outline: six outer lobes (radius `0.0857 A`) joined by tangent
+/// concave flutes, A point to point and B across the flutes, as twelve arcs.
+pub fn torx(center: DVec3, normal: DVec3, a: f64, b: f64) -> Curve {
+    let (u, v) = basis(normal);
+    let re = 0.0857 * a;
+    let ro = a / 2.0 - re;
+    // Flute radius so it meets the lobes tangentially.
+    let gap = |ri: f64| {
+        let r_in = b / 2.0 + ri;
+        (ro * ro + r_in * r_in - 2.0 * ro * r_in * (std::f64::consts::PI / 6.0).cos()).sqrt() - (re + ri)
+    };
+    let (mut lo, mut hi) = (0.0, a);
+    for _ in 0..100 {
+        let m = (lo + hi) / 2.0;
+        if gap(m) > 0.0 { lo = m } else { hi = m }
+    }
+    let ri = (lo + hi) / 2.0;
+    let r_in = b / 2.0 + ri;
+    let at = |r: f64, deg: f64| {
+        let t = deg.to_radians();
+        center + (u * t.cos() + v * t.sin()) * r
+    };
+    let touch = |lobe: DVec3, flute: DVec3| lobe + (flute - lobe) * (re / (re + ri));
+    let mut segs = Vec::new();
+    for k in 0..6 {
+        let d = 60.0 * k as f64;
+        let lobe = at(ro, d);
+        let (f0, f1) = (at(r_in, d - 30.0), at(r_in, d + 30.0));
+        let (t0, t1) = (touch(lobe, f0), touch(lobe, f1));
+        segs.push(crate::curves::Seg::Arc { start: t0, mid: at(ro + re, d), end: t1 });
+        let next = at(ro, d + 60.0);
+        segs.push(crate::curves::Seg::Arc { start: t1, mid: at(b / 2.0, d + 30.0), end: touch(next, f1) });
+    }
+    crate::curves::from_segments(segs).expect("a torx outline")
+}
+
 /// What a regular polygon's size means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolySize {

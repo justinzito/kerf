@@ -127,6 +127,8 @@ pub struct KerfApp {
     cache: TessCache,
     /// Tessellations of previewed solids (a fillet before it's applied).
     preview_cache: TessCache,
+    /// Tessellations for off-screen renders of other documents (`kerf try`).
+    render_cache: TessCache,
     /// Fillet/Chamfer on a solid: the edges picked so far (points on them).
     edge_pick: Option<(ObjectId, Vec<DVec3>)>,
     /// The solid edge under the cursor: (pane, solid, edge polyline).
@@ -207,6 +209,9 @@ pub struct KerfApp {
     measure_hover: Option<(usize, Measurement)>,
     /// Claude is working (its note is fresh): what it says it's doing.
     claude_busy: Option<String>,
+    /// `kerf try --show`: Claude's proposed version (stamp, document, the
+    /// changed objects), drawn as a violet ghost until applied or cleared.
+    ghost: Option<(u64, Document, Vec<ObjectId>)>,
     /// Polygon tool: sides and what the size means, kept between uses.
     poly_sides: usize,
     poly_size: kerf_core::geom::PolySize,
@@ -274,6 +279,7 @@ impl KerfApp {
             crossings: (0, Vec::new()),
             cache: TessCache::default(),
             preview_cache: TessCache::default(),
+            render_cache: TessCache::default(),
             edge_pick: None,
             edge_hover: None,
             edge_preview_bad: false,
@@ -323,6 +329,7 @@ impl KerfApp {
             measures: Vec::new(),
             measure_hover: None,
             claude_busy: None,
+            ghost: None,
             poly_sides: 6,
             poly_size: kerf_core::geom::PolySize::Corner,
             corner_editing: false,
@@ -2040,6 +2047,30 @@ impl KerfApp {
         let silhouette = self.sil_cache[i].1.clone();
         let mut overlay: Vec<Segment> = Vec::new();
         let cursor_here = self.cursor.filter(|c| c.0 == i).map(|c| c.1);
+        // Claude's proposed change (`kerf try --show`), as a violet ghost, at
+        // the selection stroke weights (scene.rs: curves 1.5, edges 1.25, isos 0.5).
+        if let Some((_, gdoc, ids)) = &self.ghost {
+            let f = |p: &[f32; 3]| *p;
+            for id in ids {
+                let Some(obj) = gdoc.get(*id) else { continue };
+                match &obj.kind {
+                    ObjectKind::Curve { curve } => {
+                        let pts: Vec<[f32; 3]> = curve.sample(0.01).iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
+                        render::polyline(&mut overlay, &pts, theme::CLAUDE, 1.5);
+                    }
+                    ObjectKind::Solid { .. } => {
+                        if let Some(Ok(t)) = self.render_cache.get(obj) {
+                            for e in &t.edges {
+                                render::polyline(&mut overlay, &e.iter().map(f).collect::<Vec<_>>(), theme::CLAUDE, 1.25);
+                            }
+                            for seg in &t.isos {
+                                overlay.push(Segment::new(seg[0], seg[1], theme::CLAUDE, 0.5));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Measurements: pinned ones, the one in progress, the hovered edge.
         {
             let f = |p: &DVec3| [p.x as f32, p.y as f32, p.z as f32];
@@ -3309,9 +3340,24 @@ impl KerfApp {
         if self.look_checked.elapsed() > Duration::from_millis(250) {
             self.look_checked = Instant::now();
             self.claude_busy = live::claude_busy();
+            // The ghost file comes and goes with `kerf try --show` / `--clear` / `kerf send`.
+            match std::fs::read_to_string(live::dir().join("ghost.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+                Some(g) => {
+                    let at = g["at_ms"].as_u64().unwrap_or(0);
+                    if self.ghost.as_ref().is_none_or(|(a, _, _)| *a != at) {
+                        let ids = g["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64()).collect()).unwrap_or_default();
+                        self.ghost = g["doc"].as_str().and_then(|p| Document::load(std::path::Path::new(p)).ok()).map(|d| (at, d, ids));
+                    }
+                }
+                None => self.ghost = None,
+            }
             if live::take_look_request() {
                 self.shot_pending = true;
                 self.live_key = 0;
+            }
+            if let Some(req) = live::take_render_request() {
+                let result = self.render_offscreen(&req);
+                let _ = live::write_json("render-result.json", &result);
             }
             if let Some((id, cmds)) = live::take_commands() {
                 let result = match self.run_batch(&cmds) {
@@ -3343,6 +3389,10 @@ impl KerfApp {
         };
         if key != self.live_key && self.live_written.elapsed() > Duration::from_millis(250) {
             let state = self.live_state();
+            // The exact document (unsaved edits too) for `kerf inspect` / `kerf try`.
+            if let Ok(doc) = serde_json::to_value(&self.doc) {
+                let _ = live::write_json("document.kerf", &doc);
+            }
             if live::write_json("state.json", &state).is_ok() {
                 self.live_key = key;
                 self.live_written = Instant::now();
@@ -3410,40 +3460,113 @@ impl KerfApp {
             _ => {}
         }
         let before = self.doc.clone();
-        let mut lines = Vec::new();
-        for c in cmds {
-            let outcome = command::parse(c, &self.doc).and_then(|cmd| command::apply(cmd, &mut self.doc));
-            match outcome {
-                Ok(o) => {
-                    if let Outcome::Created(id) = &o {
-                        let obj = self.doc.get(*id).cloned();
-                        if let Some(Err(e)) = obj.as_ref().and_then(|ob| self.cache.get(ob)) {
-                            let e = e.clone();
-                            self.doc = before;
-                            return Err(format!("in `{c}`: kernel couldn't build it: {e}"));
-                        }
-                    }
-                    lines.push(match o {
-                        Outcome::Created(id) => format!("{c} -> created #{id}"),
-                        Outcome::Deleted(ids) => format!("{c} -> deleted {ids:?}"),
-                        Outcome::Modified(ids) => format!("{c} -> modified {ids:?}"),
-                        Outcome::Changed { created, deleted } => format!("{c} -> created {created:?}, removed {deleted:?}"),
-                    });
-                }
-                Err(e) => {
-                    self.doc = before;
-                    let msg = format!("in `{c}`: {e:#}");
-                    self.say(format!("Claude's change failed: {msg}"), true);
-                    return Err(msg);
-                }
+        // `$1`, `$last`… refer back to what earlier lines made (one undo step).
+        let lines = match command::run_batch(&mut self.doc, cmds) {
+            Ok(lines) => lines,
+            Err(e) => {
+                self.doc = before;
+                let msg = format!("{e:#}");
+                self.say(format!("Claude's change failed: {msg}"), true);
+                return Err(msg);
             }
-        }
+        };
         self.undo.push(Snap::Doc(before));
         self.redo.clear();
         self.cancel_draft();
         self.changed();
         self.say(format!("Claude made {} change(s). ⌘Z undoes them.", cmds.len()), false);
         Ok(lines)
+    }
+
+    /// Render a view with its own camera, off screen, without touching the
+    /// user's views: `{id, view, fit: [ids], size: [w,h], doc: path?, mode}`.
+    /// The doc is the open one unless a path is given (`kerf try`'s copy).
+    fn render_offscreen(&mut self, req: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let id = req["id"].as_str().unwrap_or("").to_string();
+        let fail = |e: String| json!({ "id": id, "ok": false, "error": e });
+        let other = match req["doc"].as_str() {
+            Some(p) => match Document::load(std::path::Path::new(p)) {
+                Ok(d) => Some(d),
+                Err(e) => return fail(format!("couldn't open {p}: {e:#}")),
+            },
+            None => None,
+        };
+        let doc = other.clone().unwrap_or_else(|| self.doc.clone());
+        let cache = if other.is_some() { &mut self.render_cache } else { &mut self.cache };
+        let view = match req["view"].as_str().unwrap_or("iso") {
+            "top" => ViewKind::Top,
+            "front" => ViewKind::Front,
+            "right" => ViewKind::Right,
+            _ => ViewKind::Perspective,
+        };
+        let w = req["size"][0].as_u64().unwrap_or(1200).clamp(64, 4096) as u32;
+        let h = req["size"][1].as_u64().unwrap_or(900).clamp(64, 4096) as u32;
+        let ppp = 2.0f32;
+        let size = DVec2::new(w as f64 / ppp as f64, h as f64 / ppp as f64);
+        // Fit the asked-for objects (or everything).
+        let fit: Vec<ObjectId> = req["fit"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64()).collect()).unwrap_or_default();
+        let mut sub = doc.clone();
+        if !fit.is_empty() {
+            sub.objects.retain(|o| fit.contains(&o.id));
+            if sub.objects.is_empty() {
+                return fail(format!("no objects {fit:?}"));
+            }
+        }
+        let mut cam = Camera::new(view);
+        match scene::bounds(&sub, cache) {
+            Some((lo, hi)) => cam.fit(lo, hi, size),
+            None if !doc.objects.is_empty() => return fail("nothing to fit".into()),
+            None => {}
+        }
+        if let (Some(y), Some(p)) = (req["yaw"].as_f64(), req["pitch"].as_f64()) {
+            cam.yaw = y.to_radians();
+            cam.pitch = p.to_radians();
+            if let Some((lo, hi)) = scene::bounds(&sub, cache) {
+                cam.fit(lo, hi, size);
+            }
+        }
+        let mode = match req["mode"].as_str() {
+            Some("wireframe") => DisplayMode::Wireframe,
+            Some("xray") => DisplayMode::XRay,
+            _ => DisplayMode::Shaded,
+        };
+        // Highlight objects (try: what changed) in Claude's violet.
+        let marked: BTreeSet<ObjectId> = req["highlight"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64()).collect()).unwrap_or_default();
+        let (mut data, errors) = scene::build(&doc, cache, &BTreeSet::new(), None, &Preview::default(), self.show_isos, &marked, &mut self.preview_cache);
+        if let Some(e) = errors.first() {
+            return fail(e.clone());
+        }
+        let sil_tris = std::mem::take(&mut data.silhouette);
+        let silhouette = scene::silhouettes(&sil_tris, &cam);
+        let grid = scene::grid(&cam, size, self.show_grid, self.grid);
+        let vp = cam.view_proj_f32(size);
+        let eye = if cam.is_ortho() {
+            let b = cam.back();
+            [b.x as f32, b.y as f32, b.z as f32, 0.0]
+        } else {
+            let e = cam.eye();
+            [e.x as f32, e.y as f32, e.z as f32, 1.0]
+        };
+        let rs = &self.render_state;
+        self.renderer.set_scene(&rs.device, &data);
+        let frame = PaneFrame { size_px: [w, h], pixels_per_point: ppp, view_proj: vp, eye, mode, grid: &grid, overlay: &[], silhouette: &silhouette };
+        const OFFSCREEN: usize = 6;
+        {
+            let mut egui_renderer = rs.renderer.write();
+            self.renderer.render_pane(&rs.device, &rs.queue, &mut egui_renderer, OFFSCREEN, &frame);
+        }
+        let pixels = self.renderer.read_pane(&rs.device, &rs.queue, OFFSCREEN);
+        // Put the user's scene back on the next frame.
+        self.scene_key = None;
+        self.frame_keys = [0; 4];
+        let Some((w, h, px)) = pixels else { return fail("couldn't read the render back".into()) };
+        let colors: Vec<Color32> = px.chunks_exact(4).map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])).collect();
+        let name = format!("render-{}.png", id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
+        match live::write_png(&live::dir().join(&name), w as usize, h as usize, &colors) {
+            Ok(()) => json!({ "id": id, "ok": true, "file": live::dir().join(&name).display().to_string() }),
+            Err(e) => fail(format!("{e:#}")),
+        }
     }
 
     fn live_state(&mut self) -> serde_json::Value {
@@ -3772,6 +3895,10 @@ fn command_entries() -> &'static [CommandEntry] {
             e("subtract", "cut solids out of a solid", "subtract <target> <cutters…>", Some(Tool::Boolean(BoolOp::Subtract))),
             e("intersect", "keep only what solids share", "intersect <id> <id> …", Some(Tool::Boolean(BoolOp::Intersect))),
             e("split", "separate a boolean result's pieces", "split <id> …", None),
+            e("cut", "extrude a curve and cut it from the solid", "cut <curve> -depth [<solid>]", None),
+            e("boss", "extrude a curve and join it to the solid", "boss <curve> height [<solid>]", None),
+            e("hole", "drill a hole from a point on a surface", "hole x,y,z diameter depth [-z]", None),
+            e("recess", "Torx or hex drive socket", "recess torx T6 x,y,z depth | recess hex 2.5 x,y,z depth", None),
             e("fillet", "round a corner or solid edges", "fillet <id> r x,y | x,y,z …", Some(Tool::Fillet)),
             e("chamfer", "cut a corner or solid edges back", "chamfer <id> d x,y | x,y,z …", Some(Tool::Chamfer)),
             e("move", "move objects", "move <ids> dx,dy[,dz]", None),

@@ -45,6 +45,14 @@ pub fn claude_busy() -> Option<String> {
     (now_ms().saturating_sub(at) < 30_000).then(|| v["label"].as_str().unwrap_or("").to_string())
 }
 
+/// A render request from `kerf look --fit/--view` or `kerf try`: consumed on read.
+pub fn take_render_request() -> Option<Value> {
+    let path = dir().join("render-request.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_str(&text).ok()
+}
+
 /// True once per `kerf look` request (the request file is consumed).
 pub fn take_look_request() -> bool {
     std::fs::remove_file(dir().join("look-request")).is_ok()

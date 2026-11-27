@@ -8,7 +8,7 @@
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use kerf_core::{Document, ObjectKind, Outcome, command, kernel};
+use kerf_core::{Document, ObjectKind, command, kernel};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -17,6 +17,34 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// An off-screen camera for `look` and `try`.
+#[derive(clap::Args, Clone, Default)]
+struct CamArgs {
+    /// iso (default when any option is given), top, front or right.
+    #[arg(long)]
+    view: Option<String>,
+    /// Fit these objects (ids); default everything.
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    fit: Vec<u64>,
+    /// Image size, like 1200x900.
+    #[arg(long)]
+    size: Option<String>,
+    /// Orbit for iso: degrees around Z and above the ground.
+    #[arg(long, allow_hyphen_values = true)]
+    yaw: Option<f64>,
+    #[arg(long, allow_hyphen_values = true)]
+    pitch: Option<f64>,
+    /// shaded (default), wireframe or xray.
+    #[arg(long)]
+    mode: Option<String>,
+}
+
+impl CamArgs {
+    fn any(&self) -> bool {
+        self.view.is_some() || !self.fit.is_empty() || self.size.is_some() || self.yaw.is_some() || self.pitch.is_some() || self.mode.is_some()
+    }
 }
 
 #[derive(Subcommand)]
@@ -43,8 +71,40 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Ask the running app for fresh screenshots of every view, then print their paths.
-    Look,
+    /// Ask the running app for fresh screenshots of every view, then print their
+    /// paths. With --view/--fit/..., render one view with its own camera instead
+    /// (off screen; the user's views don't move).
+    Look {
+        #[command(flatten)]
+        cam: CamArgs,
+    },
+    /// Try commands on a copy of the running app's document: report what
+    /// changes and render it (changed objects in violet), leaving the user's
+    /// document alone. --show also ghosts the result in the user's views
+    /// until `kerf send` applies something or `kerf try --clear`.
+    Try {
+        commands: Vec<String>,
+        #[command(flatten)]
+        cam: CamArgs,
+        #[arg(long)]
+        show: bool,
+        /// Remove a --show ghost.
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// A solid's real faces and edges: kind, position, normal, length, radius.
+    /// Reads the running app's document (or --file).
+    Inspect {
+        /// Object id (3 or #3).
+        id: String,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Print JSON instead of a summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run commands in the running app's open document (works unsaved/untitled).
     /// One undo step; all or nothing.
     Send {
@@ -62,23 +122,8 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Run { file, commands } => {
             let mut doc = Document::load(&file).with_context(|| format!("opening {}", file.display()))?;
-            for line in &commands {
-                let cmd = command::parse(line, &doc).with_context(|| format!("in `{line}`"))?;
-                let outcome = command::apply(cmd, &mut doc).with_context(|| format!("in `{line}`"))?;
-                // Build solids now so a bad profile fails here, not later in the GUI.
-                if let Outcome::Created(id) = outcome {
-                    if let Some(ObjectKind::Solid { recipe }) = doc.get(id).map(|o| &o.kind) {
-                        kernel::build(recipe).with_context(|| format!("in `{line}`: kernel failed"))?;
-                    }
-                }
-                match outcome {
-                    Outcome::Created(id) => println!("{line} -> created #{id}"),
-                    Outcome::Deleted(ids) => println!("{line} -> deleted {ids:?}"),
-                    Outcome::Modified(ids) => println!("{line} -> modified {ids:?}"),
-                    Outcome::Changed { created, deleted } => {
-                        println!("{line} -> created {created:?}, removed {deleted:?}")
-                    }
-                }
+            for line in command::run_batch(&mut doc, &commands)? {
+                println!("{line}");
             }
             doc.save(&file)?;
         }
@@ -103,7 +148,14 @@ fn main() -> anyhow::Result<()> {
             println!("exported {n} solid(s) to {}", out.display());
         }
         Cmd::Live { json } => live(json)?,
-        Cmd::Look => look()?,
+        Cmd::Look { cam } if cam.any() => println!("{}", render(&cam, None, &[])?),
+        Cmd::Look { .. } => look()?,
+        Cmd::Inspect { id, file, json } => inspect(&id, file, json)?,
+        Cmd::Try { clear: true, .. } => {
+            let _ = std::fs::remove_file(live_dir().join("ghost.json"));
+            println!("ghost cleared");
+        }
+        Cmd::Try { commands, cam, show, file, .. } => try_commands(commands, cam, show, file)?,
         Cmd::Send { commands } => send(commands)?,
         Cmd::Commands => {
             println!(
@@ -206,6 +258,135 @@ fn live(raw: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The document to read: a file, or the running app's (unsaved edits included).
+fn doc_of(file: Option<PathBuf>) -> anyhow::Result<Document> {
+    match file {
+        Some(f) => Document::load(&f).with_context(|| format!("opening {}", f.display())),
+        None => {
+            touch_busy(None);
+            Document::load(&live_dir().join("document.kerf")).context("no live document; is the Kerf app running (new build)?")
+        }
+    }
+}
+
+fn try_commands(commands: Vec<String>, mut cam: CamArgs, show: bool, file: Option<PathBuf>) -> anyhow::Result<()> {
+    anyhow::ensure!(!commands.is_empty(), "give commands to try, or --clear");
+    let before = doc_of(file)?;
+    let mut doc = before.clone();
+    let lines = command::run_batch(&mut doc, &commands)?;
+    for l in &lines {
+        println!("{l}");
+    }
+    // What changed: new objects and ones whose shape differs.
+    let key = |o: &kerf_core::Object| serde_json::to_string(&o.kind).unwrap_or_default();
+    let changed: Vec<u64> = doc
+        .objects
+        .iter()
+        .filter(|o| before.get(o.id).is_none_or(|b| key(b) != key(o)))
+        .map(|o| o.id)
+        .collect();
+    let removed: Vec<u64> = before.objects.iter().filter(|o| doc.get(o.id).is_none()).map(|o| o.id).collect();
+    for id in &changed {
+        let o = doc.get(*id).unwrap();
+        match &o.kind {
+            ObjectKind::Solid { recipe } => {
+                let j = kernel::inspect(recipe)?;
+                let size = j["size"].as_array().map(|a| a.iter().map(|v| format!("{:.3}", v.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(" x ")).unwrap_or_default();
+                println!("  #{id} {}: size {size}, volume {}, {} faces, {} edges", o.name, j["volume"], j["faces"].as_array().map_or(0, |a| a.len()), j["edges"].as_array().map_or(0, |a| a.len()));
+            }
+            ObjectKind::Curve { .. } => println!("  #{id} {} (curve)", o.name),
+        }
+    }
+    if !removed.is_empty() {
+        println!("  removed {removed:?}");
+    }
+    // Render the copy, fitted to what changed.
+    let path = live_dir().join("try.kerf");
+    doc.save(&path)?;
+    // Fitting an object the try replaced (a boolean's input) means its result.
+    cam.fit.retain(|id| doc.get(*id).is_some());
+    if cam.fit.is_empty() {
+        cam.fit = changed.clone();
+    }
+    match render(&cam, Some(&path), &changed) {
+        Ok(png) => println!("render: {png}"),
+        Err(e) => println!("render: skipped ({e})"),
+    }
+    if show {
+        std::fs::write(live_dir().join("ghost.json"), serde_json::json!({ "doc": path.display().to_string(), "ids": changed, "at_ms": now_ms() as u64 }).to_string())?;
+        println!("shown as a ghost in the app (kerf try --clear removes it)");
+    }
+    Ok(())
+}
+
+fn inspect(id: &str, file: Option<PathBuf>, raw: bool) -> anyhow::Result<()> {
+    let doc = doc_of(file)?;
+    let id: u64 = id.trim_start_matches('#').parse().context("object id must be a number")?;
+    let obj = doc.get(id).ok_or_else(|| anyhow::anyhow!("no object {id}"))?;
+    let ObjectKind::Solid { recipe } = &obj.kind else {
+        anyhow::bail!("object {id} is a curve; `kerf live --json` shows its points");
+    };
+    let j = kernel::inspect(recipe)?;
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&j)?);
+        return Ok(());
+    }
+    let f = |v: &Value| v.as_array().map(|a| a.iter().map(|x| format!("{}", x.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    println!("#{id} {}: size [{}], volume {}", obj.name, f(&j["size"]).replace(", ", " x "), j["volume"]);
+    println!("faces:");
+    for face in j["faces"].as_array().into_iter().flatten() {
+        let normal = if face["normal"].is_null() { String::new() } else { format!(", facing [{}]", f(&face["normal"])) };
+        println!("  {:>3} {:<9} center [{}]{normal}, area {}", face["face"], face["kind"].as_str().unwrap_or(""), f(&face["center"]), face["area"]);
+    }
+    println!("edges:");
+    for e in j["edges"].as_array().into_iter().flatten() {
+        let round = if e["radius"].is_null() { String::new() } else { format!(", r {} around [{}]", e["radius"], f(&e["center"])) };
+        println!("  {:>3} {:<6} [{}] to [{}], length {}{round}", e["edge"], e["kind"].as_str().unwrap_or(""), f(&e["start"]), f(&e["end"]), e["length"]);
+    }
+    println!("(edge middles: --json; pass them to fillet/chamfer to pick edges)");
+    Ok(())
+}
+
+/// Ask the app to render one view off screen (of `doc`, else the open
+/// document), highlighting `highlight` in violet. Returns the PNG path.
+fn render(cam: &CamArgs, doc: Option<&std::path::Path>, highlight: &[u64]) -> anyhow::Result<String> {
+    touch_busy(None);
+    let dir = live_dir();
+    std::fs::create_dir_all(&dir)?;
+    let id = format!("{}-{}", now_ms(), std::process::id());
+    let size: Vec<u64> = cam.size.as_deref().unwrap_or("1200x900").split('x').filter_map(|v| v.parse().ok()).collect();
+    let mut req = serde_json::json!({
+        "id": id,
+        "view": cam.view.as_deref().unwrap_or("iso"),
+        "fit": cam.fit,
+        "size": size,
+        "mode": cam.mode,
+        "highlight": highlight,
+        "doc": doc.map(|d| d.display().to_string()),
+    });
+    if let (Some(y), Some(p)) = (cam.yaw, cam.pitch) {
+        req["yaw"] = y.into();
+        req["pitch"] = p.into();
+    }
+    let tmp = dir.join("render-request.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&req)?)?;
+    std::fs::rename(&tmp, dir.join("render-request.json"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let Ok(res) = read_json(&dir.join("render-result.json")) else { continue };
+        if res["id"].as_str() != Some(id.as_str()) {
+            continue;
+        }
+        if res["ok"].as_bool() == Some(true) {
+            return Ok(res["file"].as_str().unwrap_or("").to_string());
+        }
+        anyhow::bail!("{}", res["error"].as_str().unwrap_or("render failed"));
+    }
+    let _ = std::fs::remove_file(dir.join("render-request.json"));
+    anyhow::bail!("the Kerf app didn't answer; is it running (new build)?")
+}
+
 fn look() -> anyhow::Result<()> {
     touch_busy(None);
     let dir = live_dir();
@@ -245,6 +426,8 @@ fn send(commands: Vec<String>) -> anyhow::Result<()> {
     if commands.is_empty() {
         return Ok(());
     }
+    // Applying something: a tried ghost has served its purpose.
+    let _ = std::fs::remove_file(live_dir().join("ghost.json"));
     if !busy.iter().any(|b| b.trim_end().ends_with("off")) {
         touch_busy(None);
     }
