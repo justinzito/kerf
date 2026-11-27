@@ -13,6 +13,9 @@
 //! chamfer 1 3 -14,7     (cut that corner back 3 along each side; 45° on a square corner)
 //! fillet 5 2 0,0,10 10,0,5   (solid 5: round the edges nearest those points, radius 2)
 //! chamfer 5 1 0,0,10    (solid 5: cut those edges back 1 on both faces)
+//! chamfer 5 3,1 0,0,10  (uneven, a ramp: 3 along the flat face, 1 along the other)
+//!                        Inside edges (a boss meeting a base) fill in: a fillet
+//!                        there is a smooth transition, a chamfer a ramp.
 //! move 1 2 10,0         (move objects by dx,dy[,dz])
 //! copy 1 0,20           (duplicate objects with an offset)
 //! rotate 1 2 0,0 90     (objects, center, angle: degrees, or 1.5rad / pi/2;
@@ -66,7 +69,8 @@ pub enum Command {
     Explode(Vec<ObjectId>),
     Corner { id: ObjectId, near: DVec3, op: crate::curves::CornerOp },
     /// Fillet or chamfer a solid's edges, given as points on (or near) them.
-    EdgeFinish { id: ObjectId, edges: Vec<DVec3>, op: crate::curves::CornerOp },
+    /// `second`: an uneven chamfer's distance along the edges' other face.
+    EdgeFinish { id: ObjectId, edges: Vec<DVec3>, op: crate::curves::CornerOp, second: Option<f64> },
     Move { ids: Vec<ObjectId>, delta: DVec3 },
     Copy { ids: Vec<ObjectId>, delta: DVec3 },
     MoveGrip { id: ObjectId, index: usize, to: DVec3 },
@@ -176,8 +180,14 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 "{name} needs an object, a size and a point: {name} <curve> 3 x,y (corner) or {name} <solid> 3 x,y,z ... (edges)"
             );
             let id = parse_id(args[0], doc)?;
-            let size: f64 = args[1].parse().context("size must be a number")?;
-            ensure!(size > 0.0, "size must be positive");
+            // A chamfer may be uneven: `3,1` is 3 along the first face, 1 along the other.
+            let (size, second) = match args[1].split_once(',') {
+                Some((a, b)) if name == "chamfer" => {
+                    (a.parse::<f64>().context("chamfer distances must be numbers: 3,1")?, Some(b.parse::<f64>().context("chamfer distances must be numbers: 3,1")?))
+                }
+                _ => (args[1].parse::<f64>().context("size must be a number")?, None),
+            };
+            ensure!(size > 0.0 && second.is_none_or(|s| s > 0.0), "size must be positive");
             let op = if name == "fillet" {
                 crate::curves::CornerOp::Fillet(size)
             } else {
@@ -185,8 +195,9 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             };
             let points = args[2..].iter().map(|a| parse_point(a)).collect::<anyhow::Result<Vec<_>>>()?;
             if matches!(doc.get(id).map(|o| &o.kind), Some(ObjectKind::Solid { .. })) {
-                Command::EdgeFinish { id, edges: points, op }
+                Command::EdgeFinish { id, edges: points, op, second }
             } else {
+                ensure!(second.is_none(), "uneven chamfers work on solid edges");
                 ensure!(points.len() == 1, "a curve takes one point near the corner");
                 Command::Corner { id, near: points[0], op }
             }
@@ -429,7 +440,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             let created = keep.into_iter().map(|c| add_curve(doc, c)).collect();
             Ok(Outcome::Changed { created, deleted: vec![id] })
         }
-        Command::EdgeFinish { id, edges, op } => {
+        Command::EdgeFinish { id, edges, op, second } => {
             let base = match doc.get(id).map(|o| &o.kind) {
                 Some(ObjectKind::Solid { recipe }) => recipe.clone(),
                 Some(_) => bail!("object {id} is a curve; use a point near a corner"),
@@ -439,7 +450,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             let edges = crate::kernel::snap_to_edges(&base, &edges, 2.0).map_err(|e| anyhow!("{e}"))?;
             // An extrude's edges along its direction are its outline's corners:
             // round the outline instead, so it stays an editable extrude.
-            if let (SolidRecipe::Extrude { profile, direction, .. }, [one]) = (&base, edges.as_slice()) {
+            if let (SolidRecipe::Extrude { profile, direction, .. }, [one], None) = (&base, edges.as_slice(), second) {
                 let n = direction.normalize();
                 let p0 = profile.sample(0.5)[0];
                 let flat = *one - n * (*one - p0).dot(n);
@@ -449,7 +460,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             }
             let recipe = match op {
                 crate::curves::CornerOp::Fillet(radius) => SolidRecipe::Fillet { base: Box::new(base), edges, radius },
-                crate::curves::CornerOp::Chamfer(distance) => SolidRecipe::Chamfer { base: Box::new(base), edges, distance },
+                crate::curves::CornerOp::Chamfer(distance) => SolidRecipe::Chamfer { base: Box::new(base), edges, distance, distance2: second },
             };
             crate::kernel::build(&recipe).map_err(|e| anyhow!("{e}"))?;
             doc.get_mut(id).unwrap().kind = ObjectKind::Solid { recipe };
@@ -1253,6 +1264,56 @@ mod tests {
         run(&mut d, "rect 20,0 30,10").unwrap();
         let r = d.last_id().unwrap();
         assert!(run(&mut d, &format!("fillet {r} 2 30,10")).is_ok());
+    }
+
+    #[test]
+    fn transitions_on_inside_edges() {
+        let volume = |d: &Document| match &d.objects[0].kind {
+            ObjectKind::Solid { recipe } => crate::kernel::inspect(recipe).unwrap()["volume"].as_f64().unwrap(),
+            _ => panic!(),
+        };
+        // A 6x6 boss on a box: the edge where they meet is an inside corner.
+        let mut d = Document::new();
+        run_batch(&mut d, &["box 0,0 20,20 4".into(), "rect 7,7,4 13,13,4".into(), "boss $2 6".into()]).unwrap();
+        let id = d.objects[0].id;
+        let v0 = volume(&d);
+        // A fillet there adds r²(1 - π/4) per length; a chamfer d²/2; a ramp d1·d2/2.
+        let mut f = d.clone();
+        run(&mut f, &format!("fillet {id} 1.5 10,7,4")).unwrap();
+        assert!((volume(&f) - v0 - 1.5 * 1.5 * (1.0 - std::f64::consts::FRAC_PI_4) * 6.0).abs() < 0.01, "{}", volume(&f) - v0);
+        let mut c = d.clone();
+        run(&mut c, &format!("chamfer {id} 1.5 10,7,4")).unwrap();
+        assert!((volume(&c) - v0 - 1.125 * 6.0).abs() < 0.01);
+        // Ramp: 3 out along the flat base, 1 up the boss wall (both faces are
+        // flat here, so the larger, the base, comes first).
+        let mut r = d.clone();
+        run(&mut r, &format!("chamfer {id} 3,1 10,7,4")).unwrap();
+        assert!((volume(&r) - v0 - 1.5 * 6.0).abs() < 0.01, "{}", volume(&r) - v0);
+        let ObjectKind::Solid { recipe } = &r.objects[0].kind else { panic!() };
+        let t = crate::kernel::tessellate_recipe(recipe).unwrap();
+        assert!(t.max[2] > 9.99, "the boss is still there");
+        // Swapped: 1 along the base, 3 up the wall.
+        let mut s = d.clone();
+        run(&mut s, &format!("chamfer {id} 1,3 10,7,4")).unwrap();
+        assert!((volume(&s) - v0 - 1.5 * 6.0).abs() < 0.01);
+        assert_ne!(volume(&s), 0.0);
+        // Round boss on a face: the circular joint takes a fillet and a ramp.
+        let mut d = Document::new();
+        run_batch(&mut d, &["box -10,-10 10,10 4".into(), "circle 0,0,4 3".into(), "boss $2 6".into()]).unwrap();
+        let id = d.objects[0].id;
+        let v0 = volume(&d);
+        let mut f = d.clone();
+        run(&mut f, &format!("fillet {id} 1 3,0,4")).unwrap();
+        assert!(volume(&f) > v0);
+        let mut r = d.clone();
+        run(&mut r, &format!("chamfer {id} 2,1 3,0,4")).unwrap();
+        // A cone ring: area 1 (= 2·1/2) swept around radius ~3.67.
+        let ring = 2.0 * std::f64::consts::PI * (3.0 + 2.0 / 3.0) * 1.0;
+        assert!((volume(&r) - v0 - ring).abs() < 0.05, "{} vs {ring}", volume(&r) - v0);
+        // Outside edges still trim, and curves refuse uneven chamfers.
+        run(&mut d, "rect 30,0 40,10").unwrap();
+        let rc = d.last_id().unwrap();
+        assert!(run(&mut d, &format!("chamfer {rc} 2,1 40,10")).unwrap_err().to_string().contains("solid edges"));
     }
 
     #[test]

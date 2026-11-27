@@ -108,7 +108,12 @@ pub enum SolidRecipe {
     Chamfer {
         base: Box<SolidRecipe>,
         edges: Vec<DVec3>,
+        /// Along each edge's first face: the flat one if only one is flat,
+        /// else the larger.
         distance: f64,
+        /// Along the other face, for an uneven chamfer (a ramp); else the same.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distance2: Option<f64>,
     },
 }
 
@@ -175,10 +180,11 @@ impl SolidRecipe {
                 edges: edges.iter().map(|p| *p + d).collect(),
                 radius: *radius,
             },
-            SolidRecipe::Chamfer { base, edges, distance } => SolidRecipe::Chamfer {
+            SolidRecipe::Chamfer { base, edges, distance, distance2 } => SolidRecipe::Chamfer {
                 base: Box::new(base.translated(d)),
                 edges: edges.iter().map(|p| *p + d).collect(),
                 distance: *distance,
+                distance2: *distance2,
             },
         }
     }

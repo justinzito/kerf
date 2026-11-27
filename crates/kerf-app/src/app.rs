@@ -218,6 +218,8 @@ pub struct KerfApp {
     /// The size is being typed (or was backspaced away): show what's typed,
     /// "-" when empty, instead of the remembered size.
     corner_editing: bool,
+    /// The last uneven chamfer's second distance (solid edges).
+    chamfer_size2: Option<f64>,
     /// Dragging from a corner sets the size live: (pane, curve, corner).
     corner_drag: Option<(usize, ObjectId, DVec3)>,
     /// The corner last dragged stays picked (for typing, then click/Enter)
@@ -333,6 +335,7 @@ impl KerfApp {
             poly_sides: 6,
             poly_size: kerf_core::geom::PolySize::Corner,
             corner_editing: false,
+            chamfer_size2: None,
             corner_drag: None,
             corner_pinned: None,
             corner_tag_pos: None,
@@ -1074,6 +1077,10 @@ impl KerfApp {
                         };
                     }));
                 }
+            }
+            // Uneven chamfer on solid edges: Tab swaps which face gets which distance.
+            if self.tool == Tool::Chamfer && self.edge_pick.is_some() && i.consume_key(Modifiers::NONE, Key::Tab) {
+                actions.push(Box::new(|s| s.swap_chamfer()));
             }
             if self.tool == Tool::Mirror && i.consume_key(Modifiers::NONE, Key::Tab) {
                 actions.push(Box::new(|s| s.draft.mirror_delete = !s.draft.mirror_delete));
@@ -2438,7 +2445,10 @@ impl KerfApp {
             if let Some(s) = picked.last().and_then(|p| to_screen(*p)) {
                 let editing = self.corner_editing || !self.typed.is_empty();
                 let value = if !editing {
-                    format!("{:.2}", self.corner_size())
+                    match self.chamfer_second() {
+                        Some(b) => format!("{},{}", trim_num(self.corner_size()), trim_num(b)),
+                        None => format!("{:.2}", self.corner_size()),
+                    }
                 } else if self.typed.is_empty() {
                     "-▏".to_string()
                 } else {
@@ -3045,7 +3055,9 @@ impl KerfApp {
         let edges = edges.clone();
         match self.corner_op() {
             kerf_core::curves::CornerOp::Fillet(r) if r > 0.0 => Some(kerf_core::SolidRecipe::Fillet { base, edges, radius: r }),
-            kerf_core::curves::CornerOp::Chamfer(d) if d > 0.0 => Some(kerf_core::SolidRecipe::Chamfer { base, edges, distance: d }),
+            kerf_core::curves::CornerOp::Chamfer(d) if d > 0.0 => {
+                Some(kerf_core::SolidRecipe::Chamfer { base, edges, distance: d, distance2: self.chamfer_second() })
+            }
             _ => None,
         }
     }
@@ -3057,10 +3069,14 @@ impl KerfApp {
             return self.say("Type a size first", true);
         }
         let op = self.corner_op();
-        if self.run(Command::EdgeFinish { id, edges, op }).is_some() {
+        let second = self.chamfer_second();
+        if self.run(Command::EdgeFinish { id, edges, op, second }).is_some() {
             match op {
                 kerf_core::curves::CornerOp::Fillet(r) => self.fillet_size = r,
-                kerf_core::curves::CornerOp::Chamfer(d) => self.chamfer_size = d,
+                kerf_core::curves::CornerOp::Chamfer(d) => {
+                    self.chamfer_size = d;
+                    self.chamfer_size2 = second;
+                }
             }
             self.edge_pick = None;
             self.typed.clear();
@@ -3173,7 +3189,9 @@ impl KerfApp {
     fn corner_op(&self) -> kerf_core::curves::CornerOp {
         let stored = if self.tool == Tool::Chamfer { self.chamfer_size } else { self.fillet_size };
         let size = if self.corner_editing || !self.typed.is_empty() {
-            self.typed.trim().parse::<f64>().unwrap_or(0.0).max(0.0)
+            // `3,1` (an uneven chamfer): the first number.
+            let first = if self.tool == Tool::Chamfer { self.typed.split(',').next().unwrap_or("") } else { self.typed.as_str() };
+            first.trim().parse::<f64>().unwrap_or(0.0).max(0.0)
         } else {
             stored
         };
@@ -3182,6 +3200,28 @@ impl KerfApp {
         } else {
             kerf_core::curves::CornerOp::Fillet(size)
         }
+    }
+
+    /// An uneven chamfer's second distance (`3,1` typed, or the last used),
+    /// solid edges only.
+    fn chamfer_second(&self) -> Option<f64> {
+        if self.tool != Tool::Chamfer || self.edge_pick.is_none() {
+            return None;
+        }
+        if self.corner_editing || !self.typed.is_empty() {
+            self.typed.split_once(',').and_then(|(_, b)| b.trim().parse::<f64>().ok()).filter(|v| *v > 0.0)
+        } else {
+            self.chamfer_size2
+        }
+    }
+
+    /// `3,1` becomes `1,3`; an even chamfer stays as it is.
+    fn swap_chamfer(&mut self) {
+        let (Some(b), a) = (self.chamfer_second(), self.corner_size()) else {
+            return self.say("Type two distances like 3,1 for a ramp; Tab swaps them", false);
+        };
+        self.typed = format!("{},{}", trim_num(b), trim_num(a));
+        self.corner_editing = true;
     }
 
     fn corner_size(&self) -> f64 {
@@ -4099,4 +4139,10 @@ fn measure_label(painter: &egui::Painter, at: Pos2, text: &str, placed: &mut Vec
     placed.push(r);
     painter.rect(r, 5, Color32::WHITE, Stroke::new(1.0, Color32::from_rgb(0x2E, 0x7D, 0x9A)), StrokeKind::Middle);
     painter.galley(r.min + vec2(7.0, 4.0), galley, theme::TEXT);
+}
+
+/// A size without trailing zeros: 3, 1.5, 0.25.
+fn trim_num(v: f64) -> String {
+    let t = format!("{v:.3}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
 }

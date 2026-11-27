@@ -17,3 +17,6 @@ Kerf uses these to draw isocurves at fixed parameter spacing.
 - `Shape::volume()`: sanity check for fillet/chamfer results.
 - `Shape::try_general_transform()`: non-uniform scaling (ellipsoids).
 - `Face::surface_kind()`: surface type name, for `kerf inspect`.
+- `Shape::try_chamfer_two_distances()`: uneven chamfers (ramps); needs the binding added in `vendor/opencascade-sys` (see its KERF.md).
+- `Shape::share()`, `Shape::try_boolean_many()`; `Mesher` meshes in parallel.
+- `Shape::clean_mesh()`.

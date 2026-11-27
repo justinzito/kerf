@@ -42,7 +42,9 @@ pub fn claude_busy() -> Option<String> {
     let text = std::fs::read_to_string(dir().join("claude-busy.json")).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     let at = v["at_ms"].as_f64()? as u128;
-    (now_ms().saturating_sub(at) < 30_000).then(|| v["label"].as_str().unwrap_or("").to_string())
+    // On until `busy off`; if that never comes, it lapses 20 s after Claude's
+    // last command.
+    (now_ms().saturating_sub(at) < 20_000).then(|| v["label"].as_str().unwrap_or("").to_string())
 }
 
 /// A render request from `kerf look --fit/--view` or `kerf try`: consumed on read.

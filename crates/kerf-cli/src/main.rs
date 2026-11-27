@@ -94,6 +94,14 @@ enum Cmd {
         #[arg(long)]
         file: Option<PathBuf>,
     },
+    /// Time rebuilding a solid (cold), then after an edit, in one process like the app.
+    #[command(hide = true)]
+    Bench {
+        file: PathBuf,
+        id: String,
+        /// Edit commands to time afterwards (the edited solid is the last one made, or <id>).
+        edits: Vec<String>,
+    },
     /// A solid's real faces and edges: kind, position, normal, length, radius.
     /// Reads the running app's document (or --file).
     Inspect {
@@ -151,6 +159,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Look { cam } if cam.any() => println!("{}", render(&cam, None, &[])?),
         Cmd::Look { .. } => look()?,
         Cmd::Inspect { id, file, json } => inspect(&id, file, json)?,
+        Cmd::Bench { file, id, edits } => bench(&file, &id, &edits)?,
         Cmd::Try { clear: true, .. } => {
             let _ = std::fs::remove_file(live_dir().join("ghost.json"));
             println!("ghost cleared");
@@ -180,11 +189,16 @@ fn now_ms() -> u128 {
 /// Claude-at-work indicator: `claude-busy.json` with a timestamp and an
 /// optional "what I'm doing". The app pulses a dot while it's under 30 s old.
 /// `label` None keeps the label already there (looks and sends just refresh).
+/// `busy <what>` turns the indicator on; every other command only keeps an
+/// indicator that's already on alive (reading the model isn't "working").
 fn touch_busy(label: Option<&str>) {
     let dir = live_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("claude-busy.json");
     let keep = read_json(&path).ok().and_then(|v| v["label"].as_str().map(String::from));
+    if label.is_none() && keep.is_none() {
+        return;
+    }
     let label = label.map(String::from).or(keep).unwrap_or_default();
     let _ = std::fs::write(path, serde_json::json!({ "at_ms": now_ms() as u64, "label": label }).to_string());
 }
@@ -319,6 +333,32 @@ fn try_commands(commands: Vec<String>, mut cam: CamArgs, show: bool, file: Optio
     Ok(())
 }
 
+fn bench(file: &std::path::Path, id: &str, edits: &[String]) -> anyhow::Result<()> {
+    let mut doc = Document::load(file)?;
+    let id: u64 = id.trim_start_matches('#').parse()?;
+    let recipe_of = |d: &Document, id: u64| match d.get(id).map(|o| &o.kind) {
+        Some(ObjectKind::Solid { recipe }) => Ok(recipe.clone()),
+        _ => Err(anyhow::anyhow!("no solid {id}")),
+    };
+    let time = |label: &str, f: &mut dyn FnMut() -> anyhow::Result<()>| -> anyhow::Result<()> {
+        let t = std::time::Instant::now();
+        f()?;
+        println!("{label:<28} {:>8.3} s", t.elapsed().as_secs_f64());
+        Ok(())
+    };
+    let r = recipe_of(&doc, id)?;
+    time("build (cold)", &mut || kernel::build(&r).map(|_| ()))?;
+    time("tessellate (display)", &mut || kernel::tessellate_recipe(&r).map(|_| ()))?;
+    time("build again", &mut || kernel::build(&r).map(|_| ()))?;
+    if !edits.is_empty() {
+        time("edit: apply (validates)", &mut || command::run_batch(&mut doc, edits).map(|_| ()))?;
+        let id = if doc.get(id).is_some() { id } else { doc.last_id().unwrap_or(id) };
+        let r = recipe_of(&doc, id)?;
+        time("edit: tessellate (display)", &mut || kernel::tessellate_recipe(&r).map(|_| ()))?;
+    }
+    Ok(())
+}
+
 fn inspect(id: &str, file: Option<PathBuf>, raw: bool) -> anyhow::Result<()> {
     let doc = doc_of(file)?;
     let id: u64 = id.trim_start_matches('#').parse().context("object id must be a number")?;
@@ -393,7 +433,8 @@ fn look() -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let asked = now_ms();
     std::fs::write(dir.join("look-request"), asked.to_string())?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    // Heavy solids (dozens of fillets) can take the app a while to rebuild.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Ok(shots) = read_json(&dir.join("shots.json")) {
@@ -438,7 +479,8 @@ fn send(commands: Vec<String>) -> anyhow::Result<()> {
     let tmp = dir.join("commands.json.tmp");
     std::fs::write(&tmp, serde_json::to_vec(&req)?)?;
     std::fs::rename(&tmp, dir.join("commands.json"))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    // Heavy solids (dozens of fillets) can take the app a while to rebuild.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let Ok(res) = read_json(&dir.join("commands-result.json")) else { continue };

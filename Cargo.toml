@@ -27,3 +27,5 @@ opt-level = 2
 # surface parameters and surface type (for isocurves). See vendor/opencascade/KERF.md.
 [patch.crates-io]
 opencascade = { path = "vendor/opencascade" }
+# opencascade-sys 0.3.0 plus the two-distance chamfer binding (ramps).
+opencascade-sys = { path = "vendor/opencascade-sys" }

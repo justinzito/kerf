@@ -26,7 +26,8 @@ pub struct Mesher {
 
 impl Mesher {
     pub fn try_new(shape: &Shape, triangulation_tolerance: f64) -> Result<Self, Error> {
-        let inner = ffi::b_rep_mesh::IncrementalMesh_new(&shape.inner, triangulation_tolerance);
+        // Kerf: mesh faces in parallel.
+        let inner = ffi::b_rep_mesh::kerf_incremental_mesh_parallel(&shape.inner, triangulation_tolerance);
 
         if inner.IsDone() {
             Ok(Self { inner })

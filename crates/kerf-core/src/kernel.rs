@@ -49,20 +49,124 @@ fn profile_wire(curve: &Curve) -> anyhow::Result<Wire> {
     Ok(Wire::from_edges(edges.iter()))
 }
 
+// Built shapes, by recipe. Editing a part with history only changes the top
+// of its recipe tree, so everything underneath (a 42-spike union under a new
+// fillet) comes from here instead of being rebuilt. Shapes share geometry,
+// so a hit is a cheap handle. Per thread: the app and CLI build on one.
+thread_local! {
+    static SHAPES: std::cell::RefCell<ShapeCache> = std::cell::RefCell::new(ShapeCache::default());
+}
+
+#[derive(Default)]
+struct ShapeCache {
+    shapes: std::collections::HashMap<(u8, u64), (Shape, u64)>,
+    tick: u64,
+}
+
+const CACHE_SIZE: usize = 300;
+
+fn recipe_key(kind: u8, recipe: &SolidRecipe) -> (u8, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(recipe).unwrap_or_default().hash(&mut h);
+    (kind, h.finish())
+}
+
+/// `make` once per recipe (and kind: 0 built, 1 raw boolean).
+fn cached(kind: u8, recipe: &SolidRecipe, make: impl FnOnce() -> anyhow::Result<Shape>) -> anyhow::Result<Shape> {
+    let key = recipe_key(kind, recipe);
+    let hit = SHAPES.with(|c| {
+        let mut c = c.borrow_mut();
+        c.tick += 1;
+        let tick = c.tick;
+        c.shapes.get_mut(&key).map(|(s, used)| {
+            *used = tick;
+            s.share()
+        })
+    });
+    if let Some(s) = hit {
+        return Ok(s);
+    }
+    let shape = make()?;
+    SHAPES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.shapes.len() >= CACHE_SIZE {
+            // Drop the least recently used quarter.
+            let mut ticks: Vec<u64> = c.shapes.values().map(|(_, t)| *t).collect();
+            ticks.sort_unstable();
+            let cut = ticks[ticks.len() / 4];
+            c.shapes.retain(|_, (_, t)| *t > cut);
+        }
+        let tick = c.tick;
+        c.shapes.insert(key, (shape.share(), tick));
+    });
+    Ok(shape)
+}
+
+/// Unions and subtracts nested in the same operation become one boolean with
+/// all the tools ((a - b) - c is a - (b + c)), so `hole` after `hole` or a
+/// pattern of spikes added a few at a time is one pass.
+fn flatten_boolean(recipe: &SolidRecipe) -> (SolidRecipe, Vec<SolidRecipe>) {
+    use crate::doc::BoolOp;
+    match recipe {
+        SolidRecipe::Boolean { operation, target, tools, piece: None } if *operation != BoolOp::Intersect => {
+            let mut base = (**target).clone();
+            let mut all = tools.clone();
+            while let SolidRecipe::Boolean { operation: inner, target: t, tools: more, piece: None } = &base {
+                if inner != operation {
+                    break;
+                }
+                let mut v = more.clone();
+                v.extend(all);
+                all = v;
+                base = (**t).clone();
+            }
+            (base, all)
+        }
+        SolidRecipe::Boolean { target, tools, .. } => ((**target).clone(), tools.clone()),
+        other => (other.clone(), vec![]),
+    }
+}
+
 /// A boolean's shape before the seam merge. Nested booleans combine these
 /// raw results: merging (healing) before another boolean can break it.
 fn boolean_raw(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
+    if !matches!(recipe, SolidRecipe::Boolean { .. }) {
+        return build(recipe);
+    }
+    cached(1, recipe, || boolean_raw_uncached(recipe))
+}
+
+fn boolean_raw_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
     use crate::doc::BoolOp;
-    let SolidRecipe::Boolean { operation, target, tools, piece } = recipe else { return build(recipe) };
+    let SolidRecipe::Boolean { operation, tools, piece, .. } = recipe else { return build(recipe) };
     anyhow::ensure!(!tools.is_empty(), "a boolean needs at least two solids");
-    let mut shape = boolean_raw(target)?;
-    for t in tools {
-        let other = boolean_raw(t)?;
-        shape = match operation {
-            BoolOp::Union => shape.union(&other).shape,
-            BoolOp::Subtract => shape.subtract(&other).shape,
-            BoolOp::Intersect => shape.intersect(&other).shape,
-        };
+    let (target, tools) = flatten_boolean(recipe);
+    let mut shape = boolean_raw(&target)?;
+    let others = tools.iter().map(boolean_raw).collect::<anyhow::Result<Vec<_>>>()?;
+    let op = match operation {
+        BoolOp::Union => Some(0),
+        BoolOp::Subtract => Some(1),
+        // A common of many tools in one pass means "inside any of them";
+        // Kerf's intersect is inside all of them, so that stays one by one.
+        BoolOp::Intersect => None,
+    };
+    // All tools at once (and on every core); one at a time if that fails.
+    let together = match (op, others.len()) {
+        (Some(op), n) if n > 1 => shape.try_boolean_many(op, &others),
+        _ => None,
+    };
+    match together {
+        Some(s) => shape = s,
+        None => {
+            for other in &others {
+                shape = match operation {
+                    BoolOp::Union => shape.union(other).shape,
+                    BoolOp::Subtract => shape.subtract(other).shape,
+                    BoolOp::Intersect => shape.intersect(other).shape,
+                };
+            }
+        }
     }
     match piece {
         // One of several separate solids: the one whose centroid is nearest.
@@ -77,12 +181,34 @@ fn boolean_raw(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
     }
 }
 
-/// A fillet or chamfer only takes material away: OCC sometimes reports
-/// success with a broken solid (no volume, or more than before) when the
-/// size is too big, so check.
-fn sane_trim(before: &Shape, after: &Shape) -> bool {
+/// A fillet/chamfer result OCC returned is believable: the same number of
+/// solids, and the volume changed by no more than an edge treatment of that
+/// size could. Outside corners lose material, inside corners (where a boss
+/// meets a base) gain it, so either direction is fine. A sharp 30° corner
+/// changes by about 2.4 size² per length; 4 leaves room.
+fn sane_finish(before: &Shape, after: &Shape, edges: &[Edge], size: f64) -> bool {
     let (v0, v1) = (before.volume(), after.volume());
-    !after.solids().is_empty() && v1 > 1e-9 && v1 <= v0 * (1.0 + 1e-6)
+    let length: f64 = edges.iter().map(|e| e.approximation_segments().map(o2d).collect::<Vec<_>>().windows(2).map(|w| w[0].distance(w[1])).sum::<f64>()).sum();
+    after.solids().len() == before.solids().len() && v1 > 1e-9 && (v1 - v0).abs() <= 4.0 * length * size * size + 1e-6 * v0
+}
+
+/// The edge's two faces, the one a chamfer's first distance runs along first:
+/// the flat one if only one is flat, else the larger. (Matched by geometry:
+/// a face holds the edge if one of its edges has the same middle.)
+fn edge_faces(shape: &Shape, edge: &Edge) -> anyhow::Result<(Face, Face)> {
+    let mid = |e: &Edge| polyline_mid(&e.approximation_segments().map(o2d).collect::<Vec<_>>()).unwrap_or_default();
+    let m = mid(edge);
+    let mut faces: Vec<Face> = shape.faces().filter(|f| f.edges().any(|e| mid(&e).distance(m) < 1e-6)).collect();
+    anyhow::ensure!(faces.len() == 2, "an uneven chamfer needs an edge between exactly two faces (found {})", faces.len());
+    let flat = |f: &Face| f.surface_kind() == "Geom_Plane";
+    let first_is_0 = match (flat(&faces[0]), flat(&faces[1])) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => faces[0].surface_area() >= faces[1].surface_area(),
+    };
+    let b = faces.pop().unwrap();
+    let a = faces.pop().unwrap();
+    Ok(if first_is_0 { (a, b) } else { (b, a) })
 }
 
 /// Distance from `p` to a polyline.
@@ -262,6 +388,10 @@ fn wound(curve: &Curve, dir: DVec3, along: bool) -> Curve {
 }
 
 pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
+    cached(0, recipe, || build_uncached(recipe))
+}
+
+fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
     match recipe {
         SolidRecipe::Extrude { profile, holes, direction } => {
             // Outline counter-clockwise about the extrude direction, holes
@@ -328,7 +458,10 @@ pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             if cleaned.mesh_with_tolerance(0.01).is_ok() {
                 Ok(cleaned)
             } else {
-                boolean_raw(recipe)
+                // The failed attempt leaves coarse edge polygons on the
+                // topology both share; wipe them so the next mesh is fresh.
+                shape.clean_mesh();
+                Ok(shape)
             }
         }
         SolidRecipe::Ellipsoid { center, axes } => {
@@ -344,17 +477,27 @@ pub fn build(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             let picked = find_edges(&shape, edges)?;
             shape
                 .try_fillet_edges(*radius, &picked)
-                .filter(|r| sane_trim(&shape, r))
+                .filter(|r| sane_finish(&shape, r, &picked, *radius))
                 .ok_or_else(|| anyhow!("a {radius} radius doesn't fit those edges (try smaller)"))
         }
-        SolidRecipe::Chamfer { base, edges, distance } => {
-            anyhow::ensure!(*distance > 0.0, "chamfer distance must be positive");
+        SolidRecipe::Chamfer { base, edges, distance, distance2 } => {
+            anyhow::ensure!(*distance > 0.0 && distance2.is_none_or(|d| d > 0.0), "chamfer distance must be positive");
             let shape = build(base)?;
             let picked = find_edges(&shape, edges)?;
-            shape
-                .try_chamfer_edges(*distance, &picked)
-                .filter(|r| sane_trim(&shape, r))
-                .ok_or_else(|| anyhow!("a {distance} chamfer doesn't fit those edges (try smaller)"))
+            let size = distance.max(distance2.unwrap_or(0.0));
+            let what = match distance2 {
+                Some(d2) => format!("a {distance} x {d2} chamfer"),
+                None => format!("a {distance} chamfer"),
+            };
+            let result = match distance2 {
+                Some(d2) if (d2 - distance).abs() > 1e-12 => {
+                    let faces = picked.iter().map(|e| edge_faces(&shape, e)).collect::<anyhow::Result<Vec<_>>>()?;
+                    let pairs: Vec<(&Edge, &Face)> = picked.iter().zip(&faces).map(|(e, f)| (e, &f.0)).collect();
+                    shape.try_chamfer_two_distances(*distance, *d2, &pairs)
+                }
+                _ => shape.try_chamfer_edges(*distance, &picked),
+            };
+            result.filter(|r| sane_finish(&shape, r, &picked, size)).ok_or_else(|| anyhow!("{what} doesn't fit those edges (try smaller)"))
         }
         SolidRecipe::Torus { center, normal, major, minor } => {
             anyhow::ensure!(*minor > 0.0 && *major > *minor, "torus needs ring radius > tube radius > 0");
@@ -920,6 +1063,40 @@ mod tests {
             assert!(x.abs().min(y.abs()).min(z.abs()) < 1e-4, "{p:?}");
             assert!(((x / 10.0).powi(2) + (y / 6.0).powi(2) + (z / 4.0).powi(2) - 1.0).abs() < 1e-4, "{p:?}");
         }
+    }
+
+    #[test]
+    fn booleans_in_one_pass_match_one_at_a_time() {
+        use crate::doc::BoolOp;
+        let cube = |x: f64, y: f64, z: f64, s: f64| {
+            let v = |a: f64, b: f64| DVec3::new(a, b, z);
+            SolidRecipe::Extrude {
+                profile: Curve::Polyline { points: vec![v(x, y), v(x + s, y), v(x + s, y + s), v(x, y + s)], closed: true },
+                holes: vec![],
+                direction: DVec3::Z * s,
+            }
+        };
+        let boolean = |operation, target: SolidRecipe, tools: Vec<SolidRecipe>| SolidRecipe::Boolean { operation, target: Box::new(target), tools, piece: None };
+        let vol = |r: &SolidRecipe| build(r).unwrap().volume();
+        // Three holes subtracted one by one (nested) and all at once agree.
+        let holes = [cube(1.0, 1.0, -1.0, 2.0), cube(5.0, 1.0, -1.0, 2.0), cube(1.0, 5.0, -1.0, 2.0)];
+        let plate = SolidRecipe::Extrude {
+            profile: Curve::Polyline { points: vec![DVec3::ZERO, DVec3::X * 10.0, DVec3::new(10.0, 10.0, 0.0), DVec3::Y * 10.0], closed: true },
+            holes: vec![],
+            direction: DVec3::Z,
+        };
+        let nested = holes.iter().fold(plate.clone(), |acc, h| boolean(BoolOp::Subtract, acc, vec![h.clone()]));
+        let flat = boolean(BoolOp::Subtract, plate, holes.to_vec());
+        assert!((vol(&nested) - (100.0 - 12.0)).abs() < 1e-6 && (vol(&flat) - vol(&nested)).abs() < 1e-6);
+        // Overlapping cubes unioned in one pass: pair overlaps 4, 4 and 2,
+        // all three share 2, so 24 - 10 + 2.
+        let u = boolean(BoolOp::Union, cube(0.0, 0.0, 0.0, 2.0), vec![cube(1.0, 0.0, 0.0, 2.0), cube(0.0, 1.0, 0.0, 2.0)]);
+        assert!((vol(&u) - 16.0).abs() < 1e-6, "{}", vol(&u));
+        // Intersect keeps "inside all of them": the corner all three share.
+        let i = boolean(BoolOp::Intersect, cube(0.0, 0.0, 0.0, 2.0), vec![cube(1.0, 0.0, 0.0, 2.0), cube(0.0, 1.0, 0.0, 2.0)]);
+        assert!((vol(&i) - 2.0).abs() < 1e-6, "{}", vol(&i));
+        // Built again: from the cache, the same shape.
+        assert!((vol(&u) - 16.0).abs() < 1e-6);
     }
 
     #[test]

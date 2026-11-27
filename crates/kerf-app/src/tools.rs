@@ -277,7 +277,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             _ => "A full turn is shown. Type an angle for less; click or Enter to revolve",
         },
         Tool::Fillet => "Curves: hover a corner, click to round it. Solids: click edges to pick them, type a radius, Enter to round",
-        Tool::Chamfer => "Curves: hover a corner, click to cut it. Solids: click edges to pick them, type a distance, Enter to cut",
+        Tool::Chamfer => "Curves: hover a corner, click to cut it. Solids: click edges, type a distance (3,1 for a ramp, Tab swaps), Enter",
         Tool::Boolean(BoolOp::Union) => "Pick the solids to union (click again to drop one), then Enter or right-click",
         Tool::Boolean(BoolOp::Intersect) => "Pick the solids to intersect (click again to drop one), then Enter or right-click",
         Tool::Boolean(BoolOp::Subtract) if !d.cutting => "Pick the solid(s) to cut from, then Enter or right-click",

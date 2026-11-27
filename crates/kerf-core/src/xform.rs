@@ -131,10 +131,11 @@ impl SolidRecipe {
                 edges: edges.iter().map(|p| x.point(*p)).collect(),
                 radius: *radius * x.scale(),
             },
-            SolidRecipe::Chamfer { base, edges, distance } => SolidRecipe::Chamfer {
+            SolidRecipe::Chamfer { base, edges, distance, distance2 } => SolidRecipe::Chamfer {
                 base: Box::new(base.transformed(x)),
                 edges: edges.iter().map(|p| x.point(*p)).collect(),
                 distance: *distance * x.scale(),
+                distance2: distance2.map(|d| d * x.scale()),
             },
         }
     }

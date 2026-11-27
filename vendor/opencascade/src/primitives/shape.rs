@@ -539,6 +539,42 @@ impl Shape {
         make.IsDone().then(|| Self::from_shape(make.pin_mut().Shape()))
     }
 
+    /// Kerf: forget meshes stored on the shape (they're shared with any
+    /// shape built from it), so the next mesh starts fresh.
+    pub fn clean_mesh(&self) {
+        ffi::b_rep_algo_api::kerf_clean_mesh(&self.inner);
+    }
+
+    /// Kerf: another handle to the same shape (cheap: the geometry is shared).
+    #[must_use]
+    pub fn share(&self) -> Self {
+        Self::from_shape(&self.inner)
+    }
+
+    /// Kerf: `self` fused with (op 0), cut by (1) or common with (2) all of
+    /// `tools` in one pass, multi-threaded. None if OCC fails.
+    #[must_use]
+    pub fn try_boolean_many(&self, op: i32, tools: &[Shape]) -> Option<Self> {
+        let mut list = ffi::top_tools::new_list_of_shape();
+        for t in tools {
+            list.pin_mut().Append(&t.inner);
+        }
+        let out = ffi::b_rep_algo_api::kerf_boolean_many(op, &self.inner, &list, true);
+        (!out.is_null()).then(|| Self { inner: out })
+    }
+
+    /// Kerf: chamfer each edge `d1` along its face (one of the edge's two
+    /// faces) and `d2` along the other: a ramp. None if OCC can't.
+    #[must_use]
+    pub fn try_chamfer_two_distances(&self, d1: f64, d2: f64, edges: &[(&Edge, &Face)]) -> Option<Self> {
+        let mut make = ffi::b_rep_fillet_api::BRepFilletAPI_MakeChamfer_new(&self.inner);
+        for (edge, face) in edges {
+            make.pin_mut().add_edge_two_distances(d1, d2, &edge.inner, &face.inner);
+        }
+        make.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
+        make.IsDone().then(|| Self::from_shape(make.pin_mut().Shape()))
+    }
+
     /// Performs fillet of `radius` on all edges of the shape
     #[must_use]
     pub fn fillet(&self, radius: f64) -> Self {
