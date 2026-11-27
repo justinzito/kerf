@@ -70,6 +70,23 @@ impl Wire {
         Ok(Self::from_make_wire(make_wire))
     }
 
+    /// Kerf: sweep this closed `profile` along `self` into a solid, scaled from
+    /// `s0` at the start to `s1` at the end; corners 0 round elbows, 1 mitred,
+    /// 2 OCC's default. None if OCC can't.
+    #[must_use]
+    pub fn kerf_pipe(&self, profile: &Wire, s0: f64, s1: f64, corners: i32) -> Option<Shape> {
+        let out = ffi::b_rep_offset_api::kerf_pipe(&self.inner, &profile.inner, s0, s1, corners);
+        (!out.is_null()).then(|| Shape::from_shape(&out))
+    }
+
+    /// Kerf: sweep along `self`, blending from the `start` section to the
+    /// `end` one (closed wires at the two ends). None if OCC can't.
+    #[must_use]
+    pub fn kerf_pipe_sections(&self, start: &Wire, end: &Wire, corners: i32) -> Option<Shape> {
+        let out = ffi::b_rep_offset_api::kerf_pipe_sections(&self.inner, &start.inner, &end.inner, corners);
+        (!out.is_null()).then(|| Shape::from_shape(&out))
+    }
+
     pub fn from_edges<'a>(edges: impl IntoIterator<Item = &'a Edge>) -> Self {
         let mut make_wire = ffi::b_rep_builder_api::BRepBuilderAPI_MakeWire_new();
 

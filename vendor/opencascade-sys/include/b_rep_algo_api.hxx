@@ -13,7 +13,8 @@ inline void kerf_clean_mesh(const TopoDS_Shape &shape) { BRepTools::Clean(shape)
 // Kerf: one boolean of `target` with many tools in a single pass (op 0 fuse,
 // 1 cut, 2 common), optionally multi-threaded. Null if it fails.
 inline std::unique_ptr<TopoDS_Shape> kerf_boolean_many(int32_t op, const TopoDS_Shape &target,
-                                                       const TopTools_ListOfShape &tools, bool parallel) {
+                                                       const TopTools_ListOfShape &tools, bool parallel,
+                                                       double fuzzy, bool glue) {
   std::unique_ptr<BRepAlgoAPI_BooleanOperation> b;
   if (op == 0) b.reset(new BRepAlgoAPI_Fuse());
   else if (op == 1) b.reset(new BRepAlgoAPI_Cut());
@@ -23,6 +24,8 @@ inline std::unique_ptr<TopoDS_Shape> kerf_boolean_many(int32_t op, const TopoDS_
   b->SetArguments(args);
   b->SetTools(tools);
   b->SetRunParallel(parallel);
+  if (fuzzy > 0.0) b->SetFuzzyValue(fuzzy);
+  if (glue) b->SetGlue(BOPAlgo_GlueShift);
   b->Build();
   if (!b->IsDone() || b->HasErrors()) return nullptr;
   return std::unique_ptr<TopoDS_Shape>(new TopoDS_Shape(b->Shape()));

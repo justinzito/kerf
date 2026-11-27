@@ -20,3 +20,6 @@ Kerf uses these to draw isocurves at fixed parameter spacing.
 - `Shape::try_chamfer_two_distances()`: uneven chamfers (ramps); needs the binding added in `vendor/opencascade-sys` (see its KERF.md).
 - `Shape::share()`, `Shape::try_boolean_many()`; `Mesher` meshes in parallel.
 - `Shape::clean_mesh()`.
+- `Wire::kerf_pipe()`.
+- `Wire::kerf_pipe_sections()`.
+- `Face::try_normal_at()`; `normal_at` panics instead of aborting when the point doesn't project.

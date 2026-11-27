@@ -11,3 +11,7 @@ Changes:
   many tools in a single pass, `SetRunParallel`.
 - `b_rep_mesh`: `kerf_incremental_mesh_parallel`: `BRepMesh_IncrementalMesh` with `isInParallel`.
 - `kerf_clean_mesh`: `BRepTools::Clean` (drop stored meshes and edge polygons).
+- `b_rep_offset_api`: `kerf_pipe` (C++): `MakePipeShell` with a linear scale law and round-corner transitions, as a solid.
+  `kerf_boolean_many` also takes a fuzzy value and glue (`BOPAlgo_GlueShift`).
+- `kerf_pipe_sections` (C++): `MakePipeShell` blending a start section to an end section.
+- `geom_api`: `GeomAPI_ProjectPointOnSurf::NbPoints` (check before `LowerDistanceParameters`, which throws).

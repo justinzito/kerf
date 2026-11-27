@@ -37,6 +37,11 @@ fn profile_wire(curve: &Curve) -> anyhow::Result<Wire> {
     if !curve.is_closed() {
         bail!("profile must be a closed curve");
     }
+    Ok(curve_wire(curve))
+}
+
+/// Any curve, open or closed, as a wire (a pipe's path).
+fn curve_wire(curve: &Curve) -> Wire {
     let edges: Vec<Edge> = crate::curves::segments(curve)
         .iter()
         .map(|s| match *s {
@@ -46,7 +51,99 @@ fn profile_wire(curve: &Curve) -> anyhow::Result<Wire> {
             Seg::Circle { center, normal, radius } => Edge::circle(o(center), o(normal), radius),
         })
         .collect();
-    Ok(Wire::from_edges(edges.iter()))
+    Wire::from_edges(edges.iter())
+}
+
+/// Round a curve's sharp corners into arcs of `bend` radius (less where the
+/// sides are short: each corner may use half of each side).
+fn bend_corners(c: &Curve, bend: f64) -> Curve {
+    let mut out = c.clone();
+    for at in crate::curves::corners(c) {
+        let Some(max) = crate::curves::corner_max(&out, at, false) else { continue };
+        let r = bend.min(0.5 * max);
+        if r > 1e-6 {
+            if let Ok(next) = crate::curves::modify_corner(&out, at, crate::curves::CornerOp::Fillet(r)) {
+                out = next;
+            }
+        }
+    }
+    out
+}
+
+/// A curve's exact direction at its start and end (the end faces of a pipe
+/// must sit square to the path, or its round ends won't meet them).
+fn end_tangents(c: &Curve) -> Option<(DVec3, DVec3)> {
+    let segs = crate::curves::segments(c);
+    let first_nonzero = |v: &[DVec3]| v.iter().find_map(|d| d.try_normalize());
+    let at = |s: &Seg, start: bool| -> Option<DVec3> {
+        match *s {
+            Seg::Line { a, b } => (b - a).try_normalize(),
+            Seg::Cubic { c } if start => first_nonzero(&[c[1] - c[0], c[2] - c[0], c[3] - c[0]]),
+            Seg::Cubic { c } => first_nonzero(&[c[3] - c[2], c[3] - c[1], c[3] - c[0]]),
+            Seg::Arc { start: a, mid, end: b } => {
+                let f = crate::geom::arc_frame(a, mid, b)?;
+                let n = (mid - a).cross(b - mid).try_normalize()?;
+                let p = if start { a } else { b };
+                n.cross(p - f.center).try_normalize()
+            }
+            Seg::Circle { .. } => None,
+        }
+    };
+    let sampled = || {
+        let pts = c.sample(0.001);
+        let n = pts.len();
+        Some(((pts[1] - pts[0]).try_normalize()?, (pts[n - 1] - pts[n - 2]).try_normalize()?)).filter(|_| n >= 2)
+    };
+    match (segs.first().and_then(|s| at(s, true)), segs.last().and_then(|s| at(s, false))) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => sampled(),
+    }
+}
+
+/// A round end for a pipe: a spherical dome on the end disc at `at`
+/// (radius `r`, bulging along `out`) that meets the pipe's side
+/// tangentially. `taper` is how much the radius shrinks per unit length
+/// going outward (0 for a straight tube: a hemisphere).
+fn pipe_dome(at: DVec3, out: DVec3, r: f64, taper: f64) -> anyhow::Result<Shape> {
+    // Side line r(s) = r - taper * s; its normal at the rim meets the axis
+    // at s = -taper * r: the sphere's center, through the rim.
+    let c = -taper * r;
+    let big = r * (1.0 + taper * taper).sqrt();
+    let (side, _) = crate::geom::basis(out);
+    let center = at + out * c;
+    let rim = at + side * r;
+    let apex = center + out * big;
+    let mid = center + ((rim - center).normalize() + out).normalize() * big;
+    let profile = crate::curves::from_segments(vec![
+        Seg::Line { a: at, b: rim },
+        Seg::Arc { start: rim, mid, end: apex },
+        Seg::Line { a: apex, b: at },
+    ])
+    .ok_or_else(|| anyhow!("couldn't shape the pipe's end"))?;
+    build(&SolidRecipe::Revolve { profile, holes: vec![], origin: at, axis: out, angle: std::f64::consts::TAU })
+}
+
+/// The smallest radius of curvature along a curve (straight pieces and
+/// sharp corners don't count: corners get round elbows).
+fn tightest_bend(c: &Curve) -> f64 {
+    crate::curves::segments(c)
+        .iter()
+        .map(|s| match s {
+            Seg::Line { .. } => f64::INFINITY,
+            Seg::Circle { radius, .. } => *radius,
+            Seg::Arc { start, mid, end } => crate::geom::arc_frame(*start, *mid, *end).map_or(f64::INFINITY, |f| f.radius),
+            Seg::Cubic { .. } => {
+                // Circle through three close points, all along the curve.
+                let n = 200;
+                (1..n)
+                    .filter_map(|i| {
+                        let (h, u) = (1.0 / n as f64, i as f64 / n as f64);
+                        crate::geom::arc_frame(s.eval(u - h), s.eval(u), s.eval(u + h)).map(|f| f.radius)
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            }
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 // Built shapes, by recipe. Editing a part with history only changes the top
@@ -318,8 +415,9 @@ pub fn inspect(recipe: &SolidRecipe) -> anyhow::Result<serde_json::Value> {
             // Only planes: a round face's center of mass is off the surface (a
             // hole wall's is on its axis), where OCC's projection throws.
             if k == "plane" {
-                let n = o2d(f.normal_at_center()).normalize_or_zero();
-                v["normal"] = json!(r3(n));
+                if let Some(n) = f.try_normal_at(f.center_of_mass()) {
+                    v["normal"] = json!(r3(o2d(n).normalize_or_zero()));
+                }
             }
             v
         })
@@ -498,6 +596,60 @@ fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
                 _ => shape.try_chamfer_edges(*distance, &picked),
             };
             result.filter(|r| sane_finish(&shape, r, &picked, size)).ok_or_else(|| anyhow!("{what} doesn't fit those edges (try smaller)"))
+        }
+        SolidRecipe::Pipe { path, radius, end_radius, cap } => {
+            let r0 = *radius;
+            let r1 = if path.is_closed() { r0 } else { end_radius.unwrap_or(r0) };
+            anyhow::ensure!(r0 > 0.0 && r1 > 0.0, "pipe radius must be positive");
+            // A taper can't take OCC's elbows at sharp corners (the tube
+            // comes out unusable), so bend the path there instead, like
+            // bent tubing: 1.5 x the radius where the sides allow.
+            let tapered = !path.is_closed() && (r1 - r0).abs() > 1e-12;
+            let smoothed;
+            let path = if tapered && !crate::curves::corners(path).is_empty() {
+                smoothed = bend_corners(path, 1.5 * r0.max(r1));
+                &smoothed
+            } else {
+                path
+            };
+            let pts = path.sample(0.001);
+            anyhow::ensure!(pts.len() >= 2, "the path is too short");
+            let start = pts[0];
+            let (tangent, end_dir) = end_tangents(path).ok_or_else(|| anyhow!("the path is too short"))?;
+            // Fatter than the tightest bend, the tube folds through itself
+            // (OCC still reports success), so refuse.
+            let bend = tightest_bend(path);
+            anyhow::ensure!(r0.max(r1) < bend * 0.999, "a {} radius is too big for the tightest bend in that curve (radius {bend:.3}); try smaller", r0.max(r1));
+            let spine = curve_wire(path);
+            let profile = curve_wire(&Curve::Circle { center: start, normal: tangent, radius: r0 });
+            let end = *pts.last().unwrap();
+            // A taper blends a start circle into an end circle, evenly along
+            // the length (a scaling law follows the curve's parameter, uneven
+            // on pen curves, and leaves a tube booleans choke on). Round
+            // elbows at sharp corners; failing that mitred, then OCC's own.
+            let end_profile = curve_wire(&Curve::Circle { center: end, normal: end_dir, radius: r1 });
+            let tube = (0..3)
+                .find_map(|corners| {
+                    let s = if tapered { spine.kerf_pipe_sections(&profile, &end_profile, corners) } else { spine.kerf_pipe(&profile, 1.0, 1.0, corners) };
+                    s.filter(|s| s.volume() > 1e-9)
+                })
+                .ok_or_else(|| anyhow!("couldn't sweep a pipe that size along that curve (try a smaller radius)"))?;
+            if path.is_closed() || *cap == crate::doc::PipeCap::Flat {
+                return Ok(tube);
+            }
+            // Round ends: a dome on each end face, meeting the side
+            // tangentially even when the pipe tapers (a plain ball would
+            // leave a crease, and only touch a shrinking end along its rim,
+            // which OCC's booleans can't take).
+            let length: f64 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+            let taper = (r1 - r0) / length.max(1e-9);
+            let start_dome = pipe_dome(start, -tangent, r0, taper)?;
+            let end_dome = pipe_dome(end, end_dir, r1, -taper)?;
+            let shape = tube
+                .try_boolean_many(0, &[start_dome.share(), end_dome.share()])
+                .unwrap_or_else(|| tube.union(&start_dome).shape.union(&end_dome).shape);
+            anyhow::ensure!(shape.solids().len() == 1, "couldn't round the ends of that pipe");
+            Ok(shape.clean())
         }
         SolidRecipe::Torus { center, normal, major, minor } => {
             anyhow::ensure!(*minor > 0.0 && *major > *minor, "torus needs ring radius > tube radius > 0");
@@ -817,10 +969,13 @@ fn unique_edges(shape: &Shape, hide_smooth: bool) -> Vec<Vec<[f32; 3]>> {
             }
             let smooth = samples.iter().all(|p| {
                 // normal_at isn't unit length (it's scaled by the surface's
-                // parameterization), so normalize before comparing.
+                // parameterization), so normalize before comparing. A point
+                // that won't project counts as a real edge (kept).
                 let n = |v: OVec3| DVec3::new(v.x, v.y, v.z).normalize_or_zero();
-                let (na, nb) = (n(faces[a].normal_at(o(*p))), n(faces[b].normal_at(o(*p))));
-                na.dot(nb).abs() > 0.9999
+                match (faces[a].try_normal_at(o(*p)), faces[b].try_normal_at(o(*p))) {
+                    (Some(na), Some(nb)) => n(na).dot(n(nb)).abs() > 0.9999,
+                    _ => false,
+                }
             });
             if smooth {
                 seams.insert(*k);
@@ -842,7 +997,7 @@ fn unique_edges(shape: &Shape, hide_smooth: bool) -> Vec<Vec<[f32; 3]>> {
 /// Build and tessellate in one go. Tolerance scales with the part's size.
 pub fn tessellate_recipe(recipe: &SolidRecipe) -> anyhow::Result<Tessellation> {
     let shape = build(recipe)?;
-    let mut t = tessellate_with(&shape, 0.01, matches!(recipe, SolidRecipe::Boolean { .. }))?;
+    let mut t = tessellate_with(&shape, 0.01, matches!(recipe, SolidRecipe::Boolean { .. } | SolidRecipe::Pipe { .. }))?;
     // An ellipsoid's surface is a B-spline whose parameters aren't angles, so
     // draw its isocurves from the shape: the three ellipses in its main
     // planes (equator and two meridians), like a sphere's two crosses.
@@ -1138,6 +1293,10 @@ mod tests {
         assert!((t.max[0] - 2.0).abs() < 1e-2);
     }
 }
+
+
+
+
 
 
 

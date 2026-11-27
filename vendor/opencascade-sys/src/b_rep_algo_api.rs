@@ -16,6 +16,8 @@ mod inner {
             target: &TopoDS_Shape,
             tools: &TopTools_ListOfShape,
             parallel: bool,
+            fuzzy: f64,
+            glue: bool,
         ) -> UniquePtr<TopoDS_Shape>;
 
         /// Kerf: `BRepTools::Clean`: drop stored meshes and edge polygons.

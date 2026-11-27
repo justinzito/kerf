@@ -42,6 +42,8 @@
 //! boss 4 3 [7]          (extrude curve 4 by 3 and join it to the solids it meets, or 7)
 //! hole 10,6,6 5 8 [-z] [7]   (drill ⌀5, 8 deep, from a point on a surface; default straight down)
 //! recess torx T6 0,0,4 1   /  recess hex 2.5 0,0,4 2   (drive socket, depth, down from the point)
+//! pipe 4 1 [0.5] [round] (a tube along curve 4, which stays: radius 1, tapering to 0.5 at
+//!                        the end of an open curve; flat caps unless `round`; closed curves: one radius)
 //! box 0,0 10,5 3        (corners on the Top plane, then height)
 //! cylinder 0,0 4 10     (center, radius, height)
 //! sphere 0,0,5 5        (center, radius)
@@ -98,6 +100,8 @@ pub enum Command {
     AddObjects(Vec<ObjectKind>),
     /// A primitive solid.
     AddSolid(SolidRecipe),
+    /// A pipe along a curve (the curve is kept).
+    Pipe { id: ObjectId, radius: f64, end_radius: Option<f64>, cap: crate::doc::PipeCap },
 }
 
 /// What a command did, for the status bar and CLI output.
@@ -111,7 +115,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -231,6 +235,22 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 }
             };
             Command::Boolean { op, targets, tools }
+        }
+        "pipe" => {
+            ensure!(args.len() >= 2, "pipe needs a curve and a radius: pipe <curve> 1 [end radius] [flat|round]");
+            let id = parse_id(args[0], doc)?;
+            let mut cap = crate::doc::PipeCap::Flat;
+            let mut radii = Vec::new();
+            for a in &args[1..] {
+                match a.to_ascii_lowercase().as_str() {
+                    "round" => cap = crate::doc::PipeCap::Round,
+                    "flat" => cap = crate::doc::PipeCap::Flat,
+                    v => radii.push(v.parse::<f64>().with_context(|| format!("`{v}` isn't a radius (or flat/round)"))?),
+                }
+            }
+            ensure!(!radii.is_empty() && radii.len() <= 2, "pipe takes a radius, and for an open curve an end radius");
+            ensure!(radii.iter().all(|r| *r > 0.0), "radius must be positive");
+            Command::Pipe { id, radius: radii[0], end_radius: radii.get(1).copied(), cap }
         }
         "cut" | "boss" => {
             ensure!(args.len() >= 2, "{name} needs a curve and a distance: {name} <curve> -2 [<solid> ...]");
@@ -504,6 +524,14 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             apply(Command::AddObjects(kinds), doc)
         }
+        Command::Pipe { id, radius, end_radius, cap } => {
+            let path = curve_of(doc, id)?.clone();
+            ensure!(end_radius.is_none() || !path.is_closed(), "a closed curve's pipe has one radius");
+            let recipe = SolidRecipe::Pipe { path, radius, end_radius: end_radius.filter(|r| (r - radius).abs() > 1e-12), cap };
+            crate::kernel::build(&recipe).map_err(|e| anyhow!("{e}"))?;
+            // The curve stays, to pipe again or reuse.
+            Ok(Outcome::Created(doc.add("Pipe", ObjectKind::Solid { recipe })))
+        }
         Command::AddSolid(recipe) => {
             crate::kernel::build(&recipe).map_err(|e| anyhow!("kernel couldn't build it: {e}"))?;
             let prefix = match &recipe {
@@ -515,6 +543,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Torus { .. } => "Torus",
                 SolidRecipe::Ellipsoid { .. } => "Ellipsoid",
                 SolidRecipe::Revolve { .. } => "Revolve",
+                SolidRecipe::Pipe { .. } => "Pipe",
                 SolidRecipe::Boolean { operation: BoolOp::Union, .. } => "Union",
                 SolidRecipe::Boolean { operation: BoolOp::Intersect, .. } => "Intersection",
                 SolidRecipe::Boolean { .. } | SolidRecipe::Fillet { .. } | SolidRecipe::Chamfer { .. } => "Solid",
@@ -1314,6 +1343,66 @@ mod tests {
         run(&mut d, "rect 30,0 40,10").unwrap();
         let rc = d.last_id().unwrap();
         assert!(run(&mut d, &format!("chamfer {rc} 2,1 40,10")).unwrap_err().to_string().contains("solid edges"));
+    }
+
+    #[test]
+    fn pipes() {
+        use std::f64::consts::PI;
+        let vol = |d: &Document| match &d.objects.last().unwrap().kind {
+            ObjectKind::Solid { recipe } => crate::kernel::build(recipe).unwrap().volume(),
+            _ => panic!("not a solid"),
+        };
+        let one = |cmds: &[&str]| {
+            let mut d = Document::new();
+            run_batch(&mut d, &cmds.iter().map(|c| c.to_string()).collect::<Vec<_>>()).map(|_| d)
+        };
+        // Straight, radius 1: a cylinder; tapering 1 -> 2: a frustum.
+        let d = one(&["polyline 0,0 10,0", "pipe $1 1"]).unwrap();
+        assert!((vol(&d) - PI * 10.0).abs() < 1e-3, "{}", vol(&d));
+        assert_eq!(d.objects.len(), 2, "the curve stays beside the pipe");
+        let d = one(&["polyline 0,0 10,0", "pipe $1 1 2"]).unwrap();
+        assert!((vol(&d) - PI * 10.0 / 3.0 * (1.0 + 2.0 + 4.0)).abs() < 1e-3, "{}", vol(&d));
+        // Round caps add a half ball at each end.
+        let d = one(&["polyline 0,0 10,0", "pipe $1 1 round"]).unwrap();
+        assert!((vol(&d) - (PI * 10.0 + 4.0 / 3.0 * PI)).abs() < 1e-2, "{}", vol(&d));
+        // Sharp corners get round elbows: an L of two 10 mm legs, a bit more
+        // than the two straight cylinders minus the overlap.
+        let d = one(&["polyline 0,0 10,0 10,10", "pipe $1 1"]).unwrap();
+        let v = vol(&d);
+        assert!(v > PI * 18.0 && v < PI * 21.0, "{v}");
+        // A closed rectangle: a ring with four elbows.
+        let d = one(&["rect 0,0 20,10", "pipe $1 1"]).unwrap();
+        let v = vol(&d);
+        assert!(v > PI * 50.0 && v < PI * 62.0, "{v}");
+        // A circle: a torus, 2π²Rr².
+        let d = one(&["circle 0,0 10", "pipe $1 1"]).unwrap();
+        assert!((vol(&d) - 2.0 * PI * PI * 10.0).abs() < 0.05, "{}", vol(&d));
+        // Tapering with round ends, both ways, along an arc and a pen curve:
+        // the tube is kept (not just the end domes).
+        for c in ["arc 0,0 5,4 10,0", "bezier 0,0 8,12 16,-6 24,4"] {
+            let flat = vol(&one(&[c, "pipe $1 1 2"]).unwrap());
+            for p in ["pipe $1 1 2 round", "pipe $1 2 1 round"] {
+                let v = vol(&one(&[c, p]).unwrap());
+                assert!(v > flat && v < flat + 4.0 / 3.0 * PI * 9.0, "{c} {p}: {v} vs {flat}");
+            }
+        }
+        // A straight taper's domes: the ends add between the two half balls.
+        let v = vol(&one(&["polyline 0,0 10,0", "pipe $1 1 2 round"]).unwrap()) - PI * 70.0 / 3.0;
+        assert!(v > 2.0 / 3.0 * PI * 1.0 && v < 2.0 / 3.0 * PI * 9.0 * 1.2, "{v}");
+        // Tapering around a sharp corner works too.
+        assert!(one(&["polyline 0,0 10,0 10,10", "pipe $1 1 2"]).is_ok());
+        assert!(one(&["polyline 0,0 10,0 10,10", "pipe $1 2 1 round"]).is_ok());
+        // Justin's crash: a zig-zag polyline at a constant radius. Drawing it
+        // (which hides smooth seams by projecting points onto faces) threw
+        // an OCC exception that aborted the app.
+        let d = one(&["polyline -14,-8 -8,-15 0,-10 17,-14 28,-9", "pipe $1 1"]).unwrap();
+        let ObjectKind::Solid { recipe } = &d.objects[1].kind else { panic!() };
+        assert!(crate::kernel::tessellate_recipe(recipe).is_ok());
+        // Refusals: closed curves take one radius; too big for the bend.
+        let err = one(&["circle 0,0 10", "pipe $1 1 2"]).unwrap_err();
+        assert!(format!("{err:#}").contains("one radius"), "{err:#}");
+        let err = one(&["circle 0,0 2", "pipe $1 3"]).unwrap_err();
+        assert!(format!("{err:#}").contains("tightest bend"), "{err:#}");
     }
 
     #[test]

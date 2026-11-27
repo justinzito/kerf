@@ -1,4 +1,5 @@
-//! 3D primitive tools: box, cylinder, sphere, cone, truncated cone, torus.
+//! 3D primitive tools: box, cylinder, sphere, cone, truncated cone, torus,
+//! ellipsoid, and pipes (picked along a curve rather than drawn on a plane).
 //! Each is drawn on the active view's plane in a few clicks; the height
 //! step reads the distance along the plane normal from the cursor ray.
 
@@ -19,6 +20,9 @@ pub enum Prim {
     TruncatedCone,
     Torus,
     Ellipsoid,
+    /// Along a curve; flat or round caps (Tab switches while using it).
+    Pipe,
+    PipeRound,
 }
 
 /// What the next click sets.
@@ -33,7 +37,16 @@ pub enum Stage {
 }
 
 impl Prim {
-    pub const ALL: [Prim; 7] = [Prim::Box, Prim::Cylinder, Prim::Sphere, Prim::Ellipsoid, Prim::Cone, Prim::TruncatedCone, Prim::Torus];
+    pub const ALL: [Prim; 9] =
+        [Prim::Box, Prim::Cylinder, Prim::Sphere, Prim::Ellipsoid, Prim::Cone, Prim::TruncatedCone, Prim::Torus, Prim::Pipe, Prim::PipeRound];
+
+    pub fn is_pipe(self) -> bool {
+        matches!(self, Prim::Pipe | Prim::PipeRound)
+    }
+
+    pub fn cap(self) -> kerf_core::doc::PipeCap {
+        if self == Prim::PipeRound { kerf_core::doc::PipeCap::Round } else { kerf_core::doc::PipeCap::Flat }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -44,6 +57,8 @@ impl Prim {
             Prim::TruncatedCone => "Truncated cone",
             Prim::Torus => "Torus",
             Prim::Ellipsoid => "Ellipsoid",
+            Prim::Pipe => "Pipe",
+            Prim::PipeRound => "Pipe, round ends",
         }
     }
 
@@ -56,6 +71,8 @@ impl Prim {
             Prim::TruncatedCone => Icon::PrimTruncatedCone,
             Prim::Torus => Icon::PrimTorus,
             Prim::Ellipsoid => Icon::PrimEllipsoid,
+            Prim::Pipe => Icon::PrimPipe,
+            Prim::PipeRound => Icon::PrimPipeRound,
         }
     }
 
@@ -73,6 +90,14 @@ impl Prim {
 
     pub fn prompt(self, d: &Draft) -> &'static str {
         let n = d.points.len();
+        if self.is_pipe() {
+            return match (d.profiles.first(), d.radii.len()) {
+                (None, _) => "Pick the curve to run the pipe along (or select it first)",
+                (Some(c), _) if c.is_closed() => "Radius: move away from the curve or type it, then click. Tab: flat/round ends",
+                (Some(_), 0) => "Start radius: move away from the start or type it, then click. Tab: flat/round ends",
+                (Some(_), _) => "End radius: move or type it, then click (Enter keeps the start radius). Tab: flat/round ends",
+            };
+        }
         match (self, self.stage(d)) {
             (Prim::Ellipsoid, Stage::Height) => "Move to set the third radius (out of the plane), or type it, then click",
             (Prim::Ellipsoid, _) => {
@@ -104,6 +129,18 @@ impl Prim {
         let p = &d.points;
         let h = d.height_locked.unwrap_or(d.height);
         let radius = |c: DVec3, q: DVec3| flat(q - c, n).length();
+        if self.is_pipe() {
+            // The live radius (`height`, set by the app from the cursor or what's typed).
+            let path = d.profiles.first()?.clone();
+            let live = d.height.abs();
+            let (r0, r1) = match d.radii.as_slice() {
+                [] => (live, None),
+                [a] => (*a, Some(live)),
+                [a, b, ..] => (*a, Some(*b)),
+            };
+            let r1 = r1.filter(|_| !path.is_closed());
+            return (r0 > 1e-9 && r1.is_none_or(|r| r > 1e-9)).then_some(SolidRecipe::Pipe { path, radius: r0, end_radius: r1, cap: self.cap() });
+        }
         match self {
             Prim::Box => {
                 let profile = rect(*p.first()?, *p.get(1)?, view)?;
@@ -147,6 +184,7 @@ impl Prim {
                 let cz = if p.len() >= 3 { h.abs() } else { b };
                 (b > 1e-9 && cz > 1e-9).then_some(SolidRecipe::Ellipsoid { center: c, axes: [u * a, v * b, n * cz] })
             }
+            Prim::Pipe | Prim::PipeRound => None,
             Prim::Torus => {
                 let major = radius(*p.first()?, *p.get(1)?);
                 let q = cursor.or_else(|| p.get(2).copied())?;
@@ -160,6 +198,20 @@ impl Prim {
     pub fn click(self, d: &mut Draft, p: DVec3, view: ViewKind) -> Step {
         d.plane.get_or_insert(view);
         let view = d.plane.unwrap();
+        if self.is_pipe() {
+            // Picking the curve is the app's job (it needs the scene); here a
+            // click sets the next radius.
+            let Some(path) = d.profiles.first() else { return Step::Continue };
+            let live = d.height.abs();
+            if live < 1e-9 {
+                return Step::Invalid("Radius can't be zero".into());
+            }
+            d.radii.push(live);
+            if path.is_closed() || d.radii.len() == 2 {
+                return Step::Done(Command::Pipe { id: d.targets[0], radius: d.radii[0], end_radius: d.radii.get(1).copied(), cap: self.cap() });
+            }
+            return Step::Continue;
+        }
         match self.stage(d) {
             Stage::Point => {
                 d.points.push(p);
@@ -262,6 +314,31 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
         SolidRecipe::Fillet { base, .. } | SolidRecipe::Chamfer { base, .. } => out.extend(wire(base)),
         // Primitives never produce a revolve; drawn as its profile for completeness.
         SolidRecipe::Revolve { profile, .. } => out.push(profile.sample(0.05)),
+        // The path and rings along it, tapering if the radius does.
+        SolidRecipe::Pipe { path, radius, end_radius, .. } => {
+            let pts = path.sample(0.02);
+            let r1 = end_radius.filter(|_| !path.is_closed()).unwrap_or(*radius);
+            let total: f64 = pts.windows(2).map(|w| w[0].distance(w[1])).sum::<f64>().max(1e-9);
+            let rings = 12usize;
+            let mut along = 0.0;
+            let mut next = 0usize;
+            for (k, w) in pts.windows(2).enumerate() {
+                let t = along / total;
+                if t * rings as f64 >= next as f64 || k == 0 {
+                    if let Some(n) = (w[1] - w[0]).try_normalize() {
+                        out.push(circle(w[0], n, radius + (r1 - radius) * t));
+                    }
+                    next += 1;
+                }
+                along += w[0].distance(w[1]);
+            }
+            if let [.., a, b] = pts.as_slice() {
+                if let Some(n) = (*b - *a).try_normalize() {
+                    out.push(circle(*b, n, r1));
+                }
+            }
+            out.push(pts);
+        }
         SolidRecipe::Torus { center, normal, major, minor } => {
             let n = normal.normalize();
             out.push(circle(*center, n, major + minor));
@@ -277,6 +354,9 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
 /// the base so far (rectangle or circle).
 pub fn preview(prim: Prim, d: &Draft, view: ViewKind, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> {
     let view = d.plane.unwrap_or(view);
+    if prim.is_pipe() {
+        return prim.recipe(d, view, cursor).map(|r| wire(&r)).unwrap_or_default();
+    }
     let n = view.plane_normal().abs();
     let p = &d.points;
     let stage = prim.stage(d);

@@ -293,9 +293,21 @@ impl Face {
         dvec3(center.X(), center.Y(), center.Z())
     }
 
+    /// Kerf: panics (instead of aborting the process) if `pos` doesn't
+    /// project onto the surface; `try_normal_at` returns None then.
     pub fn normal_at(&self, pos: DVec3) -> DVec3 {
+        self.try_normal_at(pos).expect("point doesn't project onto the face")
+    }
+
+    /// Kerf: the normal at the surface point nearest `pos`, or None if OCC's
+    /// projection finds none (it throws a C++ exception then, which would
+    /// abort the whole process).
+    pub fn try_normal_at(&self, pos: DVec3) -> Option<DVec3> {
         let surface = ffi::b_rep::BRep_Tool_Surface(&self.inner);
         let projector = ffi::geom_api::GeomAPI_ProjectPointOnSurf_new(&make_point(pos), &surface);
+        if projector.NbPoints() < 1 {
+            return None;
+        }
         let mut u: f64 = 0.0;
         let mut v: f64 = 0.0;
 
@@ -307,7 +319,7 @@ impl Face {
         let face = ffi::b_rep_g_prop::BRepGProp_Face_new(&self.inner);
         face.Normal(u, v, p.pin_mut(), normal.pin_mut());
 
-        dvec3(normal.X(), normal.Y(), normal.Z())
+        Some(dvec3(normal.X(), normal.Y(), normal.Z()))
     }
 
     /// Kerf: the face's surface type, e.g. "Geom_Plane", "Geom_CylindricalSurface".

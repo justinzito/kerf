@@ -555,11 +555,18 @@ impl Shape {
     /// `tools` in one pass, multi-threaded. None if OCC fails.
     #[must_use]
     pub fn try_boolean_many(&self, op: i32, tools: &[Shape]) -> Option<Self> {
+        self.try_boolean_many_with(op, tools, 0.0, false)
+    }
+
+    /// Kerf: the same with a fuzzy tolerance (near-coincident geometry counts
+    /// as touching) and optionally glue (shapes that only share faces).
+    #[must_use]
+    pub fn try_boolean_many_with(&self, op: i32, tools: &[Shape], fuzzy: f64, glue: bool) -> Option<Self> {
         let mut list = ffi::top_tools::new_list_of_shape();
         for t in tools {
             list.pin_mut().Append(&t.inner);
         }
-        let out = ffi::b_rep_algo_api::kerf_boolean_many(op, &self.inner, &list, true);
+        let out = ffi::b_rep_algo_api::kerf_boolean_many(op, &self.inner, &list, true, fuzzy, glue);
         (!out.is_null()).then(|| Self { inner: out })
     }
 

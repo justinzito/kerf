@@ -45,6 +45,8 @@ pub enum Icon {
     PrimTruncatedCone,
     PrimTorus,
     PrimEllipsoid,
+    PrimPipe,
+    PrimPipeRound,
     Polygon,
     Ellipse,
     Chevron,
@@ -181,6 +183,19 @@ fn prims(icon: Icon) -> &'static [Prim] {
             Path("M9.2 11.6a3 1.2 0 0 1 5.6 0", false),
         ],
         Icon::PrimEllipsoid => &[Path("M3 12a9 6 0 1 0 18 0a9 6 0 1 0 -18 0", false), Path("M3 12a9 2.2 0 0 0 18 0", false), Path("M12 6a3 6 0 0 0 0 12", false)],
+        // A bent tube: flat ends, or round ends.
+        Icon::PrimPipe => &[
+            Path("M4 20V11a7 7 0 0 1 7-7h9", false),
+            Path("M9 20V11a2 2 0 0 1 2-2h9", false),
+            Path("M4 20a2.5 1 0 0 0 5 0a2.5 1 0 0 0 -5 0", false),
+            Path("M20 4a1 2.5 0 0 1 0 5a1 2.5 0 0 1 0 -5", false),
+        ],
+        Icon::PrimPipeRound => &[
+            Path("M4 19V11a7 7 0 0 1 7-7h8", false),
+            Path("M9 19V11a2 2 0 0 1 2-2h8", false),
+            Path("M4 19a2.5 2.5 0 0 0 5 0", false),
+            Path("M19 4a2.5 2.5 0 0 1 0 5", false),
+        ],
         Icon::Polygon => &[Path("M7.5 4.2h9L21 12l-4.5 7.8h-9L3 12z", false)],
         Icon::Ellipse => &[Path("M3 12a9 5.5 0 1 0 18 0a9 5.5 0 1 0 -18 0", false)],
         Icon::Chevron => &[Path("M6 9l6 6 6-6", false)],

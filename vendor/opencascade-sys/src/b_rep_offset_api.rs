@@ -63,6 +63,13 @@ mod inner {
         );
         pub fn IsDone(self: &BRepOffsetAPI_MakeThickSolid) -> bool;
 
+        /// Kerf: a profile swept along a spine as a solid, scaled linearly
+        /// from `s0` to `s1`; corners 0 round, 1 mitred, 2 default. Null on failure.
+        pub fn kerf_pipe(spine: &TopoDS_Wire, profile: &TopoDS_Wire, s0: f64, s1: f64, corners: i32) -> UniquePtr<TopoDS_Shape>;
+
+        /// Kerf: a sweep blending from a start section to an end section. Null on failure.
+        pub fn kerf_pipe_sections(spine: &TopoDS_Wire, start: &TopoDS_Wire, end: &TopoDS_Wire, corners: i32) -> UniquePtr<TopoDS_Shape>;
+
         type BRepOffsetAPI_MakePipe;
         #[cxx_name = "construct_unique"]
         pub fn BRepOffsetAPI_MakePipe_new(

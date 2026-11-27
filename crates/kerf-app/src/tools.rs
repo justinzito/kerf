@@ -206,6 +206,8 @@ pub struct Draft {
     /// whether we're picking those now.
     pub cutters: Vec<ObjectId>,
     pub cutting: bool,
+    /// Pipe: the radii set so far (start, then end).
+    pub radii: Vec<f64>,
 }
 
 pub fn bool_icon(op: BoolOp) -> Icon {

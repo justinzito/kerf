@@ -96,6 +96,17 @@ pub enum SolidRecipe {
         center: DVec3,
         axes: [DVec3; 3],
     },
+    /// A round tube along a curve. Open paths can taper from `radius` at the
+    /// start to `end_radius` at the end and take flat or round caps; closed
+    /// paths make a ring with one radius.
+    Pipe {
+        path: Curve,
+        radius: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_radius: Option<f64>,
+        #[serde(default)]
+        cap: PipeCap,
+    },
     /// Round edges of a solid (baked, like booleans: the base stays inside).
     /// Edges are points on them; the rebuilt base's nearest edges are used,
     /// so they follow moves, rotations and mirrors.
@@ -115,6 +126,15 @@ pub enum SolidRecipe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         distance2: Option<f64>,
     },
+}
+
+/// How an open pipe's ends are closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeCap {
+    #[default]
+    Flat,
+    Round,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -180,6 +200,9 @@ impl SolidRecipe {
                 edges: edges.iter().map(|p| *p + d).collect(),
                 radius: *radius,
             },
+            SolidRecipe::Pipe { path, radius, end_radius, cap } => {
+                SolidRecipe::Pipe { path: path.translated(d), radius: *radius, end_radius: *end_radius, cap: *cap }
+            }
             SolidRecipe::Chamfer { base, edges, distance, distance2 } => SolidRecipe::Chamfer {
                 base: Box::new(base.translated(d)),
                 edges: edges.iter().map(|p| *p + d).collect(),
