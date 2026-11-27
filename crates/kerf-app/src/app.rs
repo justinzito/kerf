@@ -235,6 +235,12 @@ pub struct KerfApp {
     corner_tag_pos: Option<(usize, Pos2)>,
     /// The pointer is on the tag's grip: keep the hovered corner meanwhile.
     corner_tag_held: bool,
+    /// `corner_tag_held` from the last frame (the cursor is on the tag's
+    /// grip): sizes that follow the cursor hold still meanwhile.
+    tag_held_before: bool,
+    /// Pipe tool: where its radius tag sits (pane, top-left on screen). Set
+    /// where the curve was picked; moves only by its grip.
+    pipe_tag_at: Option<(usize, Pos2)>,
 
     // Annotations (markup for Claude) and the live state they feed.
     annotations: Vec<Annotation>,
@@ -347,6 +353,8 @@ impl KerfApp {
             corner_pinned: None,
             corner_tag_pos: None,
             corner_tag_held: false,
+            tag_held_before: false,
+            pipe_tag_at: None,
             annotations: Vec::new(),
             annot_next: 1,
             annot_shape: Shape::Free,
@@ -647,6 +655,7 @@ impl KerfApp {
         if !matches!(tool, Tool::Fillet | Tool::Chamfer) {
             self.corner_tag_pos = None;
         }
+        self.pipe_tag_at = None;
         if matches!(tool, Tool::Fillet | Tool::Chamfer) {
             self.selection.clear();
         }
@@ -1690,6 +1699,7 @@ impl KerfApp {
         }
 
         let mut any_hover = false;
+        self.tag_held_before = self.corner_tag_held;
         self.corner_tag_held = false;
         self.pane_rects = [None; 4];
         self.ppp = ui.ctx().pixels_per_point();
@@ -1887,6 +1897,8 @@ impl KerfApp {
                         let typed = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 1e-9);
                         if let Some(v) = typed {
                             self.draft.height = v;
+                        } else if self.tag_held_before {
+                            // On the tag's grip: keep the radius.
                         } else if let Some(a) = anchor {
                             let q = cursor_point.or_else(|| cam.plane_point_at(px, size, a));
                             if let Some(q) = q {
@@ -2445,25 +2457,9 @@ impl KerfApp {
                             (_, false) => format!("{}▏  (× {f:.3})", self.typed),
                         };
                         tag(&painter, s, &text);
-                    } else if let (Tool::Primitive(pr), false) = (self.tool, self.draft.targets.is_empty()) {
-                        let ends = if pr.is_pipe() && !self.draft.profiles.first().is_some_and(|c| c.is_closed()) {
-                            if pr == Prim::PipeRound { "   round ends ⇥" } else { "   flat ends ⇥" }
-                        } else {
-                            ""
-                        };
-                        let which = match self.draft.radii.len() {
-                            0 if self.draft.profiles.first().is_some_and(|c| !c.is_closed()) => "start r",
-                            0 => "r",
-                            _ => "end r",
-                        };
-                        let value = if self.typed.is_empty() { format!("{:.2}", self.draft.height) } else { format!("{}▏", self.typed) };
-                        match self.pipe_bad() {
-                            Some((_, max)) => {
-                                let max = max.map(|m| format!("  ≤{}", trim_num((m * 100.0).floor() / 100.0))).unwrap_or_else(|| "  too big".into());
-                                tag_colored(&painter, s, &format!("{which} {value}{max}{ends}"), Color32::from_rgb(0xFF, 0x8A, 0x8A));
-                            }
-                            None => tag(&painter, s, &format!("{which} {value}{ends}")),
-                        }
+                    } else if let (Tool::Primitive(_), false) = (self.tool, self.draft.targets.is_empty()) {
+                        // Pipe: its tag stays where it was placed (drawn below).
+                        self.pipe_tag_at.get_or_insert((i, s + vec2(14.0, -34.0)));
                     } else if !self.typed.is_empty() {
                         tag(&painter, s, &format!("{}▏  click to place", self.typed));
                     } else if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
@@ -2616,6 +2612,35 @@ impl KerfApp {
             for (at, text) in labels {
                 if let Some(s) = to_screen(at) {
                     measure_label(&painter, s, &text, &mut placed);
+                }
+            }
+        }
+        // Pipe: the radius on a tag placed where the curve was picked (or the
+        // cursor first was), which stays put; its grip drags it aside.
+        if let (Tool::Primitive(pr), false, Some((pane, at))) = (self.tool, self.draft.targets.is_empty(), self.pipe_tag_at) {
+            if pane == i {
+                let ends = if pr.is_pipe() && !self.draft.profiles.first().is_some_and(|c| c.is_closed()) {
+                    if pr == Prim::PipeRound { "   round ends ⇥" } else { "   flat ends ⇥" }
+                } else {
+                    ""
+                };
+                let which = match self.draft.radii.len() {
+                    0 if self.draft.profiles.first().is_some_and(|c| !c.is_closed()) => "start r",
+                    0 => "r",
+                    _ => "end r",
+                };
+                let value = if self.typed.is_empty() { format!("{:.2}", self.draft.height) } else { format!("{}▏", self.typed) };
+                let (text, color) = match self.pipe_bad() {
+                    Some((_, max)) => {
+                        let max = max.map(|m| format!("  ≤{}", trim_num((m * 100.0).floor() / 100.0))).unwrap_or_else(|| "  too big".into());
+                        (format!("{which} {value}{max}{ends}"), Color32::from_rgb(0xFF, 0x8A, 0x8A))
+                    }
+                    None => (format!("{which} {value}{ends}"), Color32::WHITE),
+                };
+                self.corner_tag_pos = Some((i, at));
+                self.size_tag(ui, &painter, i, at, text, color);
+                if let Some((_, moved)) = self.corner_tag_pos {
+                    self.pipe_tag_at = Some((i, moved));
                 }
             }
         }
