@@ -41,10 +41,12 @@ pub enum Tool {
     Fillet,
     /// Cut a curve's corner back.
     Chamfer,
+    /// Copies of the selection spun around a center (polar array).
+    Array,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 19] = [
+    pub const ALL: [Tool; 20] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -64,6 +66,7 @@ impl Tool {
         Tool::Polygon,
         Tool::Ellipse,
         Tool::Measure,
+        Tool::Array,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -88,6 +91,7 @@ impl Tool {
             Tool::Boolean(op) => op.name(),
             Tool::Fillet => "Fillet",
             Tool::Scale => "Scale",
+            Tool::Array => "Polar array",
             Tool::Polygon => "Polygon",
             Tool::Ellipse => "Ellipse",
             Tool::Measure => "Measure",
@@ -110,6 +114,7 @@ impl Tool {
             Tool::Revolve => Icon::Revolve,
             Tool::Mirror => Icon::Mirror,
             Tool::Scale => Icon::Scale,
+            Tool::Array => Icon::PolarArray,
             Tool::Polygon => Icon::Polygon,
             Tool::Ellipse => Icon::Ellipse,
             Tool::Measure => Icon::Measure,
@@ -136,7 +141,7 @@ impl Tool {
             Tool::Boolean(_) => 'U',
             Tool::Scale => 'S',
             Tool::Measure => 'D',
-            Tool::Fillet | Tool::Chamfer | Tool::Polygon | Tool::Ellipse => return None,
+            Tool::Fillet | Tool::Chamfer | Tool::Polygon | Tool::Ellipse | Tool::Array => return None,
         })
     }
 }
@@ -208,6 +213,8 @@ pub struct Draft {
     pub cutting: bool,
     /// Pipe: the radii set so far (start, then end).
     pub radii: Vec<f64>,
+    /// Polar array: how many copies (and `angle`: the turn they span).
+    pub count: usize,
 }
 
 pub fn bool_icon(op: BoolOp) -> Icon {
@@ -291,6 +298,10 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             (_, true) => "Pick the second point (Shift: vertical, horizontal or 45°). Tab: keep the original",
         },
         Tool::Measure => "Distance: click two points. Tab switches to angle (three points) and edge (hover, click). Backspace removes the last, Esc clears",
+        Tool::Array => match n {
+            0 => "Pick the center to spin copies around (the axis points out of this view)",
+            _ => "Type the count (↑↓ steps it, Shift by 10). Tab or click the angle on the tag to type it. Enter or click to place",
+        },
         Tool::Scale => match n {
             0 => "Pick the base point (what stays put)",
             1 => "Type a factor (1.5 = 150%) and click or Enter, or pick a reference point",
@@ -374,6 +385,14 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // ids are filled in from the selection by the app.
             _ => Step::Done(Command::Mirror { ids: vec![], a: d.points[0], b: p, normal: view.plane_normal(), keep: !d.mirror_delete }),
         };
+    }
+    if tool == Tool::Array {
+        d.plane.get_or_insert(view);
+        if d.points.is_empty() {
+            d.points.push(p);
+            return Step::Continue;
+        }
+        return array_step(d);
     }
     if tool == Tool::Scale {
         d.plane.get_or_insert(view);
@@ -477,7 +496,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure | Tool::Array => {}
     }
     Step::Continue
 }
@@ -534,8 +553,19 @@ pub fn pen_release(d: &mut Draft) -> Step {
 }
 
 /// Enter / right-click: finish what can be finished.
+/// The polar array the draft describes (ids are filled in by the app).
+pub fn array_step(d: &Draft) -> Step {
+    let Some(&center) = d.points.first() else { return Step::Continue };
+    if d.count < 2 {
+        return Step::Invalid("Type how many copies (2 or more)".into());
+    }
+    let axis = d.plane.unwrap_or(ViewKind::Top).plane_normal().abs();
+    Step::Done(Command::Array { ids: vec![], center, axis, count: d.count, angle: d.angle })
+}
+
 pub fn finish(tool: Tool, d: &Draft) -> Step {
     match tool {
+        Tool::Array if !d.points.is_empty() => array_step(d),
         Tool::Polyline if d.points.len() >= 2 => {
             Step::Done(Command::AddCurve(Curve::Polyline { points: d.points.clone(), closed: false }))
         }
@@ -1428,9 +1458,10 @@ mod window_select_tests {
         let px = |x: f64, y: f64| cam.project(DVec3::new(x, y, 0.0), size).unwrap();
         // Box around the solid and the circle, cutting through the line.
         let hits = objects_inside(&cam, size, px(-1.0, 11.0), px(34.0, -1.0), &d, &mut cache);
-        assert_eq!(hits, vec![2, 3], "solid and circle fully inside; the line pokes out");
+        // (1 is the rectangle the box was extruded from: extrude keeps it.)
+        assert_eq!(hits, vec![1, 2, 3], "profile, solid and circle fully inside; the line pokes out");
         // Dragged the other way round: same result.
-        assert_eq!(objects_inside(&cam, size, px(34.0, -1.0), px(-1.0, 11.0), &d, &mut cache), vec![2, 3]);
+        assert_eq!(objects_inside(&cam, size, px(34.0, -1.0), px(-1.0, 11.0), &d, &mut cache), vec![1, 2, 3]);
         // Box clipping the solid selects nothing.
         assert!(objects_inside(&cam, size, px(-1.0, 11.0), px(5.0, -1.0), &d, &mut cache).is_empty());
     }

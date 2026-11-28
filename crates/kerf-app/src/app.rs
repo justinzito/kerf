@@ -139,6 +139,12 @@ pub struct KerfApp {
     /// Pipe tool: the live pipe's recipe (as JSON), and whether it builds
     /// (else why not, and the largest radius that does, if found).
     pipe_check: Option<(String, Option<(String, Option<f64>)>)>,
+    /// Polar array: the last count and spread used (the next starts there).
+    array_count: usize,
+    array_angle: f64,
+    /// Polar array: typing goes to the angle (else the count). Tab or a click
+    /// on the tag's field switches.
+    array_field_angle: bool,
     /// The largest radius that fits, per curve/stage/ends (found once).
     pipe_max: Option<(String, Option<f64>)>,
     selection: BTreeSet<ObjectId>,
@@ -238,9 +244,15 @@ pub struct KerfApp {
     /// `corner_tag_held` from the last frame (the cursor is on the tag's
     /// grip): sizes that follow the cursor hold still meanwhile.
     tag_held_before: bool,
-    /// Pipe tool: where its radius tag sits (pane, top-left on screen). Set
-    /// where the curve was picked; moves only by its grip.
-    pipe_tag_at: Option<(usize, Pos2)>,
+    /// The floating readout tag (distance, radius, angle, copies...): where it
+    /// sits (pane, top-left on screen). Placed where it first appears, moved
+    /// only by its grip, reset when the tool changes.
+    float_tag_at: Option<(usize, Pos2)>,
+    /// What it says this frame and last frame (kept on screen while the
+    /// cursor is on its grip, where the view doesn't see the cursor).
+    float_text: Option<(usize, String, Color32)>,
+    float_text_before: Option<(usize, String, Color32)>,
+    float_tool: Option<Tool>,
 
     // Annotations (markup for Claude) and the live state they feed.
     annotations: Vec<Annotation>,
@@ -298,6 +310,9 @@ impl KerfApp {
             edge_preview_bad: false,
             pipe_check: None,
             pipe_max: None,
+            array_count: 6,
+            array_angle: std::f64::consts::TAU,
+            array_field_angle: false,
             selection: BTreeSet::new(),
             hover: None,
             scene_key: None,
@@ -354,7 +369,10 @@ impl KerfApp {
             corner_tag_pos: None,
             corner_tag_held: false,
             tag_held_before: false,
-            pipe_tag_at: None,
+            float_tag_at: None,
+            float_text: None,
+            float_text_before: None,
+            float_tool: None,
             annotations: Vec::new(),
             annot_next: 1,
             annot_shape: Shape::Free,
@@ -655,7 +673,7 @@ impl KerfApp {
         if !matches!(tool, Tool::Fillet | Tool::Chamfer) {
             self.corner_tag_pos = None;
         }
-        self.pipe_tag_at = None;
+        self.float_tag_at = None;
         if matches!(tool, Tool::Fillet | Tool::Chamfer) {
             self.selection.clear();
         }
@@ -685,6 +703,11 @@ impl KerfApp {
             self.say("Select what to scale first, then pick Scale", true);
             return;
         }
+        if tool == Tool::Array && self.selection.is_empty() {
+            self.say("Select what to array first, then pick Polar array", true);
+            return;
+        }
+        self.array_field_angle = false;
         if tool == Tool::Rotate && self.selection.is_empty() {
             self.say("Select what to rotate first, then pick Rotate", true);
             return;
@@ -746,6 +769,68 @@ impl KerfApp {
         self.typed.clear();
         let step = prim.click(&mut self.draft, DVec3::ZERO, view);
         self.handle_step(step);
+    }
+
+    /// Polar array: what's typed (`8`, or `8,90` for count,angle) sets the
+    /// live count and spread; nothing typed means the last ones used.
+    fn sync_array_draft(&mut self) {
+        if self.tool != Tool::Array {
+            return;
+        }
+        let t = self.typed.trim();
+        let (mut count, mut angle) = (self.array_count, self.array_angle);
+        if let Some((c, a)) = t.split_once(',') {
+            // `8,90`: both at once.
+            count = c.trim().parse().unwrap_or(0);
+            angle = kerf_core::xform::parse_angle(a).ok().filter(|v| v.abs() > 1e-9).unwrap_or(std::f64::consts::TAU);
+        } else if !t.is_empty() && self.array_field_angle {
+            if let Some(a) = kerf_core::xform::parse_angle(t).ok().filter(|v| v.abs() > 1e-9) {
+                angle = a;
+            }
+        } else if !t.is_empty() {
+            count = t.parse().unwrap_or(0);
+        }
+        self.draft.count = count;
+        self.draft.angle = angle;
+    }
+
+    /// Polar array: keep what's typed as the working value (before switching
+    /// fields or stepping the count).
+    fn commit_array_typed(&mut self) {
+        self.sync_array_draft();
+        if self.draft.count >= 2 {
+            self.array_count = self.draft.count;
+        }
+        self.array_angle = self.draft.angle;
+        self.typed.clear();
+    }
+
+    fn step_array_count(&mut self, by: i64) {
+        self.commit_array_typed();
+        self.array_count = (self.array_count as i64 + by).clamp(2, 10_000) as usize;
+        self.sync_array_draft();
+    }
+
+    fn set_array_field(&mut self, angle: bool) {
+        self.commit_array_typed();
+        self.array_field_angle = angle;
+        self.sync_array_draft();
+    }
+
+    /// The array tag's text and where its two fields (count, angle) sit in it
+    /// (byte ranges).
+    fn array_tag_text(&self) -> (String, std::ops::Range<usize>, std::ops::Range<usize>) {
+        let typing = !self.typed.is_empty() && !self.typed.contains(',');
+        let count = if typing && !self.array_field_angle { format!("{}▏", self.typed) } else { self.draft.count.to_string() };
+        let angle = if typing && self.array_field_angle { format!("{}▏°", self.typed) } else { format!("{}°", trim_num(self.draft.angle.to_degrees())) };
+        let mut t = count.clone();
+        let c = 0..t.len();
+        t.push_str(" copies · ");
+        let a0 = t.len();
+        t.push_str(&angle);
+        let a = a0..t.len();
+        t.push_str("   ↑↓ count · ⇥ angle");
+        (t, c, a)
     }
 
     /// The live pipe, if the tool has one.
@@ -832,6 +917,7 @@ impl KerfApp {
             Tool::Primitive(_) => !self.draft.points.is_empty(),
             Tool::Rotate | Tool::Revolve => self.draft.points.len() == 2,
             Tool::Scale => !self.draft.points.is_empty(),
+            Tool::Array => !self.draft.points.is_empty(),
             Tool::Polygon | Tool::Ellipse => !self.draft.points.is_empty(),
             Tool::Fillet | Tool::Chamfer => true,
             _ => false,
@@ -860,6 +946,11 @@ impl KerfApp {
             Step::Done(Command::Rotate { ids, center, axis, angle }) if ids.is_empty() => {
                 Step::Done(Command::Rotate { ids: self.selection.iter().copied().collect(), center, axis, angle })
             }
+            Step::Done(Command::Array { ids, center, axis, count, angle }) if ids.is_empty() => {
+                self.array_count = count;
+                self.array_angle = angle;
+                Step::Done(Command::Array { ids: self.selection.iter().copied().collect(), center, axis, count, angle })
+            }
             Step::Done(Command::Mirror { ids, a, b, normal, keep }) if ids.is_empty() => {
                 Step::Done(Command::Mirror { ids: self.selection.iter().copied().collect(), a, b, normal, keep })
             }
@@ -876,7 +967,13 @@ impl KerfApp {
                 // the tool so you can try again.
                 let one_shot =
                     matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Polygon | Tool::Ellipse | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale);
-                if let (true, Some(outcome)) = (one_shot, outcome) {
+                if let (Tool::Array, Some(outcome)) = (self.tool, &outcome) {
+                    // The originals stay selected, with any curve copies added.
+                    if let Outcome::Changed { created, .. } = outcome {
+                        self.selection.extend(created.iter().copied());
+                    }
+                    self.tool = Tool::Select;
+                } else if let (true, Some(outcome)) = (one_shot, outcome) {
                     match outcome {
                         Outcome::Created(id) => self.selection = [id].into(),
                         Outcome::Changed { created, .. } => self.selection = created.into_iter().collect(),
@@ -970,9 +1067,12 @@ impl KerfApp {
     }
 
     fn explode_selection(&mut self) {
-        let ids = self.selected_curves();
+        let mut ids = self.selected_curves();
+        ids.extend(self.selection.iter().copied().filter(|id| {
+            matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Solid { recipe: kerf_core::SolidRecipe::Array { .. } }))
+        }));
         if ids.is_empty() {
-            return self.say("Select curves to explode", true);
+            return self.say("Select curves or an array to explode", true);
         }
         if let Some(Outcome::Changed { created, .. }) = self.run(Command::Explode(ids)) {
             self.selection = created.into_iter().collect();
@@ -994,7 +1094,7 @@ impl KerfApp {
         let has_typed = !self.typed.is_empty();
         let takes_typing = self.takes_typing();
         // Rotate/Revolve angles can be words: pi/2, 1.5rad, 90deg.
-        let angle_input = matches!(self.tool, Tool::Rotate | Tool::Revolve) && takes_typing;
+        let angle_input = (matches!(self.tool, Tool::Rotate | Tool::Revolve) || (self.tool == Tool::Array && self.array_field_angle)) && takes_typing;
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
         let mut actions: Vec<Box<dyn FnOnce(&mut Self)>> = Vec::new();
@@ -1072,6 +1172,11 @@ impl KerfApp {
                         if matches!(s.tool, Tool::Primitive(p) if p.is_pipe()) {
                             let view = s.draft.plane.unwrap_or(s.cameras[s.active].kind);
                             s.pipe_click(view);
+                        } else if s.tool == Tool::Array && !s.draft.points.is_empty() {
+                            s.sync_array_draft();
+                            s.typed.clear();
+                            let step = tools::array_step(&s.draft);
+                            s.handle_step(step);
                         } else if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
                             if s.edge_pick.is_some() { s.apply_edges() } else { s.apply_corner() }
                         } else if s.tool == Tool::Scale && !s.draft.points.is_empty() {
@@ -1181,6 +1286,22 @@ impl KerfApp {
                     }));
                 }
             }
+            if self.tool == Tool::Array && !self.draft.points.is_empty() {
+                // Shift first: a plain arrow match would also take Shift+arrow.
+                for (mods, key, by) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, 10),
+                    (Modifiers::SHIFT, Key::ArrowDown, -10),
+                    (Modifiers::NONE, Key::ArrowUp, 1),
+                    (Modifiers::NONE, Key::ArrowDown, -1),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_array_count(by)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Tab) {
+                    actions.push(Box::new(|s| s.set_array_field(!s.array_field_angle)));
+                }
+            }
             if self.tool == Tool::Polygon {
                 if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
                     actions.push(Box::new(|s| s.poly_sides = (s.poly_sides + 1).min(64)));
@@ -1202,6 +1323,14 @@ impl KerfApp {
             // Uneven chamfer on solid edges: Tab swaps which face gets which distance.
             if self.tool == Tool::Chamfer && self.edge_pick.is_some() && i.consume_key(Modifiers::NONE, Key::Tab) {
                 actions.push(Box::new(|s| s.swap_chamfer()));
+            }
+            // Polar array with nothing typed: Enter repeats the last count.
+            if self.tool == Tool::Array && !has_typed && !self.draft.points.is_empty() && i.consume_key(Modifiers::NONE, Key::Enter) {
+                actions.push(Box::new(|s| {
+                    s.sync_array_draft();
+                    let step = tools::array_step(&s.draft);
+                    s.handle_step(step);
+                }));
             }
             let piping = matches!(self.tool, Tool::Primitive(p) if p.is_pipe());
             if piping && i.consume_key(Modifiers::NONE, Key::Tab) {
@@ -1536,6 +1665,7 @@ impl KerfApp {
             tool_btn(self, ui, Tool::Rotate);
             tool_btn(self, ui, Tool::Mirror);
             tool_btn(self, ui, Tool::Scale);
+            tool_btn(self, ui, Tool::Array);
             widgets::hdivider(ui);
             tool_btn(self, ui, Tool::Extrude);
             tool_btn(self, ui, Tool::Revolve);
@@ -1669,6 +1799,7 @@ impl KerfApp {
             _ => false,
         };
         self.check_pipe();
+        self.sync_array_draft();
         let preview = self.preview();
         let preview_key = {
             use std::hash::{Hash, Hasher};
@@ -1701,6 +1832,11 @@ impl KerfApp {
         let mut any_hover = false;
         self.tag_held_before = self.corner_tag_held;
         self.corner_tag_held = false;
+        self.float_text_before = self.float_text.take();
+        if self.float_tool != Some(self.tool) {
+            self.float_tool = Some(self.tool);
+            self.float_tag_at = None;
+        }
         self.pane_rects = [None; 4];
         self.ppp = ui.ctx().pixels_per_point();
         for (i, r) in &rects {
@@ -2225,6 +2361,39 @@ impl KerfApp {
         let silhouette = self.sil_cache[i].1.clone();
         let mut overlay: Vec<Segment> = Vec::new();
         let cursor_here = self.cursor.filter(|c| c.0 == i).map(|c| c.1);
+        // Polar array: ghosts of the copies (the original is the first).
+        if let (Tool::Array, Some(&center)) = (self.tool, self.draft.points.first()) {
+            let n = self.draft.count;
+            if n >= 2 {
+                let axis = self.draft.plane.unwrap_or(cam.kind).plane_normal().abs();
+                let a = self.draft.angle;
+                let full = (a.abs() - std::f64::consts::TAU).abs() < 1e-9;
+                let step = if full { a / n as f64 } else { a / (n - 1) as f64 };
+                // Cap the ghost line count so huge arrays stay responsive.
+                let mut budget = 200_000usize;
+                for id in self.selection.clone() {
+                    let Some(obj) = self.doc.get(id).cloned() else { continue };
+                    let lines: Vec<Vec<DVec3>> = match &obj.kind {
+                        ObjectKind::Curve { curve } => vec![curve.sample(0.02)],
+                        ObjectKind::Solid { .. } => match self.cache.get(&obj) {
+                            Some(Ok(t)) => t.edges.iter().map(|e| e.iter().map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)).collect()).collect(),
+                            _ => vec![],
+                        },
+                    };
+                    for k in 1..n {
+                        let x = kerf_core::xform::Xform::rotation(center, axis, step * k as f64);
+                        for l in &lines {
+                            if budget < l.len() {
+                                break;
+                            }
+                            budget -= l.len();
+                            let pts: Vec<[f32; 3]> = l.iter().map(|p| x.point(*p)).map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
+                            render::polyline(&mut overlay, &pts, theme::PREVIEW, 0.75);
+                        }
+                    }
+                }
+            }
+        }
         // Claude's proposed change (`kerf try --show`), as a violet ghost, at
         // the selection stroke weights (scene.rs: curves 1.5, edges 1.25, isos 0.5).
         if let Some((_, gdoc, ids)) = &self.ghost {
@@ -2456,20 +2625,23 @@ impl KerfApp {
                             (_, true) => format!("× {f:.3}"),
                             (_, false) => format!("{}▏  (× {f:.3})", self.typed),
                         };
-                        tag(&painter, s, &text);
+                        self.float_tag(i, s, text);
                     } else if let (Tool::Primitive(_), false) = (self.tool, self.draft.targets.is_empty()) {
                         // Pipe: its tag stays where it was placed (drawn below).
-                        self.pipe_tag_at.get_or_insert((i, s + vec2(14.0, -34.0)));
+                        self.float_tag_at.get_or_insert((i, s + vec2(14.0, -34.0)));
                     } else if !self.typed.is_empty() {
-                        tag(&painter, s, &format!("{}▏  click to place", self.typed));
+                        self.float_tag(i, s, format!("{}▏  click to place", self.typed));
                     } else if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
-                        tag(&painter, s, &format!("{:.0}°", self.draft.angle.to_degrees()));
+                        self.float_tag(i, s, format!("{:.0}°", self.draft.angle.to_degrees()));
+                    } else if self.tool == Tool::Array && !self.draft.points.is_empty() {
+                        let text = self.array_tag_text().0;
+                        self.float_tag(i, s, text);
                     } else if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
-                        tag(&painter, s, &format!("{:.1}°", self.draft.angle.to_degrees()));
+                        self.float_tag(i, s, format!("{:.1}°", self.draft.angle.to_degrees()));
                     } else if self.tool == Tool::Mirror && self.draft.points.len() == 1 {
-                        tag(&painter, s, if self.draft.mirror_delete { "delete original  ⇥" } else { "keep original  ⇥" });
+                        self.float_tag(i, s, if self.draft.mirror_delete { "delete original  ⇥" } else { "keep original  ⇥" }.to_string());
                     } else if height_step {
-                        tag(&painter, s, &format!("h {:.2}", self.draft.height));
+                        self.float_tag(i, s, format!("h {:.2}", self.draft.height));
                     } else if let Some(last) = self.draft.last_point().as_ref() {
                         let text = match self.tool {
                             // Rectangles and a box's base read as width × height.
@@ -2509,14 +2681,20 @@ impl KerfApp {
                             Tool::Ellipse => format!("r {:.2}", last.distance(p)),
                             _ => format!("{:.2}", last.distance(p)),
                         };
-                        tag(&painter, s, &text);
+                        self.float_tag(i, s, text);
                     }
                 }
             }
         }
         if let Some(e) = &self.draft.extrude {
-            if let Some(s) = to_screen(e.origin + e.normal * e.distance) {
-                tag(&painter, s, &format!("{:.2}", e.distance));
+            // In the view with the cursor (or wherever the tag already is).
+            let here = match self.float_tag_at {
+                Some((p, _)) => p == i,
+                None => self.cursor.is_some_and(|c| c.0 == i),
+            };
+            if let (true, Some(s)) = (here, to_screen(e.origin + e.normal * e.distance)) {
+                let text = format!("{:.2}", e.distance);
+                self.float_tag(i, s, text);
             }
         }
 
@@ -2617,7 +2795,7 @@ impl KerfApp {
         }
         // Pipe: the radius on a tag placed where the curve was picked (or the
         // cursor first was), which stays put; its grip drags it aside.
-        if let (Tool::Primitive(pr), false, Some((pane, at))) = (self.tool, self.draft.targets.is_empty(), self.pipe_tag_at) {
+        if let (Tool::Primitive(pr), false, Some((pane, _))) = (self.tool, self.draft.targets.is_empty(), self.float_tag_at) {
             if pane == i {
                 let ends = if pr.is_pipe() && !self.draft.profiles.first().is_some_and(|c| c.is_closed()) {
                     if pr == Prim::PipeRound { "   round ends ⇥" } else { "   flat ends ⇥" }
@@ -2637,10 +2815,44 @@ impl KerfApp {
                     }
                     None => (format!("{which} {value}{ends}"), Color32::WHITE),
                 };
-                self.corner_tag_pos = Some((i, at));
-                self.size_tag(ui, &painter, i, at, text, color);
-                if let Some((_, moved)) = self.corner_tag_pos {
-                    self.pipe_tag_at = Some((i, moved));
+                self.float_text = Some((i, text, color));
+            }
+        }
+        // The floating readout, on a tag with a grip: shown while there's
+        // something to say (and while the cursor is on its grip, where the
+        // view stops seeing the cursor).
+        let text = self.float_text.clone().filter(|t| t.0 == i).or_else(|| self.float_text_before.clone().filter(|t| t.0 == i && self.tag_held_before));
+        if let (Some((_, text, color)), Some((p, at))) = (text, self.float_tag_at) {
+            if p == i {
+                let (_, moved) = self.grip_tag(ui, &painter, i, at, text.clone(), color);
+                self.float_tag_at = Some((i, moved));
+                // Polar array: its count and angle are fields on the tag;
+                // click one to type into it (the active one is underlined).
+                if self.tool == Tool::Array && !self.draft.points.is_empty() {
+                    let (full, c, a) = self.array_tag_text();
+                    if full == text {
+                        let font = FontId::monospace(12.0);
+                        let origin = moved + vec2(20.0, 4.0);
+                        let width = |upto: usize| painter.layout_no_wrap(full[..upto].to_string(), font.clone(), color).size().x;
+                        let h = painter.layout_no_wrap(full.clone(), font.clone(), color).size().y;
+                        for (range, is_angle) in [(c, false), (a, true)] {
+                            let rect = Rect::from_min_max(origin + vec2(width(range.start) - 2.0, -2.0), origin + vec2(width(range.end) + 2.0, h + 2.0));
+                            let resp = ui.interact(rect, ui.scope_id().with(("array-field", i, is_angle)), Sense::click()).on_hover_cursor(egui::CursorIcon::Text);
+                            if resp.hovered() {
+                                painter.rect_stroke(rect, 3, Stroke::new(1.0, Color32::from_white_alpha(90)), StrokeKind::Middle);
+                                self.corner_tag_held = true;
+                            }
+                            if is_angle == self.array_field_angle {
+                                painter.line_segment([rect.left_bottom() + vec2(2.0, -1.0), rect.right_bottom() + vec2(-2.0, -1.0)], Stroke::new(1.0, Color32::WHITE));
+                            }
+                            if resp.clicked() {
+                                self.set_array_field(is_angle);
+                            }
+                        }
+                    }
+                }
+                if self.float_text.is_none() {
+                    self.float_text = Some((i, text, color));
                 }
             }
         }
@@ -2810,7 +3022,7 @@ impl KerfApp {
     fn flyout_button(&mut self, ui: &mut egui::Ui, group: Group) {
         if group == Group::Ops {
             let (icon, tip) = if self.ops_explode {
-                (Icon::Explode, "Explode selected curves  X\nHold or right-click for Join")
+                (Icon::Explode, "Explode selected curves or arrays  X\nHold or right-click for Join")
             } else {
                 (Icon::Join, "Join selected curves  J\nHold or right-click for Explode")
             };
@@ -3204,12 +3416,33 @@ impl KerfApp {
     /// drag it out of the way (it returns after each apply). True while
     /// it's being dragged.
     fn size_tag(&mut self, ui: &egui::Ui, painter: &egui::Painter, pane: usize, at: Pos2, text: String, color: Color32) -> bool {
-        let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), color);
         // Once dragged it stays put on screen (in that view) until the tool changes.
         let min = match self.corner_tag_pos {
             Some((p, pos)) if p == pane => pos,
             _ => at + vec2(14.0, -34.0),
         };
+        let (dragged, moved) = self.grip_tag(ui, painter, pane, min, text, color);
+        if dragged {
+            self.corner_tag_pos = Some((pane, moved));
+        }
+        dragged
+    }
+
+    /// The floating readout of the current tool: `at` is where it would
+    /// first appear (beside the cursor or the thing being sized).
+    fn float_tag(&mut self, pane: usize, at: Pos2, text: String) {
+        let at = at + vec2(14.0, -34.0);
+        match self.float_tag_at {
+            Some((p, _)) if p == pane => {}
+            _ => self.float_tag_at = Some((pane, at)),
+        }
+        self.float_text = Some((pane, text, Color32::WHITE));
+    }
+
+    /// A dark tag with a grip at `min` (top-left). Returns whether its grip
+    /// is being dragged and where the tag is now.
+    fn grip_tag(&mut self, ui: &egui::Ui, painter: &egui::Painter, pane: usize, min: Pos2, text: String, color: Color32) -> (bool, Pos2) {
+        let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), color);
         let r = Rect::from_min_size(min, galley.size() + vec2(28.0, 8.0));
         painter.rect_filled(r, 6, theme::TEXT);
         painter.galley(r.min + vec2(20.0, 4.0), galley, Color32::WHITE);
@@ -3221,11 +3454,8 @@ impl KerfApp {
                 painter.circle_filled(grip.center() + vec2(2.0 + col * 2.0, row as f32 * 4.0), 1.1, dot);
             }
         }
-        if gresp.dragged() {
-            self.corner_tag_pos = Some((pane, r.min + gresp.drag_delta()));
-        }
         self.corner_tag_held |= gresp.hovered() || gresp.dragged();
-        gresp.dragged()
+        (gresp.dragged(), if gresp.dragged() { r.min + gresp.drag_delta() } else { r.min })
     }
 
     /// Add or remove an edge from the pick; a different solid starts over.
@@ -4151,6 +4381,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("rotate", "rotate around a point", "rotate <ids> x,y angle [x|y|z]", Some(Tool::Rotate)),
             e("mirror", "mirror across a line", "mirror <ids> x,y x,y [x|y|z] [delete]", Some(Tool::Mirror)),
             e("scale", "scale from a base point", "scale <ids> x,y factor", Some(Tool::Scale)),
+            e("array", "polar array: copies around a center", "array <ids> x,y count [angle]", Some(Tool::Array)),
             e("grip", "move a curve's control point", "grip <curve> <index> x,y", None),
             e("delete", "delete objects", "delete <id> …", None),
             e("annotate", "mark up the views", "", Some(Tool::Annotate)),

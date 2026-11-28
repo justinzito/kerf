@@ -131,6 +131,14 @@ impl SolidRecipe {
                 edges: edges.iter().map(|p| x.point(*p)).collect(),
                 radius: *radius * x.scale(),
             },
+            SolidRecipe::Array { base, center, axis, count, angle } => SolidRecipe::Array {
+                base: Box::new(base.transformed(x)),
+                center: x.point(*center),
+                axis: x.dir(*axis),
+                count: *count,
+                // A mirrored array turns the other way about the mirrored axis.
+                angle: if x.flips() { -*angle } else { *angle },
+            },
             SolidRecipe::Pipe { path, radius, end_radius, cap } => SolidRecipe::Pipe {
                 path: path.transformed(x),
                 radius: *radius * x.scale(),

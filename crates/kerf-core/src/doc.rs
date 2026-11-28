@@ -107,6 +107,18 @@ pub enum SolidRecipe {
         #[serde(default)]
         cap: PipeCap,
     },
+    /// Copies of a solid spun around an axis (a polar array), kept as one
+    /// object made of separate pieces. Live: change `count` and it re-spaces.
+    /// A full turn spaces them evenly; a smaller `angle` puts the first and
+    /// last copies at its two ends.
+    Array {
+        base: Box<SolidRecipe>,
+        center: DVec3,
+        axis: DVec3,
+        count: usize,
+        /// Radians: the turn the copies span (2π for all the way around).
+        angle: f64,
+    },
     /// Round edges of a solid (baked, like booleans: the base stays inside).
     /// Edges are points on them; the rebuilt base's nearest edges are used,
     /// so they follow moves, rotations and mirrors.
@@ -167,6 +179,20 @@ impl ObjectKind {
 }
 
 impl SolidRecipe {
+    /// A polar array's copies, in order (the first is the base itself).
+    /// Anything else is just itself.
+    pub fn array_copies(&self) -> Vec<SolidRecipe> {
+        match self {
+            SolidRecipe::Array { base, center, axis, count, angle } => {
+                let n = (*count).max(1);
+                let full = (angle.abs() - std::f64::consts::TAU).abs() < 1e-9;
+                let step = if full { angle / n as f64 } else if n > 1 { angle / (n - 1) as f64 } else { 0.0 };
+                (0..n).map(|k| base.transformed(&crate::xform::Xform::rotation(*center, *axis, step * k as f64))).collect()
+            }
+            other => vec![other.clone()],
+        }
+    }
+
     pub fn translated(&self, d: DVec3) -> SolidRecipe {
         match self {
             SolidRecipe::Extrude { profile, holes, direction } => SolidRecipe::Extrude {
@@ -202,6 +228,9 @@ impl SolidRecipe {
             },
             SolidRecipe::Pipe { path, radius, end_radius, cap } => {
                 SolidRecipe::Pipe { path: path.translated(d), radius: *radius, end_radius: *end_radius, cap: *cap }
+            }
+            SolidRecipe::Array { base, center, axis, count, angle } => {
+                SolidRecipe::Array { base: Box::new(base.translated(d)), center: *center + d, axis: *axis, count: *count, angle: *angle }
             }
             SolidRecipe::Chamfer { base, edges, distance, distance2 } => SolidRecipe::Chamfer {
                 base: Box::new(base.translated(d)),

@@ -602,7 +602,9 @@ mod tests {
 
     fn doc_with_box_and_line() -> Document {
         let mut d = Document::new();
-        for c in ["rect 0,0 10,10", "extrude last 5", "line 20,0 30,0"] {
+        // The extruded rectangle is removed (extrude keeps it) so the box
+        // and the line are the only objects.
+        for c in ["rect 0,0 10,10", "extrude last 5", "delete 1", "line 20,0 30,0"] {
             let cmd = command::parse(c, &d).unwrap();
             command::apply(cmd, &mut d).unwrap();
         }

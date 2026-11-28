@@ -311,6 +311,11 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
             }
         }
         SolidRecipe::Boolean { target, .. } => out.extend(wire(target)),
+        SolidRecipe::Array { .. } => {
+            for copy in recipe.array_copies() {
+                out.extend(wire(&copy));
+            }
+        }
         SolidRecipe::Fillet { base, .. } | SolidRecipe::Chamfer { base, .. } => out.extend(wire(base)),
         // Primitives never produce a revolve; drawn as its profile for completeness.
         SolidRecipe::Revolve { profile, .. } => out.push(profile.sample(0.05)),

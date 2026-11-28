@@ -44,6 +44,9 @@
 //! recess torx T6 0,0,4 1   /  recess hex 2.5 0,0,4 2   (drive socket, depth, down from the point)
 //! pipe 4 1 [0.5] [round] (a tube along curve 4, which stays: radius 1, tapering to 0.5 at
 //!                        the end of an open curve; flat caps unless `round`; closed curves: one radius)
+//! array 5 0,0 60 [90] [x|y|z]   (polar array: 60 copies of 5 around 0,0, about Z unless
+//!                        given; all the way around, or spread over 90°. Solids become one
+//!                        live array object; curves get separate copies. `explode` splits it.)
 //! box 0,0 10,5 3        (corners on the Top plane, then height)
 //! cylinder 0,0 4 10     (center, radius, height)
 //! sphere 0,0,5 5        (center, radius)
@@ -94,6 +97,9 @@ pub enum Command {
     /// Mirror objects across the line `a`-`b` in the plane with this normal.
     /// `keep` leaves the originals and adds mirrored copies.
     Mirror { ids: Vec<ObjectId>, a: DVec3, b: DVec3, normal: DVec3, keep: bool },
+    /// Polar array: `count` copies around the line through `center` along
+    /// `axis`, spanning `angle` radians (2π: all the way round, evenly).
+    Array { ids: Vec<ObjectId>, center: DVec3, axis: DVec3, count: usize, angle: f64 },
     /// Rotate objects by `angle` radians about the line through `center` along `axis`.
     Rotate { ids: Vec<ObjectId>, center: DVec3, axis: DVec3, angle: f64 },
     /// Paste: add these objects as new ones.
@@ -115,7 +121,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -365,6 +371,25 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             let ids = args[..args.len() - 2].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
             Command::Mirror { ids, a, b, normal, keep }
         }
+        "array" => {
+            let axis = match args.last().map(|a| a.to_ascii_lowercase()) {
+                Some(a) if a == "x" => Some(DVec3::X),
+                Some(a) if a == "y" => Some(DVec3::Y),
+                Some(a) if a == "z" => Some(DVec3::Z),
+                _ => None,
+            };
+            let args = if axis.is_some() { &args[..args.len() - 1] } else { &args[..] };
+            let at = args.iter().position(|a| a.contains(',')).ok_or_else(|| anyhow!("array needs objects, a center and a count: array <id> ... x,y 60 [angle]"))?;
+            ensure!(at >= 1 && args.len() > at + 1, "array needs objects, a center and a count: array <id> ... x,y 60 [angle]");
+            let ids = args[..at].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            let center = parse_point(args[at])?;
+            let count: usize = args[at + 1].parse().context("count must be a whole number")?;
+            let angle = match args.get(at + 2) {
+                Some(t) => crate::xform::parse_angle(t)?,
+                None => std::f64::consts::TAU,
+            };
+            Command::Array { ids, center, axis: axis.unwrap_or(DVec3::Z), count, angle }
+        }
         "rotate" => {
             let axis = match args.last().map(|a| a.to_ascii_lowercase()) {
                 Some(a) if a == "x" => Some(DVec3::X),
@@ -428,7 +453,7 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             Command::Join(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
         }
         "explode" => {
-            ensure!(!args.is_empty(), "explode needs at least one curve");
+            ensure!(!args.is_empty(), "explode needs at least one curve or array");
             Command::Explode(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
         }
         "delete" | "del" => {
@@ -544,6 +569,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Ellipsoid { .. } => "Ellipsoid",
                 SolidRecipe::Revolve { .. } => "Revolve",
                 SolidRecipe::Pipe { .. } => "Pipe",
+                SolidRecipe::Array { .. } => "Array",
                 SolidRecipe::Boolean { operation: BoolOp::Union, .. } => "Union",
                 SolidRecipe::Boolean { operation: BoolOp::Intersect, .. } => "Intersection",
                 SolidRecipe::Boolean { .. } | SolidRecipe::Fillet { .. } | SolidRecipe::Chamfer { .. } => "Solid",
@@ -740,6 +766,42 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             }
             Ok(Outcome::Modified(ids))
         }
+        Command::Array { ids, center, axis, count, angle } => {
+            ensure!(!ids.is_empty(), "nothing to array");
+            ensure!(count >= 2, "an array needs at least 2 copies");
+            ensure!(count <= 10_000, "that's a lot of copies; 10,000 at most");
+            ensure!(angle.abs() > 1e-9, "the array's angle can't be zero");
+            let axis = axis.try_normalize().ok_or_else(|| anyhow!("an array needs an axis"))?;
+            let mut created = Vec::new();
+            let mut modified = Vec::new();
+            for id in &ids {
+                let obj = doc.get(*id).ok_or_else(|| anyhow!("no object {id}"))?.clone();
+                let array = |base: SolidRecipe| SolidRecipe::Array { base: Box::new(base), center, axis, count, angle };
+                match &obj.kind {
+                    // A solid becomes one live array (the original is its first copy).
+                    ObjectKind::Solid { recipe } => {
+                        let recipe = array(recipe.clone());
+                        crate::kernel::build(&recipe).map_err(|e| anyhow!("object {id}: {e}"))?;
+                        let o = doc.get_mut(*id).unwrap();
+                        o.kind = ObjectKind::Solid { recipe };
+                        o.name = format!("Array {id}");
+                        modified.push(*id);
+                    }
+                    // Curves: separate copies beside the original, spaced the
+                    // same way as a solid array's.
+                    ObjectKind::Curve { curve } => {
+                        let n = count;
+                        let full = (angle.abs() - std::f64::consts::TAU).abs() < 1e-9;
+                        let step = if full { angle / n as f64 } else { angle / (n - 1) as f64 };
+                        for k in 1..n {
+                            let x = crate::xform::Xform::rotation(center, axis, step * k as f64);
+                            created.push(add_curve(doc, curve.transformed(&x)));
+                        }
+                    }
+                }
+            }
+            Ok(if created.is_empty() { Outcome::Modified(modified) } else { Outcome::Changed { created, deleted: vec![] } })
+        }
         Command::Rotate { ids, center, axis, angle } => {
             ensure!(axis.length() > 1e-12, "rotation axis can't be zero");
             for id in &ids {
@@ -775,13 +837,23 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             let mut created = Vec::new();
             let mut deleted = Vec::new();
             for id in ids {
+                // An array splits into its copies, each its own solid.
+                if let Some(ObjectKind::Solid { recipe: array @ SolidRecipe::Array { .. } }) = doc.get(id).map(|o| o.kind.clone()) {
+                    doc.remove(id);
+                    deleted.push(id);
+                    created.extend(array.array_copies().into_iter().map(|r| doc.add("Solid", ObjectKind::Solid { recipe: r })));
+                    continue;
+                }
+                if matches!(doc.get(id).map(|o| &o.kind), Some(ObjectKind::Solid { .. })) {
+                    continue;
+                }
                 if let Some(parts) = crate::curves::explode(curve_of(doc, id)?) {
                     doc.remove(id);
                     deleted.push(id);
                     created.extend(parts.into_iter().map(|c| add_curve(doc, c)));
                 }
             }
-            ensure!(!deleted.is_empty(), "nothing to explode: those curves are already single segments");
+            ensure!(!deleted.is_empty(), "nothing to explode: those are already single pieces (explode splits curves and arrays)");
             Ok(Outcome::Changed { created, deleted })
         }
         Command::Extrude { ids, distance } => {
@@ -793,9 +865,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 curves.push(curve.clone());
             }
             let planes = crate::regions::regions(&curves).map_err(|e| anyhow!(e))?;
-            for id in &ids {
-                doc.remove(*id);
-            }
+            // The curves stay, to extrude again or reuse.
             let mut created = Vec::new();
             for (normal, regions) in planes {
                 for r in regions {
@@ -804,8 +874,8 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 }
             }
             Ok(match created.as_slice() {
-                [one] if ids.len() == 1 => Outcome::Created(*one),
-                _ => Outcome::Changed { created, deleted: ids },
+                [one] => Outcome::Created(*one),
+                _ => Outcome::Changed { created, deleted: vec![] },
             })
         }
         Command::Delete(ids) => {
@@ -1043,8 +1113,9 @@ mod tests {
         let mut d = Document::new();
         assert_eq!(run(&mut d, "rect 0,0 10,5").unwrap(), Outcome::Created(1));
         assert_eq!(run(&mut d, "extrude last 3").unwrap(), Outcome::Created(2));
-        assert_eq!(d.objects.len(), 1);
-        let ObjectKind::Solid { recipe: SolidRecipe::Extrude { direction, .. } } = &d.objects[0].kind else {
+        assert_eq!(d.objects.len(), 2, "the rectangle stays beside the solid");
+        assert!(matches!(d.get(1).unwrap().kind, ObjectKind::Curve { .. }));
+        let ObjectKind::Solid { recipe: SolidRecipe::Extrude { direction, .. } } = &d.get(2).unwrap().kind else {
             panic!()
         };
         assert!((*direction - DVec3::new(0.0, 0.0, 3.0)).length() < 1e-9);
@@ -1099,7 +1170,7 @@ mod tests {
         run(&mut d, "circle 10,5 3").unwrap();
         run(&mut d, "circle 40,5 3").unwrap();
         let Outcome::Changed { created, deleted } = run(&mut d, "extrude 1 2 3 4").unwrap() else { panic!() };
-        assert_eq!(deleted, vec![1, 2, 3]);
+        assert!(deleted.is_empty(), "the curves stay");
         assert_eq!(created.len(), 2, "plate with a hole + separate cylinder");
         let holes: usize = d
             .objects
@@ -1118,10 +1189,10 @@ mod tests {
         run(&mut d, "rect -16,6 3,-9").unwrap();
         run(&mut d, "circle -8,-2 4").unwrap();
         run(&mut d, "extrude 1 2 15").unwrap();
-        let id = d.objects[0].id;
+        let id = d.last_id().unwrap();
         // A point on the vertical edge at the outline's corner (3,6).
         assert_eq!(run(&mut d, &format!("fillet {id} 3 2.9,5.9,7.5")).unwrap(), Outcome::Modified(vec![id]));
-        let ObjectKind::Solid { recipe: SolidRecipe::Extrude { profile, holes, .. } } = &d.objects[0].kind else { panic!() };
+        let ObjectKind::Solid { recipe: SolidRecipe::Extrude { profile, holes, .. } } = &d.get(id).unwrap().kind else { panic!() };
         assert!(matches!(profile, Curve::PolyCurve { .. }), "outline gained an arc");
         assert_eq!(holes.len(), 1, "hole kept");
         assert!(run(&mut d, &format!("fillet {id} 30 -16,-9,7.5")).is_err(), "too big for the corner");
@@ -1297,14 +1368,19 @@ mod tests {
 
     #[test]
     fn transitions_on_inside_edges() {
-        let volume = |d: &Document| match &d.objects[0].kind {
-            ObjectKind::Solid { recipe } => crate::kernel::inspect(recipe).unwrap()["volume"].as_f64().unwrap(),
-            _ => panic!(),
+        // The one solid (the boss's curve stays around too).
+        let volume = |d: &Document| {
+            let recipe = d.objects.iter().find_map(|o| match &o.kind {
+                ObjectKind::Solid { recipe } => Some(recipe),
+                _ => None,
+            });
+            crate::kernel::inspect(recipe.unwrap()).unwrap()["volume"].as_f64().unwrap()
         };
+        let solid_id = |d: &Document| d.objects.iter().find(|o| matches!(o.kind, ObjectKind::Solid { .. })).unwrap().id;
         // A 6x6 boss on a box: the edge where they meet is an inside corner.
         let mut d = Document::new();
         run_batch(&mut d, &["box 0,0 20,20 4".into(), "rect 7,7,4 13,13,4".into(), "boss $2 6".into()]).unwrap();
-        let id = d.objects[0].id;
+        let id = solid_id(&d);
         let v0 = volume(&d);
         // A fillet there adds r²(1 - π/4) per length; a chamfer d²/2; a ramp d1·d2/2.
         let mut f = d.clone();
@@ -1318,7 +1394,7 @@ mod tests {
         let mut r = d.clone();
         run(&mut r, &format!("chamfer {id} 3,1 10,7,4")).unwrap();
         assert!((volume(&r) - v0 - 1.5 * 6.0).abs() < 0.01, "{}", volume(&r) - v0);
-        let ObjectKind::Solid { recipe } = &r.objects[0].kind else { panic!() };
+        let ObjectKind::Solid { recipe } = &r.get(solid_id(&r)).unwrap().kind else { panic!() };
         let t = crate::kernel::tessellate_recipe(recipe).unwrap();
         assert!(t.max[2] > 9.99, "the boss is still there");
         // Swapped: 1 along the base, 3 up the wall.
@@ -1329,7 +1405,7 @@ mod tests {
         // Round boss on a face: the circular joint takes a fillet and a ramp.
         let mut d = Document::new();
         run_batch(&mut d, &["box -10,-10 10,10 4".into(), "circle 0,0,4 3".into(), "boss $2 6".into()]).unwrap();
-        let id = d.objects[0].id;
+        let id = solid_id(&d);
         let v0 = volume(&d);
         let mut f = d.clone();
         run(&mut f, &format!("fillet {id} 1 3,0,4")).unwrap();
@@ -1406,6 +1482,68 @@ mod tests {
     }
 
     #[test]
+    fn polar_arrays() {
+        use std::f64::consts::PI;
+        let solid = |d: &Document, id: ObjectId| match &d.get(id).unwrap().kind {
+            ObjectKind::Solid { recipe } => recipe.clone(),
+            _ => panic!("not a solid"),
+        };
+        let vol = |r: &SolidRecipe| crate::kernel::build(r).unwrap().volume();
+        // A groove cutter: a vertical round-ended pipe on a 20 mm circle.
+        let mut d = Document::new();
+        run_batch(&mut d, &["polyline 20,0,2 20,0,18".into(), "pipe $1 1 round".into()]).unwrap();
+        let groove = d.last_id().unwrap();
+        let one = vol(&solid(&d, groove));
+        // 60 around the Z axis: still one object, 60 separate pieces.
+        assert!(matches!(run(&mut d, &format!("array {groove} 0,0 60")).unwrap(), Outcome::Modified(_)));
+        assert_eq!(d.objects.len(), 2, "curve + one array object");
+        let r = solid(&d, groove);
+        assert_eq!(crate::kernel::build(&r).unwrap().solids().len(), 60);
+        assert!((vol(&r) - 60.0 * one).abs() < 1e-3 * one);
+        // Evenly spaced: copy k sits at 6k degrees.
+        let copies = r.array_copies();
+        let at = |c: &SolidRecipe| match c {
+            SolidRecipe::Pipe { path, .. } => path.sample(0.5)[0],
+            _ => panic!(),
+        };
+        let p1 = at(&copies[1]);
+        assert!((p1.y.atan2(p1.x).to_degrees() - 6.0).abs() < 1e-9);
+        // Subtract the whole array from a tube wall in one go.
+        run_batch(&mut d, &["cylinder 0,0 21 20".into(), "cylinder 0,0 19 20".into(), format!("subtract $1 $2")]).unwrap();
+        let wall = d.last_id().unwrap();
+        let before = vol(&solid(&d, wall));
+        run(&mut d, &format!("subtract {wall} {groove}")).unwrap();
+        let wall = d.last_id().unwrap();
+        let after = vol(&solid(&d, wall));
+        assert!(after < before - 10.0 && after > before - 60.0 * one, "{before} -> {after}");
+        assert!(d.get(groove).is_none(), "the array was used up by the subtract");
+        // Explode: an array splits into its copies.
+        let mut e = Document::new();
+        run(&mut e, "sphere 10,0 1").unwrap();
+        run(&mut e, "array 1 0,0 8").unwrap();
+        let out = run(&mut e, "explode 1").unwrap();
+        assert!(matches!(out, Outcome::Changed { ref created, .. } if created.len() == 8));
+        assert_eq!(e.objects.len(), 8);
+        // A partial angle puts the first and last copies at its ends.
+        let mut f = Document::new();
+        run(&mut f, "sphere 10,0 1").unwrap();
+        run(&mut f, "array 1 0,0 4 90").unwrap();
+        let ends: Vec<DVec3> = solid(&f, 1).array_copies().iter().map(|c| match c { SolidRecipe::Sphere { center, .. } => *center, _ => panic!() }).collect();
+        assert!(ends[3].distance(DVec3::new(0.0, 10.0, 0.0)) < 1e-9 && ends[1].distance(DVec3::new(10.0 * (PI / 6.0).cos(), 10.0 * (PI / 6.0).sin(), 0.0)) < 1e-9);
+        // Moving or mirroring an array moves all of it (it stays an array).
+        run(&mut f, "move 1 0,0,5").unwrap();
+        assert!(matches!(solid(&f, 1), SolidRecipe::Array { center, .. } if center.z == 5.0));
+        // Curves get separate copies; the original stays.
+        let mut g = Document::new();
+        run(&mut g, "circle 10,0 1").unwrap();
+        run(&mut g, "array 1 0,0 6").unwrap();
+        assert_eq!(g.objects.len(), 6);
+        // Refusals.
+        assert!(run(&mut g, "array 1 0,0 1").is_err());
+        assert!(run(&mut g, "array 1 0,0 6 0").is_err());
+    }
+
+    #[test]
     fn scale_command() {
         use crate::kernel::tessellate_recipe;
         let bbox = |d: &Document, id: ObjectId| match &d.get(id).unwrap().kind {
@@ -1472,7 +1610,7 @@ mod tests {
         let out = run_batch(&mut d, &lines).unwrap();
         assert_eq!(out.len(), 3, "{out:?}");
         assert!(out[1].starts_with("extrude 2 -1.5"), "{out:?}");
-        assert_eq!(d.objects.len(), 1, "the extrude used up its profile and the cut merged into the box");
+        assert_eq!(d.objects.len(), 2, "the cut merged into the box; the square it was extruded from stays");
         // Bad references are clear errors.
         let bad = run_batch(&mut d, &["move $3 1,0".to_string()]).unwrap_err().to_string();
         assert!(bad.contains("$3"), "{bad}");
@@ -1506,7 +1644,8 @@ mod tests {
         assert!(run(&mut d, "recess torx T99 4,10,6 1").unwrap_err().to_string().contains("T99"));
         // Far from any solid: refused.
         assert!(run(&mut d, "hole 100,100,0 2 2").unwrap_err().to_string().contains("doesn't reach"));
-        assert_eq!(d.objects.len(), 1);
+        // One solid; the cut's and boss's curves stay.
+        assert_eq!(d.objects.iter().filter(|o| matches!(o.kind, ObjectKind::Solid { .. })).count(), 1);
     }
 
     #[test]

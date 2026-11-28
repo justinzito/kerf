@@ -239,6 +239,8 @@ fn boolean_raw_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
     let SolidRecipe::Boolean { operation, tools, piece, .. } = recipe else { return build(recipe) };
     anyhow::ensure!(!tools.is_empty(), "a boolean needs at least two solids");
     let (target, tools) = flatten_boolean(recipe);
+    // An array used as a tool is all its copies (one pass, like any tools).
+    let tools: Vec<SolidRecipe> = tools.iter().flat_map(|t| t.array_copies()).collect();
     let mut shape = boolean_raw(&target)?;
     let others = tools.iter().map(boolean_raw).collect::<anyhow::Result<Vec<_>>>()?;
     let op = match operation {
@@ -596,6 +598,12 @@ fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
                 _ => shape.try_chamfer_edges(*distance, &picked),
             };
             result.filter(|r| sane_finish(&shape, r, &picked, size)).ok_or_else(|| anyhow!("{what} doesn't fit those edges (try smaller)"))
+        }
+        SolidRecipe::Array { count, axis, .. } => {
+            anyhow::ensure!(*count >= 1, "an array needs at least one copy");
+            anyhow::ensure!(axis.length() > 1e-12, "an array needs an axis");
+            let shapes = recipe.array_copies().iter().map(build).collect::<anyhow::Result<Vec<_>>>()?;
+            Ok(Shape::from(Compound::from_shapes(&shapes)))
         }
         SolidRecipe::Pipe { path, radius, end_radius, cap } => {
             let r0 = *radius;
@@ -997,7 +1005,12 @@ fn unique_edges(shape: &Shape, hide_smooth: bool) -> Vec<Vec<[f32; 3]>> {
 /// Build and tessellate in one go. Tolerance scales with the part's size.
 pub fn tessellate_recipe(recipe: &SolidRecipe) -> anyhow::Result<Tessellation> {
     let shape = build(recipe)?;
-    let mut t = tessellate_with(&shape, 0.01, matches!(recipe, SolidRecipe::Boolean { .. } | SolidRecipe::Pipe { .. }))?;
+    let hide_smooth = |r: &SolidRecipe| matches!(r, SolidRecipe::Boolean { .. } | SolidRecipe::Pipe { .. });
+    let smooth = match recipe {
+        SolidRecipe::Array { base, .. } => hide_smooth(base),
+        r => hide_smooth(r),
+    };
+    let mut t = tessellate_with(&shape, 0.01, smooth)?;
     // An ellipsoid's surface is a B-spline whose parameters aren't angles, so
     // draw its isocurves from the shape: the three ellipses in its main
     // planes (equator and two meridians), like a sphere's two crosses.
