@@ -154,8 +154,8 @@ pub struct KerfApp {
     /// The command box was asked for (a click, ⌘K, or staying after a
     /// command), so it may keep focus.
     command_wanted: bool,
-    /// Where the input box sits: its bottom-center on screen (remembered
-    /// across runs). None: just above the status bar, centered on the views.
+    /// Where the input box sits: its bottom-left corner on screen (remembered
+    /// across runs). None: the bottom-left corner of the views.
     input_box_at: Option<Pos2>,
     /// The largest radius that fits, per curve/stage/ends (found once).
     pipe_max: Option<(String, Option<f64>)>,
@@ -328,7 +328,7 @@ impl KerfApp {
             typed_open: false,
             command_id: None,
             command_wanted: false,
-            input_box_at: live::ui_settings()["input_box"].as_array().and_then(|a| Some(Pos2::new(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32))),
+            input_box_at: live::ui_settings()["input_box_corner"].as_array().and_then(|a| Some(Pos2::new(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32))),
             selection: BTreeSet::new(),
             hover: None,
             scene_key: None,
@@ -900,11 +900,11 @@ impl KerfApp {
         let Some(spec) = self.input_spec() else { return };
         let Some(views) = self.pane_rects.iter().flatten().copied().reduce(|a, b| a.union(b)) else { return };
         let bounds = views.shrink(6.0);
-        let anchor = self.input_box_at.unwrap_or(Pos2::new(views.center().x, views.bottom() - 12.0));
+        let anchor = self.input_box_at.unwrap_or(views.left_bottom() + vec2(12.0, -12.0));
         let (ev, moved) = input_box::show(ctx, anchor, bounds, &spec);
         if ev.moved {
             self.input_box_at = Some(moved);
-            live::save_ui_setting("input_box", serde_json::json!([moved.x, moved.y]));
+            live::save_ui_setting("input_box_corner", serde_json::json!([moved.x, moved.y]));
         }
         if let Some(k) = ev.field {
             match self.tool {

@@ -43,7 +43,7 @@ pub struct Events {
 
 const H: f32 = 34.0;
 
-/// Draw the box with its bottom-center at `anchor`, inside `bounds`.
+/// Draw the box with its bottom-left corner at `anchor`, inside `bounds`.
 /// Returns what was clicked, and the new anchor after a drag.
 pub fn show(ctx: &egui::Context, anchor: Pos2, bounds: Rect, spec: &Spec) -> (Events, Pos2) {
     let mut ev = Events::default();
@@ -63,7 +63,7 @@ pub fn show(ctx: &egui::Context, anchor: Pos2, bounds: Rect, spec: &Spec) -> (Ev
         + 28.0;
     let size = vec2(width, H);
     // Keep the whole box inside the bounds.
-    let mut min = anchor - vec2(size.x / 2.0, size.y);
+    let mut min = anchor - vec2(0.0, size.y);
     min.x = min.x.clamp(bounds.left(), (bounds.right() - size.x).max(bounds.left()));
     min.y = min.y.clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top()));
     let rect = Rect::from_min_size(min, size);
