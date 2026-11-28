@@ -211,8 +211,12 @@ pub struct Draft {
     /// whether we're picking those now.
     pub cutters: Vec<ObjectId>,
     pub cutting: bool,
-    /// Pipe: the radii set so far (start, then end).
-    pub radii: Vec<f64>,
+    /// Pipe: the start and end radius once set (typed, clicked, or tabbed
+    /// past); unset ones follow the cursor (the active one) or the start (the
+    /// end). `pipe_field` is the one being set: 0 start (or a closed curve's
+    /// radius), 1 end.
+    pub pipe_r: [Option<f64>; 2],
+    pub pipe_field: usize,
     /// Polar array: how many copies (and `angle`: the turn they span).
     pub count: usize,
 }

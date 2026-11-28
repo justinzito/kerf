@@ -91,11 +91,9 @@ impl Prim {
     pub fn prompt(self, d: &Draft) -> &'static str {
         let n = d.points.len();
         if self.is_pipe() {
-            return match (d.profiles.first(), d.radii.len()) {
-                (None, _) => "Pick the curve to run the pipe along (or select it first)",
-                (Some(c), _) if c.is_closed() => "Radius: move away from the curve or type it, then click. Tab: flat/round ends",
-                (Some(_), 0) => "Start radius: move away from the start or type it, then click. Tab: flat/round ends",
-                (Some(_), _) => "End radius: move or type it, then click (Enter keeps the start radius). Tab: flat/round ends",
+            return match d.profiles.first() {
+                None => "Pick the curve to run the pipe along (or select it first)",
+                Some(_) => "Move away from the curve or type the radius. Tab or click switches fields; a click sets it, Enter makes the pipe, Esc cancels",
             };
         }
         match (self, self.stage(d)) {
@@ -132,12 +130,7 @@ impl Prim {
         if self.is_pipe() {
             // The live radius (`height`, set by the app from the cursor or what's typed).
             let path = d.profiles.first()?.clone();
-            let live = d.height.abs();
-            let (r0, r1) = match d.radii.as_slice() {
-                [] => (live, None),
-                [a] => (*a, Some(live)),
-                [a, b, ..] => (*a, Some(*b)),
-            };
+            let (r0, r1) = pipe_radii(d);
             let r1 = r1.filter(|_| !path.is_closed());
             return (r0 > 1e-9 && r1.is_none_or(|r| r > 1e-9)).then_some(SolidRecipe::Pipe { path, radius: r0, end_radius: r1, cap: self.cap() });
         }
@@ -200,17 +193,19 @@ impl Prim {
         let view = d.plane.unwrap();
         if self.is_pipe() {
             // Picking the curve is the app's job (it needs the scene); here a
-            // click sets the next radius.
+            // click sets the active radius, then moves to the end radius (or
+            // makes the pipe once nothing's left to set).
             let Some(path) = d.profiles.first() else { return Step::Continue };
             let live = d.height.abs();
             if live < 1e-9 {
                 return Step::Invalid("Radius can't be zero".into());
             }
-            d.radii.push(live);
-            if path.is_closed() || d.radii.len() == 2 {
-                return Step::Done(Command::Pipe { id: d.targets[0], radius: d.radii[0], end_radius: d.radii.get(1).copied(), cap: self.cap() });
+            d.pipe_r[d.pipe_field] = Some(live);
+            if !path.is_closed() && d.pipe_field == 0 && d.pipe_r[1].is_none() {
+                d.pipe_field = 1;
+                return Step::Continue;
             }
-            return Step::Continue;
+            return self.pipe_done(d);
         }
         match self.stage(d) {
             Stage::Point => {
@@ -266,6 +261,29 @@ fn flat(v: DVec3, n: DVec3) -> DVec3 {
 fn circle(c: DVec3, n: DVec3, r: f64) -> Vec<DVec3> {
     let (u, v) = basis(n);
     (0..=64).map(|i| i as f64 / 64.0 * std::f64::consts::TAU).map(|t| c + (u * t.cos() + v * t.sin()) * r).collect()
+}
+
+/// The pipe's start radius and (open curves) end radius as the draft has
+/// them: the active field is the live value (`height`: cursor, typed, or its
+/// set value); the end follows the start until it's set.
+pub fn pipe_radii(d: &Draft) -> (f64, Option<f64>) {
+    let live = d.height.abs();
+    let get = |k: usize| if d.pipe_field == k { Some(live) } else { d.pipe_r[k] };
+    let r0 = get(0).unwrap_or(live);
+    let closed = d.profiles.first().is_some_and(|c| c.is_closed());
+    let r1 = (!closed).then(|| get(1).unwrap_or(r0));
+    (r0, r1)
+}
+
+impl Prim {
+    /// Make the pipe from what the draft has now (Enter).
+    pub fn pipe_done(self, d: &Draft) -> Step {
+        let (r0, r1) = pipe_radii(d);
+        if r0 < 1e-9 || r1.is_some_and(|r| r < 1e-9) {
+            return Step::Invalid("Radius can't be zero".into());
+        }
+        Step::Done(Command::Pipe { id: d.targets[0], radius: r0, end_radius: r1, cap: self.cap() })
+    }
 }
 
 /// Wireframe of a recipe for the live preview (no kernel work).
@@ -468,5 +486,35 @@ mod tests {
             panic!()
         };
         assert_eq!((major, minor), (10.0, 2.0));
+    }
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::*;
+    use glam::DVec3;
+
+    #[test]
+    fn pipe_fields() {
+        let mut d = Draft::default();
+        d.targets = vec![1];
+        d.profiles = vec![Curve::Polyline { points: vec![DVec3::ZERO, DVec3::X * 10.0], closed: false }];
+        // Start radius follows the cursor; the end follows the start.
+        d.height = 2.0;
+        assert_eq!(pipe_radii(&d), (2.0, Some(2.0)));
+        // A click sets the start and moves to the end.
+        assert!(matches!(Prim::Pipe.click(&mut d, DVec3::ZERO, ViewKind::Top), Step::Continue));
+        assert_eq!((d.pipe_r, d.pipe_field), ([Some(2.0), None], 1));
+        d.height = 0.5;
+        assert_eq!(pipe_radii(&d), (2.0, Some(0.5)));
+        // The second click makes it.
+        assert!(matches!(Prim::PipeRound.click(&mut d, DVec3::ZERO, ViewKind::Top), Step::Done(Command::Pipe { radius, end_radius: Some(e), cap: kerf_core::doc::PipeCap::Round, .. }) if radius == 2.0 && e == 0.5));
+        // A closed curve has one radius: one click makes it.
+        let mut c = Draft::default();
+        c.targets = vec![1];
+        c.profiles = vec![Curve::Circle { center: DVec3::ZERO, normal: DVec3::Z, radius: 5.0 }];
+        c.height = 1.0;
+        assert_eq!(pipe_radii(&c), (1.0, None));
+        assert!(matches!(Prim::Pipe.click(&mut c, DVec3::ZERO, ViewKind::Top), Step::Done(Command::Pipe { end_radius: None, .. })));
     }
 }

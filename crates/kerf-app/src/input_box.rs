@@ -13,6 +13,8 @@ pub struct Field {
     /// The value as shown (with a caret while it's being typed into).
     pub value: String,
     pub active: bool,
+    /// Won't work at this value (shown red).
+    pub bad: bool,
 }
 
 /// An on/off choice shown as a chip, e.g. "round ends".
@@ -102,7 +104,8 @@ pub fn show(ctx: &egui::Context, anchor: Pos2, bounds: Rect, spec: &Spec) -> (Ev
                 Stroke::new(1.0, Color32::from_white_alpha(40))
             };
             p.rect_stroke(r, 5, outline, StrokeKind::Inside);
-            p.text(Pos2::new(r.min.x + 7.0, cy), Align2::LEFT_CENTER, &f.value, value_font.clone(), Color32::WHITE);
+            let ink = if f.bad { Color32::from_rgb(0xFF, 0x8A, 0x8A) } else { Color32::WHITE };
+            p.text(Pos2::new(r.min.x + 7.0, cy), Align2::LEFT_CENTER, &f.value, value_font.clone(), ink);
             if resp.clicked() {
                 ev.field = Some(k);
             }

@@ -767,7 +767,8 @@ impl KerfApp {
         let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| &o.kind) else { return };
         self.draft.targets = vec![id];
         self.draft.profiles = vec![curve.clone()];
-        self.draft.radii.clear();
+        self.draft.pipe_r = [None, None];
+        self.draft.pipe_field = 0;
         self.selection = [id].into_iter().collect();
     }
 
@@ -857,12 +858,37 @@ impl KerfApp {
                 Some(Spec {
                     title: "Polar array",
                     fields: vec![
-                        Field { label: "Copies", value: count, active: !self.array_field_angle },
-                        Field { label: "Angle", value: angle, active: self.array_field_angle },
+                        Field { label: "Copies", value: count, active: !self.array_field_angle, bad: false },
+                        Field { label: "Angle", value: angle, active: self.array_field_angle, bad: false },
                     ],
                     chips: vec![],
                     hint: if self.array_field_angle { "↑↓ angle".into() } else { "↑↓ count".into() },
                 })
+            }
+            Tool::Primitive(p) if p.is_pipe() && !self.draft.targets.is_empty() => {
+                let closed = self.draft.profiles.first().is_some_and(|c| c.is_closed());
+                let (r0, r1) = crate::prims::pipe_radii(&self.draft);
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let bad = self.pipe_bad().cloned();
+                let show = |k: usize, v: f64| {
+                    if typing && self.draft.pipe_field == k { format!("{}▏", self.typed) } else { format!("{v:.2}") }
+                };
+                let field = |label, k: usize, v: f64| Field { label, value: show(k, v), active: self.draft.pipe_field == k, bad: bad.is_some() && self.draft.pipe_field == k };
+                let mut fields = vec![field(if closed { "Radius" } else { "Start r" }, 0, r0)];
+                if let (false, Some(r1)) = (closed, r1) {
+                    fields.push(field("End r", 1, r1));
+                }
+                let chips = if closed {
+                    vec![]
+                } else {
+                    vec![input_box::Chip { label: "flat ends", on: p == Prim::Pipe }, input_box::Chip { label: "round ends", on: p == Prim::PipeRound }]
+                };
+                let hint = match bad {
+                    Some((_, Some(m))) => format!("≤{} fits", trim_num((m * 100.0).floor() / 100.0)),
+                    Some((_, None)) => "too big".into(),
+                    None => "↑↓ radius".into(),
+                };
+                Some(Spec { title: "Pipe", fields, chips, hint })
             }
             _ => None,
         }
@@ -881,8 +907,15 @@ impl KerfApp {
             live::save_ui_setting("input_box", serde_json::json!([moved.x, moved.y]));
         }
         if let Some(k) = ev.field {
-            if self.tool == Tool::Array {
-                self.set_array_field(k == 1);
+            match self.tool {
+                Tool::Array => self.set_array_field(k == 1),
+                Tool::Primitive(p) if p.is_pipe() => self.set_pipe_field(k),
+                _ => {}
+            }
+        }
+        if let (Some(k), Tool::Primitive(p)) = (ev.chip, self.tool) {
+            if p.is_pipe() {
+                self.set_pipe_cap(k == 1);
             }
         }
         if ev.close {
@@ -920,7 +953,7 @@ impl KerfApp {
         if self.pipe_check.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
-        let stage_key = format!("{:?}{:?}{:?}", self.draft.targets, self.draft.radii, self.tool);
+        let stage_key = format!("{:?}{:?}{}{:?}", self.draft.targets, self.draft.pipe_r, self.draft.pipe_field, self.tool);
         let cached_max = self.pipe_max.as_ref().filter(|(k, _)| *k == stage_key).map(|(_, m)| *m);
         let bad = kerf_core::kernel::build(&recipe).err().map(|e| {
             if let Some(max) = cached_max {
@@ -956,10 +989,66 @@ impl KerfApp {
         self.pipe_check.as_ref().and_then(|(_, b)| b.as_ref()).filter(|_| self.pipe_recipe().is_some())
     }
 
-    /// Tab while piping: flat ends <-> round ends, keeping the draft.
-    fn toggle_pipe_cap(&mut self) {
-        self.prim = if self.prim == Prim::PipeRound { Prim::Pipe } else { Prim::PipeRound };
+    /// Flat or round ends (the input box's chips), keeping the draft.
+    fn set_pipe_cap(&mut self, round: bool) {
+        self.prim = if round { Prim::PipeRound } else { Prim::Pipe };
         self.tool = Tool::Primitive(self.prim);
+    }
+
+    /// Keep the active pipe field's value (typed, or where the cursor has
+    /// it) before moving off it.
+    fn commit_pipe_field(&mut self) {
+        let f = self.draft.pipe_field;
+        if let Some(v) = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 1e-9) {
+            self.draft.pipe_r[f] = Some(v);
+        } else if self.draft.pipe_r[f].is_none() && self.draft.height > 1e-9 {
+            self.draft.pipe_r[f] = Some(self.draft.height);
+        }
+        self.typed.clear();
+    }
+
+    fn set_pipe_field(&mut self, k: usize) {
+        let closed = self.draft.profiles.first().is_some_and(|c| c.is_closed());
+        if closed || k == self.draft.pipe_field {
+            return;
+        }
+        self.commit_pipe_field();
+        self.draft.pipe_field = k;
+        if let Some(v) = self.draft.pipe_r[k] {
+            self.draft.height = v;
+        }
+    }
+
+    fn step_pipe_field(&mut self, by: f64) {
+        self.commit_pipe_field();
+        let f = self.draft.pipe_field;
+        let v = self.draft.pipe_r[f].unwrap_or(self.draft.height);
+        // Onto the next multiple of the step (1.23 goes to 1.3 or 1.2).
+        let next = if by > 0.0 { ((v / by + 1e-9).floor() + 1.0) * by } else { ((v / -by - 1e-9).ceil() - 1.0) * -by };
+        let next = (next.max(0.01) * 1000.0).round() / 1000.0;
+        self.draft.pipe_r[f] = Some(next);
+        self.draft.height = next;
+    }
+
+    /// Enter: make the pipe with what's set (the end follows the start if unset).
+    fn pipe_enter(&mut self) {
+        let Tool::Primitive(prim) = self.tool else { return };
+        if let Ok(v) = self.typed.trim().parse::<f64>() {
+            self.draft.height = v;
+        } else if self.draft.pipe_field == 1 && self.draft.pipe_r[1].is_none() {
+            // An end radius never set: the same as the start.
+            if let Some(r0) = self.draft.pipe_r[0] {
+                self.draft.height = r0;
+            }
+        }
+        self.check_pipe();
+        if let Some((_, max)) = self.pipe_bad().cloned() {
+            let hint = max.map(|m| format!(": {} or less fits", trim_num((m * 100.0).floor() / 100.0))).unwrap_or_default();
+            return self.say(format!("Too big for that curve{hint}"), true);
+        }
+        self.typed.clear();
+        let step = prim.pipe_done(&self.draft);
+        self.handle_step(step);
     }
 
     fn cancel_draft(&mut self) {
@@ -1289,6 +1378,39 @@ impl KerfApp {
                     actions.push(Box::new(|s| s.cancel_tool()));
                 }
             }
+            // Pipe's input box, the same keys as the array's: Tab / Shift+Tab
+            // switch start <-> end radius, arrows step the active one (0.1,
+            // Shift 1), Backspace edits (on an empty field: let the cursor
+            // drive it again), Enter makes the pipe, Esc cancels.
+            if matches!(self.tool, Tool::Primitive(p) if p.is_pipe()) && !self.draft.targets.is_empty() {
+                if i.consume_key(Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                    actions.push(Box::new(|s| s.set_pipe_field(1 - s.draft.pipe_field)));
+                }
+                for (mods, key, by) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, 1.0),
+                    (Modifiers::SHIFT, Key::ArrowDown, -1.0),
+                    (Modifiers::NONE, Key::ArrowUp, 0.1),
+                    (Modifiers::NONE, Key::ArrowDown, -0.1),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_pipe_field(by)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() {
+                            let f = s.draft.pipe_field;
+                            s.draft.pipe_r[f] = None;
+                        }
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| s.pipe_enter()));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
             if has_typed {
                 if i.consume_key(Modifiers::NONE, Key::Backspace) {
                     actions.push(Box::new(|s| {
@@ -1305,10 +1427,7 @@ impl KerfApp {
                 // Revolve and Fillet/Chamfer are the exceptions: Enter applies them.
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
                     actions.push(Box::new(|s| {
-                        if matches!(s.tool, Tool::Primitive(p) if p.is_pipe()) {
-                            let view = s.draft.plane.unwrap_or(s.cameras[s.active].kind);
-                            s.pipe_click(view);
-                        } else if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
+                        if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
                             if s.edge_pick.is_some() { s.apply_edges() } else { s.apply_corner() }
                         } else if s.tool == Tool::Scale && !s.draft.points.is_empty() {
                             s.scale_typed();
@@ -1457,18 +1576,6 @@ impl KerfApp {
             // Uneven chamfer on solid edges: Tab swaps which face gets which distance.
             if self.tool == Tool::Chamfer && self.edge_pick.is_some() && i.consume_key(Modifiers::NONE, Key::Tab) {
                 actions.push(Box::new(|s| s.swap_chamfer()));
-            }
-            let piping = matches!(self.tool, Tool::Primitive(p) if p.is_pipe());
-            if piping && i.consume_key(Modifiers::NONE, Key::Tab) {
-                actions.push(Box::new(|s| s.toggle_pipe_cap()));
-            }
-            // Enter with nothing typed on the end radius: same as the start.
-            if piping && !has_typed && self.draft.radii.len() == 1 && i.consume_key(Modifiers::NONE, Key::Enter) {
-                actions.push(Box::new(|s| {
-                    s.draft.height = s.draft.radii[0];
-                    let view = s.draft.plane.unwrap_or(s.cameras[s.active].kind);
-                    s.pipe_click(view);
-                }));
             }
             if self.tool == Tool::Mirror && i.consume_key(Modifiers::NONE, Key::Tab) {
                 actions.push(Box::new(|s| s.draft.mirror_delete = !s.draft.mirror_delete));
@@ -2169,12 +2276,14 @@ impl KerfApp {
                         // Distance from the end being sized (the start first,
                         // then the end; anywhere on a closed curve's path).
                         let pts = path.sample(0.01);
-                        let anchor = if self.draft.radii.is_empty() { pts.first().copied() } else { pts.last().copied() };
+                        let field = self.draft.pipe_field;
+                        let anchor = if field == 0 { pts.first().copied() } else { pts.last().copied() };
                         let typed = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 1e-9);
                         if let Some(v) = typed {
                             self.draft.height = v;
-                        } else if self.tag_held_before {
-                            // On the tag's grip: keep the radius.
+                        } else if let Some(set) = self.draft.pipe_r[field] {
+                            // Set already: the cursor doesn't move it.
+                            self.draft.height = set;
                         } else if let Some(a) = anchor {
                             let q = cursor_point.or_else(|| cam.plane_point_at(px, size, a));
                             if let Some(q) = q {
@@ -2767,8 +2876,7 @@ impl KerfApp {
                         };
                         self.float_tag(i, s, text);
                     } else if let (Tool::Primitive(_), false) = (self.tool, self.draft.targets.is_empty()) {
-                        // Pipe: its tag stays where it was placed (drawn below).
-                        self.float_tag_at.get_or_insert((i, s + vec2(14.0, -34.0)));
+                        // Pipe: its values are in the input box.
                     } else if self.tool == Tool::Array && !self.draft.points.is_empty() {
                         // Its values are in the input box.
                     } else if !self.typed.is_empty() || self.typed_open {
@@ -2930,31 +3038,6 @@ impl KerfApp {
                 if let Some(s) = to_screen(at) {
                     measure_label(&painter, s, &text, &mut placed);
                 }
-            }
-        }
-        // Pipe: the radius on a tag placed where the curve was picked (or the
-        // cursor first was), which stays put; its grip drags it aside.
-        if let (Tool::Primitive(pr), false, Some((pane, _))) = (self.tool, self.draft.targets.is_empty(), self.float_tag_at) {
-            if pane == i {
-                let ends = if pr.is_pipe() && !self.draft.profiles.first().is_some_and(|c| c.is_closed()) {
-                    if pr == Prim::PipeRound { "   round ends ⇥" } else { "   flat ends ⇥" }
-                } else {
-                    ""
-                };
-                let which = match self.draft.radii.len() {
-                    0 if self.draft.profiles.first().is_some_and(|c| !c.is_closed()) => "start r",
-                    0 => "r",
-                    _ => "end r",
-                };
-                let value = if self.typed.is_empty() && !self.typed_open { format!("{:.2}", self.draft.height) } else { format!("{}▏", self.typed) };
-                let (text, color) = match self.pipe_bad() {
-                    Some((_, max)) => {
-                        let max = max.map(|m| format!("  ≤{}", trim_num((m * 100.0).floor() / 100.0))).unwrap_or_else(|| "  too big".into());
-                        (format!("{which} {value}{max}{ends}"), Color32::from_rgb(0xFF, 0x8A, 0x8A))
-                    }
-                    None => (format!("{which} {value}{ends}"), Color32::WHITE),
-                };
-                self.float_text = Some((i, text, color));
             }
         }
         // The floating readout, on a tag with a grip: shown while there's
