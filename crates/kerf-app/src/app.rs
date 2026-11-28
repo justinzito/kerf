@@ -865,6 +865,11 @@ impl KerfApp {
                     hint: if self.array_field_angle { "↑↓ angle".into() } else { "↑↓ count".into() },
                 })
             }
+            Tool::Rotate if self.draft.points.len() == 2 => {
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let value = if typing { format!("{}▏°", self.typed) } else { format!("{}°", trim_num((self.draft.angle.to_degrees() * 10.0).round() / 10.0)) };
+                Some(Spec { title: "Rotate", fields: vec![Field { label: "Angle", value, active: true, bad: false }], chips: vec![], hint: "↑↓ 15°".into() })
+            }
             Tool::Primitive(p) if p.is_pipe() && !self.draft.targets.is_empty() => {
                 let closed = self.draft.profiles.first().is_some_and(|c| c.is_closed());
                 let (r0, r1) = crate::prims::pipe_radii(&self.draft);
@@ -1028,6 +1033,20 @@ impl KerfApp {
         let next = (next.max(0.01) * 1000.0).round() / 1000.0;
         self.draft.pipe_r[f] = Some(next);
         self.draft.height = next;
+    }
+
+    /// Rotate: arrows step the angle to the next multiple of `by` degrees.
+    fn step_rotate(&mut self, by: f64) {
+        let cur = match kerf_core::xform::parse_angle(&self.typed) {
+            Ok(a) if !self.typed.trim().is_empty() => a,
+            _ => self.draft.angle,
+        }
+        .to_degrees();
+        self.typed.clear();
+        let step = by.abs();
+        let next = if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+        self.draft.angle_set = Some(next.to_radians());
+        self.draft.angle = next.to_radians();
     }
 
     /// Enter: make the pipe with what's set (the end follows the start if unset).
@@ -1371,6 +1390,43 @@ impl KerfApp {
                         s.typed.clear();
                         s.typed_open = false;
                         let step = tools::array_step(&s.draft);
+                        s.handle_step(step);
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
+            // Rotate's input box (one field, the angle): typing sets it,
+            // arrows step 15° (Shift 90°), Backspace edits (on an empty field:
+            // back to the cursor), Enter rotates, Esc cancels.
+            if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
+                i.consume_key(Modifiers::SHIFT, Key::Tab);
+                i.consume_key(Modifiers::NONE, Key::Tab);
+                for (mods, key, by) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, 90.0),
+                    (Modifiers::SHIFT, Key::ArrowDown, -90.0),
+                    (Modifiers::NONE, Key::ArrowUp, 15.0),
+                    (Modifiers::NONE, Key::ArrowDown, -15.0),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_rotate(by)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() {
+                            s.draft.angle_set = None;
+                        }
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| {
+                        if let Ok(a) = kerf_core::xform::parse_angle(&s.typed) {
+                            s.draft.angle = a;
+                        }
+                        s.typed.clear();
+                        let step = tools::rotate_step(&s.draft);
                         s.handle_step(step);
                     }));
                 }
@@ -2257,7 +2313,7 @@ impl KerfApp {
                 if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
                     let axis = self.draft.plane.unwrap_or(cam.kind).plane_normal();
                     let typed = (!self.typed.trim().is_empty()).then(|| kerf_core::xform::parse_angle(&self.typed).ok()).flatten();
-                    self.draft.angle = match typed {
+                    self.draft.angle = match typed.or(self.draft.angle_set) {
                         Some(a) => a,
                         None => {
                             // Aim at the snapped cursor (so you can rotate onto a
@@ -2879,12 +2935,13 @@ impl KerfApp {
                         // Pipe: its values are in the input box.
                     } else if self.tool == Tool::Array && !self.draft.points.is_empty() {
                         // Its values are in the input box.
-                    } else if !self.typed.is_empty() || self.typed_open {
+                    } else if (!self.typed.is_empty() || self.typed_open) && self.input_spec().is_none() {
+                        // (Tools with an input box show what's typed there.)
                         self.float_tag(i, s, format!("{}▏  click to place", self.typed));
                     } else if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
                         self.float_tag(i, s, format!("{:.0}°", self.draft.angle.to_degrees()));
                     } else if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
-                        self.float_tag(i, s, format!("{:.1}°", self.draft.angle.to_degrees()));
+                        // Its angle is in the input box.
                     } else if self.tool == Tool::Mirror && self.draft.points.len() == 1 {
                         self.float_tag(i, s, if self.draft.mirror_delete { "delete original  ⇥" } else { "keep original  ⇥" }.to_string());
                     } else if height_step {

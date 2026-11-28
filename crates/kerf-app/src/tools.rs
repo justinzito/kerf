@@ -217,6 +217,8 @@ pub struct Draft {
     /// radius), 1 end.
     pub pipe_r: [Option<f64>; 2],
     pub pipe_field: usize,
+    /// Rotate: the angle once set (typed or stepped); unset, the cursor drives it.
+    pub angle_set: Option<f64>,
     /// Polar array: how many copies (and `angle`: the turn they span).
     pub count: usize,
 }
@@ -314,7 +316,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
         Tool::Rotate => match n {
             0 => "Pick the center of rotation",
             1 => "Pick a reference point (the starting direction)",
-            _ => "Move to rotate (Shift: 15° steps) or type an angle (degrees, or 1.5rad / pi/2), then click",
+            _ => "Move to rotate (Shift: 15° steps) or type the angle (degrees, or 1.5rad / pi/2); ↑↓ steps 15°. Click or Enter rotates, Esc cancels",
         },
         Tool::Select => "Click to select, Shift adds. Drag a box to select what's fully inside (⌘-drag in Perspective). Drag objects to move, Shift keeps it on one axis.",
         Tool::Polyline => match n {
@@ -557,6 +559,18 @@ pub fn pen_release(d: &mut Draft) -> Step {
 }
 
 /// Enter / right-click: finish what can be finished.
+/// The rotation the draft describes (ids are filled in by the app).
+pub fn rotate_step(d: &Draft) -> Step {
+    if d.points.len() < 2 {
+        return Step::Continue;
+    }
+    if d.angle.abs() < 1e-12 {
+        return Step::Invalid("Move or type to set an angle first".into());
+    }
+    let axis = d.plane.unwrap_or(ViewKind::Top).plane_normal();
+    Step::Done(Command::Rotate { ids: vec![], center: d.points[0], axis, angle: d.angle })
+}
+
 /// The polar array the draft describes (ids are filled in by the app).
 pub fn array_step(d: &Draft) -> Step {
     let Some(&center) = d.points.first() else { return Step::Continue };
