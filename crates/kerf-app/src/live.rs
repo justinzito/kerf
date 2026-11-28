@@ -13,6 +13,23 @@ pub fn dir() -> PathBuf {
     home.join(".kerf").join("live")
 }
 
+/// Kerf's UI settings that outlive a run (where the input box sits...).
+pub fn ui_settings() -> Value {
+    let path = dir().parent().map(|p| p.join("ui.json")).unwrap_or_default();
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+}
+
+pub fn save_ui_setting(key: &str, value: Value) {
+    let Some(path) = dir().parent().map(|p| p.join("ui.json")) else { return };
+    let mut all = ui_settings();
+    if !all.is_object() {
+        all = serde_json::json!({});
+    }
+    all[key] = value;
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&all).unwrap_or_default());
+}
+
 pub fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }

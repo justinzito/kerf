@@ -4,6 +4,7 @@ use crate::annotate::{self, Annotation, ClaudeMark, Collab, Ink, MarkTarget, Sha
 use crate::camera::{Camera, ViewKind};
 use crate::live;
 use crate::measure::{self, Measurement};
+use crate::input_box;
 use crate::prims::{Prim, Stage};
 use crate::icons::{self, Icon};
 use crate::render::{self, DisplayMode, PaneFrame, Renderer, Segment};
@@ -153,6 +154,9 @@ pub struct KerfApp {
     /// The command box was asked for (a click, ⌘K, or staying after a
     /// command), so it may keep focus.
     command_wanted: bool,
+    /// Where the input box sits: its bottom-center on screen (remembered
+    /// across runs). None: just above the status bar, centered on the views.
+    input_box_at: Option<Pos2>,
     /// The largest radius that fits, per curve/stage/ends (found once).
     pipe_max: Option<(String, Option<f64>)>,
     selection: BTreeSet<ObjectId>,
@@ -324,6 +328,7 @@ impl KerfApp {
             typed_open: false,
             command_id: None,
             command_wanted: false,
+            input_box_at: live::ui_settings()["input_box"].as_array().and_then(|a| Some(Pos2::new(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32))),
             selection: BTreeSet::new(),
             hover: None,
             scene_key: None,
@@ -841,20 +846,57 @@ impl KerfApp {
         self.sync_array_draft();
     }
 
-    /// The array tag's text and where its two fields (count, angle) sit in it
-    /// (byte ranges).
-    fn array_tag_text(&self) -> (String, std::ops::Range<usize>, std::ops::Range<usize>) {
-        let typing = (!self.typed.is_empty() || self.typed_open) && !self.typed.contains(',');
-        let count = if typing && !self.array_field_angle { format!("{}▏", self.typed) } else { self.draft.count.to_string() };
-        let angle = if typing && self.array_field_angle { format!("{}▏°", self.typed) } else { format!("{}°", trim_num(self.draft.angle.to_degrees())) };
-        let mut t = count.clone();
-        let c = 0..t.len();
-        t.push_str(" copies · ");
-        let a0 = t.len();
-        t.push_str(&angle);
-        let a = a0..t.len();
-        t.push_str(if self.array_field_angle { "   ↑↓ angle" } else { "   ↑↓ count" });
-        (t, c, a)
+    /// What the input box shows for the current tool, if it takes values.
+    fn input_spec(&self) -> Option<input_box::Spec> {
+        use input_box::{Field, Spec};
+        match self.tool {
+            Tool::Array if !self.draft.points.is_empty() => {
+                let typing = (!self.typed.is_empty() || self.typed_open) && !self.typed.contains(',');
+                let count = if typing && !self.array_field_angle { format!("{}▏", self.typed) } else { self.draft.count.to_string() };
+                let angle = if typing && self.array_field_angle { format!("{}▏°", self.typed) } else { format!("{}°", trim_num(self.draft.angle.to_degrees())) };
+                Some(Spec {
+                    title: "Polar array",
+                    fields: vec![
+                        Field { label: "Copies", value: count, active: !self.array_field_angle },
+                        Field { label: "Angle", value: angle, active: self.array_field_angle },
+                    ],
+                    chips: vec![],
+                    hint: if self.array_field_angle { "↑↓ angle".into() } else { "↑↓ count".into() },
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The floating input box for the current tool's values: above every
+    /// view, staying where it was put; fields take clicks, X cancels.
+    fn input_box(&mut self, ctx: &egui::Context) {
+        let Some(spec) = self.input_spec() else { return };
+        let Some(views) = self.pane_rects.iter().flatten().copied().reduce(|a, b| a.union(b)) else { return };
+        let bounds = views.shrink(6.0);
+        let anchor = self.input_box_at.unwrap_or(Pos2::new(views.center().x, views.bottom() - 12.0));
+        let (ev, moved) = input_box::show(ctx, anchor, bounds, &spec);
+        if ev.moved {
+            self.input_box_at = Some(moved);
+            live::save_ui_setting("input_box", serde_json::json!([moved.x, moved.y]));
+        }
+        if let Some(k) = ev.field {
+            if self.tool == Tool::Array {
+                self.set_array_field(k == 1);
+            }
+        }
+        if ev.close {
+            self.cancel_tool();
+        }
+    }
+
+    /// Esc or the input box's X: drop the operation and go back to Select.
+    fn cancel_tool(&mut self) {
+        let name = self.tool.name();
+        self.typed.clear();
+        self.typed_open = false;
+        self.set_tool(Tool::Select);
+        self.say(format!("{name} cancelled"), false);
     }
 
     /// The live pipe, if the tool has one.
@@ -1244,12 +1286,7 @@ impl KerfApp {
                     }));
                 }
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
-                    actions.push(Box::new(|s| {
-                        s.typed.clear();
-                        s.typed_open = false;
-                        s.set_tool(Tool::Select);
-                        s.say("Polar array cancelled", false);
-                    }));
+                    actions.push(Box::new(|s| s.cancel_tool()));
                 }
             }
             if has_typed {
@@ -2733,9 +2770,7 @@ impl KerfApp {
                         // Pipe: its tag stays where it was placed (drawn below).
                         self.float_tag_at.get_or_insert((i, s + vec2(14.0, -34.0)));
                     } else if self.tool == Tool::Array && !self.draft.points.is_empty() {
-                        // Both fields stay on the tag while typing into one.
-                        let text = self.array_tag_text().0;
-                        self.float_tag(i, s, text);
+                        // Its values are in the input box.
                     } else if !self.typed.is_empty() || self.typed_open {
                         self.float_tag(i, s, format!("{}▏  click to place", self.typed));
                     } else if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
@@ -2930,31 +2965,6 @@ impl KerfApp {
             if p == i {
                 let (_, moved) = self.grip_tag(ui, &painter, i, at, text.clone(), color);
                 self.float_tag_at = Some((i, moved));
-                // Polar array: its count and angle are fields on the tag;
-                // click one to type into it (the active one is underlined).
-                if self.tool == Tool::Array && !self.draft.points.is_empty() {
-                    let (full, c, a) = self.array_tag_text();
-                    if full == text {
-                        let font = FontId::monospace(12.0);
-                        let origin = moved + vec2(20.0, 4.0);
-                        let width = |upto: usize| painter.layout_no_wrap(full[..upto].to_string(), font.clone(), color).size().x;
-                        let h = painter.layout_no_wrap(full.clone(), font.clone(), color).size().y;
-                        for (range, is_angle) in [(c, false), (a, true)] {
-                            let rect = Rect::from_min_max(origin + vec2(width(range.start) - 2.0, -2.0), origin + vec2(width(range.end) + 2.0, h + 2.0));
-                            let resp = ui.interact(rect, ui.scope_id().with(("array-field", i, is_angle)), Sense::CLICK).on_hover_cursor(egui::CursorIcon::Text);
-                            if resp.hovered() {
-                                painter.rect_stroke(rect, 3, Stroke::new(1.0, Color32::from_white_alpha(90)), StrokeKind::Middle);
-                                self.corner_tag_held = true;
-                            }
-                            if is_angle == self.array_field_angle {
-                                painter.line_segment([rect.left_bottom() + vec2(2.0, -1.0), rect.right_bottom() + vec2(-2.0, -1.0)], Stroke::new(1.0, Color32::WHITE));
-                            }
-                            if resp.clicked() {
-                                self.set_array_field(is_angle);
-                            }
-                        }
-                    }
-                }
                 if self.float_text.is_none() {
                     self.float_text = Some((i, text, color));
                 }
@@ -4582,6 +4592,7 @@ impl eframe::App for KerfApp {
         egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui));
         self.primitive_menu(&ctx);
         self.marks_palette(&ctx);
+        self.input_box(&ctx);
         self.live_tick(&ctx);
 
         // Hairlines between chrome and content, as in the design.

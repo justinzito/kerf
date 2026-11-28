@@ -4,6 +4,7 @@ mod annotate;
 mod app;
 mod camera;
 mod icons;
+mod input_box;
 mod live;
 mod measure;
 #[cfg(target_os = "macos")]
