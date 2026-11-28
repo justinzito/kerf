@@ -145,6 +145,14 @@ pub struct KerfApp {
     /// Polar array: typing goes to the angle (else the count). Tab or a click
     /// on the tag's field switches.
     array_field_angle: bool,
+    /// The typed entry was backspaced to empty: its tag stays up (showing an
+    /// empty field) until Esc, more typing, or the value being used.
+    typed_open: bool,
+    /// The command box's widget id (the one thing that keeps keyboard focus).
+    command_id: Option<egui::Id>,
+    /// The command box was asked for (a click, ⌘K, or staying after a
+    /// command), so it may keep focus.
+    command_wanted: bool,
     /// The largest radius that fits, per curve/stage/ends (found once).
     pipe_max: Option<(String, Option<f64>)>,
     selection: BTreeSet<ObjectId>,
@@ -313,6 +321,9 @@ impl KerfApp {
             array_count: 6,
             array_angle: std::f64::consts::TAU,
             array_field_angle: false,
+            typed_open: false,
+            command_id: None,
+            command_wanted: false,
             selection: BTreeSet::new(),
             hover: None,
             scene_key: None,
@@ -805,14 +816,27 @@ impl KerfApp {
         self.typed.clear();
     }
 
-    fn step_array_count(&mut self, by: i64) {
+    /// Arrows step the active field: the count by 1 (Shift: 10), the angle
+    /// by 15° (Shift: 90°), between 15° and a full turn.
+    fn step_array_field(&mut self, by: i64) {
         self.commit_array_typed();
-        self.array_count = (self.array_count as i64 + by).clamp(2, 10_000) as usize;
+        if self.array_field_angle {
+            let step = if by.abs() >= 10 { 90.0 } else { 15.0 };
+            let cur = self.array_angle.to_degrees();
+            // The next multiple of the step up or down (37° goes to 45° or 30°).
+            let deg = if by > 0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+            self.array_angle = deg.clamp(15.0, 360.0).to_radians();
+        } else {
+            self.array_count = (self.array_count as i64 + by).clamp(2, 10_000) as usize;
+        }
         self.sync_array_draft();
     }
 
+    /// Make `angle` (else the count) the field typing goes to; what was
+    /// typed in the other one is kept.
     fn set_array_field(&mut self, angle: bool) {
         self.commit_array_typed();
+        self.typed_open = false;
         self.array_field_angle = angle;
         self.sync_array_draft();
     }
@@ -820,7 +844,7 @@ impl KerfApp {
     /// The array tag's text and where its two fields (count, angle) sit in it
     /// (byte ranges).
     fn array_tag_text(&self) -> (String, std::ops::Range<usize>, std::ops::Range<usize>) {
-        let typing = !self.typed.is_empty() && !self.typed.contains(',');
+        let typing = (!self.typed.is_empty() || self.typed_open) && !self.typed.contains(',');
         let count = if typing && !self.array_field_angle { format!("{}▏", self.typed) } else { self.draft.count.to_string() };
         let angle = if typing && self.array_field_angle { format!("{}▏°", self.typed) } else { format!("{}°", trim_num(self.draft.angle.to_degrees())) };
         let mut t = count.clone();
@@ -829,7 +853,7 @@ impl KerfApp {
         let a0 = t.len();
         t.push_str(&angle);
         let a = a0..t.len();
-        t.push_str("   ↑↓ count · ⇥ angle");
+        t.push_str(if self.array_field_angle { "   ↑↓ angle" } else { "   ↑↓ count" });
         (t, c, a)
     }
 
@@ -897,6 +921,7 @@ impl KerfApp {
     }
 
     fn cancel_draft(&mut self) {
+        self.typed_open = false;
         self.draft = Draft::default();
         self.draft_redo.clear();
         self.typed.clear();
@@ -905,6 +930,20 @@ impl KerfApp {
     /// A point was placed by hand or by typing: the redo trail is stale.
     fn point_placed(&mut self) {
         self.draft_redo.clear();
+        self.typed_open = false;
+    }
+
+    /// The tool is showing a tag of values being set (not just drawing points).
+    fn value_tag_tool(&self) -> bool {
+        let n = self.draft.points.len();
+        match self.tool {
+            Tool::Array | Tool::Scale => n >= 1,
+            Tool::Rotate | Tool::Revolve => n == 2,
+            Tool::Primitive(p) if p.is_pipe() => !self.draft.targets.is_empty(),
+            Tool::Primitive(p) => p.stage(&self.draft) == Stage::Height,
+            Tool::Extrude => self.draft.extrude.is_some(),
+            _ => false,
+        }
     }
 
     /// Tools that take a typed value.
@@ -1090,9 +1129,20 @@ impl KerfApp {
     // ---- input -----------------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Only the command box takes keyboard focus. egui's Tab moves focus
+        // between widgets (toolbar buttons, tag fields), which would swallow
+        // typed values; Tab means something to the tools instead.
+        if let Some(f) = ctx.memory(|m| m.focused()) {
+            if Some(f) != self.command_id {
+                ctx.memory_mut(|m| m.surrender_focus(f));
+            }
+        }
         let typing = ctx.egui_wants_keyboard_input();
         let has_typed = !self.typed.is_empty();
         let takes_typing = self.takes_typing();
+        if !takes_typing {
+            self.typed_open = false;
+        }
         // Rotate/Revolve angles can be words: pi/2, 1.5rad, 90deg.
         let angle_input = (matches!(self.tool, Tool::Rotate | Tool::Revolve) || (self.tool == Tool::Array && self.array_field_angle)) && takes_typing;
         let cmd = Modifiers::COMMAND;
@@ -1150,15 +1200,64 @@ impl KerfApp {
                         };
                         if !t.is_empty() && t.chars().all(ok) {
                             let t = t.clone();
-                            actions.push(Box::new(move |s| s.typed.push_str(&t)));
+                            actions.push(Box::new(move |s| {
+                                s.typed.push_str(&t);
+                                s.typed_open = false;
+                            }));
                         }
                     }
+                }
+            }
+            // Polar array's tag, all its keys in one place (before anything
+            // generic can take them): Tab / Shift+Tab switch count <-> angle,
+            // typing goes to the active field, Backspace edits it (never
+            // closes anything), arrows step the count, Enter places, Esc
+            // cancels the whole operation.
+            if self.tool == Tool::Array && !self.draft.points.is_empty() {
+                if i.consume_key(Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                    actions.push(Box::new(|s| s.set_array_field(!s.array_field_angle)));
+                }
+                // Shift first: a plain arrow match would also take Shift+arrow.
+                for (mods, key, by) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, 10),
+                    (Modifiers::SHIFT, Key::ArrowDown, -10),
+                    (Modifiers::NONE, Key::ArrowUp, 1),
+                    (Modifiers::NONE, Key::ArrowDown, -1),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_array_field(by)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        s.typed.pop();
+                        s.typed_open = s.typed.is_empty();
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| {
+                        s.sync_array_draft();
+                        s.typed.clear();
+                        s.typed_open = false;
+                        let step = tools::array_step(&s.draft);
+                        s.handle_step(step);
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| {
+                        s.typed.clear();
+                        s.typed_open = false;
+                        s.set_tool(Tool::Select);
+                        s.say("Polar array cancelled", false);
+                    }));
                 }
             }
             if has_typed {
                 if i.consume_key(Modifiers::NONE, Key::Backspace) {
                     actions.push(Box::new(|s| {
                         s.typed.pop();
+                        // Emptied: keep the tag up with an empty field (Esc closes it).
+                        s.typed_open = s.typed.is_empty();
                         // Fillet/Chamfer: emptying the entry shows "-", not the old size.
                         if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
                             s.corner_editing = true;
@@ -1172,11 +1271,6 @@ impl KerfApp {
                         if matches!(s.tool, Tool::Primitive(p) if p.is_pipe()) {
                             let view = s.draft.plane.unwrap_or(s.cameras[s.active].kind);
                             s.pipe_click(view);
-                        } else if s.tool == Tool::Array && !s.draft.points.is_empty() {
-                            s.sync_array_draft();
-                            s.typed.clear();
-                            let step = tools::array_step(&s.draft);
-                            s.handle_step(step);
                         } else if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
                             if s.edge_pick.is_some() { s.apply_edges() } else { s.apply_corner() }
                         } else if s.tool == Tool::Scale && !s.draft.points.is_empty() {
@@ -1196,9 +1290,28 @@ impl KerfApp {
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
                     actions.push(Box::new(|s| {
                         s.typed.clear();
+                        s.typed_open = false;
                         s.corner_editing = false;
                         s.corner_drag = None;
                         s.corner_pinned = None;
+                    }));
+                }
+            }
+            // A tool showing a value tag: Backspace on its empty field opens
+            // it for typing; it never takes back points or deletes things.
+            if !has_typed && !self.typed_open && self.value_tag_tool() && i.consume_key(Modifiers::NONE, Key::Backspace) {
+                actions.push(Box::new(|s| s.typed_open = true));
+            }
+            // An entry backspaced to empty: Backspace does nothing more (it
+            // mustn't delete the selection), Esc closes the entry only.
+            if !has_typed && self.typed_open {
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|_| {}));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| {
+                        s.typed_open = false;
+                        s.corner_editing = false;
                     }));
                 }
             }
@@ -1286,22 +1399,6 @@ impl KerfApp {
                     }));
                 }
             }
-            if self.tool == Tool::Array && !self.draft.points.is_empty() {
-                // Shift first: a plain arrow match would also take Shift+arrow.
-                for (mods, key, by) in [
-                    (Modifiers::SHIFT, Key::ArrowUp, 10),
-                    (Modifiers::SHIFT, Key::ArrowDown, -10),
-                    (Modifiers::NONE, Key::ArrowUp, 1),
-                    (Modifiers::NONE, Key::ArrowDown, -1),
-                ] {
-                    if i.consume_key(mods, key) {
-                        actions.push(Box::new(move |s| s.step_array_count(by)));
-                    }
-                }
-                if i.consume_key(Modifiers::NONE, Key::Tab) {
-                    actions.push(Box::new(|s| s.set_array_field(!s.array_field_angle)));
-                }
-            }
             if self.tool == Tool::Polygon {
                 if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
                     actions.push(Box::new(|s| s.poly_sides = (s.poly_sides + 1).min(64)));
@@ -1323,14 +1420,6 @@ impl KerfApp {
             // Uneven chamfer on solid edges: Tab swaps which face gets which distance.
             if self.tool == Tool::Chamfer && self.edge_pick.is_some() && i.consume_key(Modifiers::NONE, Key::Tab) {
                 actions.push(Box::new(|s| s.swap_chamfer()));
-            }
-            // Polar array with nothing typed: Enter repeats the last count.
-            if self.tool == Tool::Array && !has_typed && !self.draft.points.is_empty() && i.consume_key(Modifiers::NONE, Key::Enter) {
-                actions.push(Box::new(|s| {
-                    s.sync_array_draft();
-                    let step = tools::array_step(&s.draft);
-                    s.handle_step(step);
-                }));
             }
             let piping = matches!(self.tool, Tool::Primitive(p) if p.is_pipe());
             if piping && i.consume_key(Modifiers::NONE, Key::Tab) {
@@ -1528,6 +1617,7 @@ impl KerfApp {
 
         let edit_rect = Rect::from_min_max(rect.min + vec2(32.0, 0.0), Pos2::new(chip.min.x - 6.0, rect.max.y));
         let id = ui.scope_id().with("command");
+        self.command_id = Some(id);
         // Suggestions for the word being typed (before any arguments).
         let focused = ui.memory(|m| m.has_focus(id));
         let word = self.command_text.trim_start().to_ascii_lowercase();
@@ -1573,6 +1663,18 @@ impl KerfApp {
                 .align(Align2::LEFT_CENTER)
                 .margin(egui::Margin::ZERO),
         );
+        // Focus only by a click or ⌘K, never by egui's Tab (Tab belongs to
+        // the tools: typing after it must reach the tool's tag).
+        let pointer = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down());
+        if resp.clicked() || self.focus_command {
+            self.command_wanted = true;
+        }
+        if resp.gained_focus() && !self.command_wanted && !pointer {
+            resp.surrender_focus();
+        }
+        if resp.lost_focus() {
+            self.command_wanted = false;
+        }
         if self.focus_command {
             resp.request_focus();
             // Put the caret after any seeded text.
@@ -1589,6 +1691,7 @@ impl KerfApp {
             // Stay in the box for more commands, unless a tool just started
             // (then keys go to it: typed lengths, Esc...).
             if self.tool == before {
+                self.command_wanted = true;
                 resp.request_focus();
             }
         }
@@ -2629,13 +2732,14 @@ impl KerfApp {
                     } else if let (Tool::Primitive(_), false) = (self.tool, self.draft.targets.is_empty()) {
                         // Pipe: its tag stays where it was placed (drawn below).
                         self.float_tag_at.get_or_insert((i, s + vec2(14.0, -34.0)));
-                    } else if !self.typed.is_empty() {
+                    } else if self.tool == Tool::Array && !self.draft.points.is_empty() {
+                        // Both fields stay on the tag while typing into one.
+                        let text = self.array_tag_text().0;
+                        self.float_tag(i, s, text);
+                    } else if !self.typed.is_empty() || self.typed_open {
                         self.float_tag(i, s, format!("{}▏  click to place", self.typed));
                     } else if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
                         self.float_tag(i, s, format!("{:.0}°", self.draft.angle.to_degrees()));
-                    } else if self.tool == Tool::Array && !self.draft.points.is_empty() {
-                        let text = self.array_tag_text().0;
-                        self.float_tag(i, s, text);
                     } else if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
                         self.float_tag(i, s, format!("{:.1}°", self.draft.angle.to_degrees()));
                     } else if self.tool == Tool::Mirror && self.draft.points.len() == 1 {
@@ -2807,7 +2911,7 @@ impl KerfApp {
                     0 => "r",
                     _ => "end r",
                 };
-                let value = if self.typed.is_empty() { format!("{:.2}", self.draft.height) } else { format!("{}▏", self.typed) };
+                let value = if self.typed.is_empty() && !self.typed_open { format!("{:.2}", self.draft.height) } else { format!("{}▏", self.typed) };
                 let (text, color) = match self.pipe_bad() {
                     Some((_, max)) => {
                         let max = max.map(|m| format!("  ≤{}", trim_num((m * 100.0).floor() / 100.0))).unwrap_or_else(|| "  too big".into());
@@ -2837,7 +2941,7 @@ impl KerfApp {
                         let h = painter.layout_no_wrap(full.clone(), font.clone(), color).size().y;
                         for (range, is_angle) in [(c, false), (a, true)] {
                             let rect = Rect::from_min_max(origin + vec2(width(range.start) - 2.0, -2.0), origin + vec2(width(range.end) + 2.0, h + 2.0));
-                            let resp = ui.interact(rect, ui.scope_id().with(("array-field", i, is_angle)), Sense::click()).on_hover_cursor(egui::CursorIcon::Text);
+                            let resp = ui.interact(rect, ui.scope_id().with(("array-field", i, is_angle)), Sense::CLICK).on_hover_cursor(egui::CursorIcon::Text);
                             if resp.hovered() {
                                 painter.rect_stroke(rect, 3, Stroke::new(1.0, Color32::from_white_alpha(90)), StrokeKind::Middle);
                                 self.corner_tag_held = true;
@@ -3447,7 +3551,7 @@ impl KerfApp {
         painter.rect_filled(r, 6, theme::TEXT);
         painter.galley(r.min + vec2(20.0, 4.0), galley, Color32::WHITE);
         let grip = Rect::from_min_size(r.min, vec2(16.0, r.height()));
-        let gresp = ui.interact(grip, ui.scope_id().with(("size-tag", pane)), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        let gresp = ui.interact(grip, ui.scope_id().with(("size-tag", pane)), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Grab);
         let dot = if gresp.hovered() || gresp.dragged() { Color32::WHITE } else { Color32::from_white_alpha(110) };
         for row in -1..=1 {
             for col in [-1.0, 1.0] {

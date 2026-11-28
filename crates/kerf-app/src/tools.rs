@@ -300,7 +300,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
         Tool::Measure => "Distance: click two points. Tab switches to angle (three points) and edge (hover, click). Backspace removes the last, Esc clears",
         Tool::Array => match n {
             0 => "Pick the center to spin copies around (the axis points out of this view)",
-            _ => "Type the count (↑↓ steps it, Shift by 10). Tab or click the angle on the tag to type it. Enter or click to place",
+            _ => "Type into the active field; ↑↓ steps it (count by 1, angle by 15°; Shift: 10 / 90°). Tab or click switches fields. Enter places, Esc cancels",
         },
         Tool::Scale => match n {
             0 => "Pick the base point (what stays put)",
