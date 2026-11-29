@@ -43,10 +43,12 @@ pub enum Tool {
     Chamfer,
     /// Copies of the selection spun around a center (polar array).
     Array,
+    /// Move the selection from a base point (typed distance locks it).
+    Move,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 20] = [
+    pub const ALL: [Tool; 21] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -67,6 +69,7 @@ impl Tool {
         Tool::Ellipse,
         Tool::Measure,
         Tool::Array,
+        Tool::Move,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -92,6 +95,7 @@ impl Tool {
             Tool::Fillet => "Fillet",
             Tool::Scale => "Scale",
             Tool::Array => "Polar array",
+            Tool::Move => "Move",
             Tool::Polygon => "Polygon",
             Tool::Ellipse => "Ellipse",
             Tool::Measure => "Measure",
@@ -115,6 +119,7 @@ impl Tool {
             Tool::Mirror => Icon::Mirror,
             Tool::Scale => Icon::Scale,
             Tool::Array => Icon::PolarArray,
+            Tool::Move => Icon::Move,
             Tool::Polygon => Icon::Polygon,
             Tool::Ellipse => Icon::Ellipse,
             Tool::Measure => Icon::Measure,
@@ -141,7 +146,7 @@ impl Tool {
             Tool::Boolean(_) => 'U',
             Tool::Scale => 'S',
             Tool::Measure => 'D',
-            Tool::Fillet | Tool::Chamfer | Tool::Polygon | Tool::Ellipse | Tool::Array => return None,
+            Tool::Fillet | Tool::Chamfer | Tool::Polygon | Tool::Ellipse | Tool::Array | Tool::Move => return None,
         })
     }
 }
@@ -223,6 +228,10 @@ pub struct Draft {
     pub factor_set: Option<f64>,
     /// Polar array: how many copies (and `angle`: the turn they span).
     pub count: usize,
+    /// Move: the live offset from the base point.
+    pub move_delta: DVec3,
+    /// Move: the distance once set (typed or stepped); unset, the cursor drives it.
+    pub dist_set: Option<f64>,
 }
 
 pub fn bool_icon(op: BoolOp) -> Icon {
@@ -315,6 +324,10 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Type a factor (1.5 = 150%) and click or Enter, or click a reference point",
             _ => "Move to scale, or type the reference's new length (or Tab to the factor). Click or Enter scales, Esc cancels",
         },
+        Tool::Move => match n {
+            0 => "Pick the base point (snaps to points)",
+            _ => "Move to place (Shift: straight along an axis or 45°), or type a distance to lock it and aim with the cursor. ↑↓ steps 1 (Shift 10). Click or Enter moves, Esc cancels",
+        },
         Tool::Rotate => match n {
             0 => "Pick the center of rotation",
             1 => "Pick a reference point (the starting direction)",
@@ -359,6 +372,23 @@ pub fn rect(a: DVec3, c: DVec3, plane: ViewKind) -> Option<Curve> {
 
 fn circle(center: DVec3, radius: f64, plane: ViewKind) -> Option<Curve> {
     (radius > 1e-9).then(|| Curve::Circle { center, normal: plane.plane_normal().abs(), radius })
+}
+
+/// Move: an offset `dist` long, aimed along `d` (along the view's right
+/// axis when `d` has no direction yet).
+pub fn move_lock(d: DVec3, dist: f64, plane: ViewKind) -> DVec3 {
+    d.try_normalize().unwrap_or(plane.plane_axes().0) * dist
+}
+
+/// Move with Shift: keep the offset on the view's plane, straight along an
+/// axis or at 45°.
+pub fn move_snap45(d: DVec3, plane: ViewKind) -> DVec3 {
+    let (r, u) = plane.plane_axes();
+    let (a, b) = (d.dot(r), d.dot(u));
+    let step = std::f64::consts::FRAC_PI_4;
+    let ang = (b.atan2(a) / step).round() * step;
+    let dir = r * ang.cos() + u * ang.sin();
+    dir * (a * ang.cos() + b * ang.sin())
 }
 
 /// Add a clicked point. Returns a command when the tool has what it needs.
@@ -419,6 +449,20 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // ids are filled in from the selection by the app.
             _ => Step::Done(Command::Scale { ids: vec![], center: d.points[0], factor: d.factor }),
         };
+    }
+    if tool == Tool::Move {
+        d.plane.get_or_insert(view);
+        if d.points.is_empty() {
+            d.points.push(p);
+            d.move_delta = DVec3::ZERO;
+            return Step::Continue;
+        }
+        let delta = p - d.points[0];
+        if delta.length() < 1e-9 {
+            return Step::Invalid("Move away from the base point first".into());
+        }
+        // ids are filled in from the selection by the app.
+        return Step::Done(Command::Move { ids: vec![], delta });
     }
     if tool == Tool::Rotate {
         let view = *d.plane.get_or_insert(view);
@@ -504,7 +548,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure | Tool::Array => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure | Tool::Array | Tool::Move => {}
     }
     Step::Continue
 }
@@ -1646,6 +1690,21 @@ mod pen_tests {
             panic!()
         };
         assert!(!keep);
+    }
+
+    #[test]
+    fn move_steps() {
+        let mut d = Draft::default();
+        assert!(matches!(add_point(Tool::Move, &mut d, v(1.0, 1.0), ViewKind::Top, 1e-9), Step::Continue));
+        assert!(matches!(add_point(Tool::Move, &mut d, v(1.0, 1.0), ViewKind::Top, 1e-9), Step::Invalid(_)));
+        let Step::Done(Command::Move { delta, .. }) = add_point(Tool::Move, &mut d, v(4.0, 5.0), ViewKind::Top, 1e-9) else { panic!() };
+        assert!(delta.distance(DVec3::new(3.0, 4.0, 0.0)) < 1e-12);
+        // A typed distance keeps the cursor's direction.
+        assert!(move_lock(DVec3::new(3.0, 4.0, 0.0), 10.0, ViewKind::Top).distance(DVec3::new(6.0, 8.0, 0.0)) < 1e-12);
+        assert!(move_lock(DVec3::ZERO, 2.0, ViewKind::Top).distance(DVec3::new(2.0, 0.0, 0.0)) < 1e-12);
+        // Shift: nearly along x becomes exactly along x.
+        let s = move_snap45(DVec3::new(10.0, 0.5, 0.0), ViewKind::Top);
+        assert!(s.distance(DVec3::new(10.0, 0.0, 0.0)) < 1e-12, "{s:?}");
     }
 
     #[test]

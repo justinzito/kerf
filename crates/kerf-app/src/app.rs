@@ -35,23 +35,32 @@ const TOP_BAR_HEIGHT: f32 = 44.0;
 enum Group {
     Prim,
     Bool,
-    /// Rectangle / Polygon.
+    /// Rectangle / Circle / Polygon / Ellipse.
     Rect,
-    /// Circle / Ellipse.
-    Round,
     /// Fillet / Chamfer.
     Edge,
     /// Join / Explode (actions on the selected curves, not tools).
     Ops,
+    /// Move / Scale.
+    Xform,
+    /// Rotate / Mirror / Polar array.
+    Turn,
+    /// Extrude / Revolve.
+    Sweep,
+    /// Polyline / Bezier.
+    Line,
 }
 
 impl Group {
     /// The tools in a simple tool group (not primitives or booleans).
     fn tools(self) -> &'static [Tool] {
         match self {
-            Group::Rect => &[Tool::Rectangle, Tool::Polygon],
-            Group::Round => &[Tool::Circle, Tool::Ellipse],
+            Group::Rect => &[Tool::Rectangle, Tool::Circle, Tool::Polygon, Tool::Ellipse],
             Group::Edge => &[Tool::Fillet, Tool::Chamfer],
+            Group::Xform => &[Tool::Move, Tool::Scale],
+            Group::Turn => &[Tool::Rotate, Tool::Mirror, Tool::Array],
+            Group::Sweep => &[Tool::Extrude, Tool::Revolve],
+            Group::Line => &[Tool::Polyline, Tool::Curve],
             Group::Prim | Group::Bool | Group::Ops => &[],
         }
     }
@@ -59,7 +68,10 @@ impl Group {
     fn index(self) -> usize {
         match self {
             Group::Rect => 0,
-            Group::Round => 1,
+            Group::Xform => 3,
+            Group::Turn => 4,
+            Group::Sweep => 5,
+            Group::Line => 6,
             _ => 2,
         }
     }
@@ -203,9 +215,13 @@ pub struct KerfApp {
     /// The primitive the toolbar button makes (its flyout changes it).
     prim: Prim,
     /// The tool each two-tool toolbar button shows (Rect, Round, Edge groups).
-    group_pick: [Tool; 3],
+    group_pick: [Tool; 7],
     /// Join/Explode button: which action it shows (false = Join).
     ops_explode: bool,
+    /// The Trim / Join / Explode button shows Trim (else Join or Explode).
+    ops_trim: bool,
+    /// The flyout button the primary button went down on (until it's released).
+    flyout_press_on: Option<Group>,
     /// The boolean the toolbar's boolean button runs (its flyout picks another).
     bool_op: BoolOp,
     /// Which toolbar flyout `prim_menu` is showing.
@@ -367,8 +383,10 @@ impl KerfApp {
             frame_keys: [0; 4],
             tool: Tool::Select,
             prim: Prim::Box,
-            group_pick: [Tool::Rectangle, Tool::Circle, Tool::Fillet],
+            group_pick: [Tool::Rectangle, Tool::Circle, Tool::Fillet, Tool::Move, Tool::Rotate, Tool::Extrude, Tool::Polyline],
             ops_explode: false,
+            ops_trim: true,
+            flyout_press_on: None,
             bool_op: BoolOp::Union,
             menu_group: Group::Prim,
             prim_menu: None,
@@ -694,10 +712,13 @@ impl KerfApp {
             self.annot_version += 1;
         }
         // The pen always comes with its palette (N or the pencil).
-        for g in [Group::Rect, Group::Round, Group::Edge] {
+        for g in [Group::Rect, Group::Edge, Group::Xform, Group::Turn, Group::Sweep, Group::Line] {
             if g.tools().contains(&tool) {
                 self.group_pick[g.index()] = tool;
             }
+        }
+        if tool == Tool::Trim {
+            self.ops_trim = true;
         }
         self.corner_editing = false;
         self.corner_pinned = None;
@@ -734,6 +755,10 @@ impl KerfApp {
         }
         if tool == Tool::Scale && self.selection.is_empty() {
             self.say("Select what to scale first, then pick Scale", true);
+            return;
+        }
+        if tool == Tool::Move && self.selection.is_empty() {
+            self.say("Select what to move first, then pick Move", true);
             return;
         }
         if tool == Tool::Array && self.selection.is_empty() {
@@ -897,6 +922,14 @@ impl KerfApp {
                 fields.push(Field { label: "Factor", value: factor, active: on_factor, bad: false });
                 let hint = if r.is_none() { "or click a reference point".into() } else { "↑↓ steps".into() };
                 Some(Spec { title: "Scale", fields, chips: vec![], hint })
+            }
+            Tool::Move if self.draft.points.len() == 1 => {
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let d = self.draft.move_delta;
+                let value = if typing { format!("{}▏", self.typed) } else { trim_num((d.length() * 1000.0).round() / 1000.0) };
+                let r = |v: f64| trim_num((v * 1000.0).round() / 1000.0);
+                let hint = format!("dx {}  dy {}  dz {}", r(d.x), r(d.y), r(d.z));
+                Some(Spec { title: "Move", fields: vec![Field { label: "Distance", value, active: true, bad: false }], chips: vec![], hint })
             }
             Tool::Rotate if self.draft.points.len() == 2 => {
                 let typing = !self.typed.is_empty() || self.typed_open;
@@ -1071,6 +1104,35 @@ impl KerfApp {
     }
 
     /// Rotate: arrows step the angle to the next multiple of `by` degrees.
+    /// Move: the distance typed, else the one set, else none (the cursor).
+    fn move_dist(&self) -> Option<f64> {
+        self.typed.trim().parse::<f64>().ok().or(self.draft.dist_set)
+    }
+
+    /// Move: arrows step the distance to the next whole step.
+    fn step_move(&mut self, by: f64) {
+        let cur = self.move_dist().unwrap_or(self.draft.move_delta.length());
+        self.typed.clear();
+        let step = by.abs();
+        let next = if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+        let next = next.max(0.0);
+        self.draft.dist_set = Some(next);
+        self.draft.move_delta = tools::move_lock(self.draft.move_delta, next, self.draft.plane.unwrap_or(ViewKind::Top));
+    }
+
+    /// Move: place the selection at the live offset.
+    fn move_done(&mut self) {
+        if let Some(d) = self.move_dist() {
+            self.draft.move_delta = tools::move_lock(self.draft.move_delta, d, self.draft.plane.unwrap_or(ViewKind::Top));
+        }
+        self.typed.clear();
+        if self.draft.move_delta.length() < 1e-9 {
+            self.say("Move away from the base point first (or type a distance)", true);
+            return;
+        }
+        self.handle_step(Step::Done(Command::Move { ids: vec![], delta: self.draft.move_delta }));
+    }
+
     fn step_rotate(&mut self, by: f64) {
         let cur = match kerf_core::xform::parse_angle(&self.typed) {
             Ok(a) if !self.typed.trim().is_empty() => a,
@@ -1123,6 +1185,7 @@ impl KerfApp {
         let n = self.draft.points.len();
         match self.tool {
             Tool::Array | Tool::Scale => n >= 1,
+            Tool::Move => n == 1,
             Tool::Rotate | Tool::Revolve => n == 2,
             Tool::Primitive(p) if p.is_pipe() => !self.draft.targets.is_empty(),
             Tool::Primitive(p) => p.stage(&self.draft) == Stage::Height,
@@ -1141,6 +1204,7 @@ impl KerfApp {
             Tool::Primitive(_) => !self.draft.points.is_empty(),
             Tool::Rotate | Tool::Revolve => self.draft.points.len() == 2,
             Tool::Scale => !self.draft.points.is_empty(),
+            Tool::Move => self.draft.points.len() == 1,
             Tool::Array => !self.draft.points.is_empty(),
             Tool::Polygon | Tool::Ellipse => !self.draft.points.is_empty(),
             Tool::Fillet | Tool::Chamfer => true,
@@ -1167,6 +1231,7 @@ impl KerfApp {
             Step::Done(Command::Scale { ids, center, factor }) if ids.is_empty() => {
                 Step::Done(Command::Scale { ids: self.selection.iter().copied().collect(), center, factor })
             }
+            Step::Done(Command::Move { ids, delta }) if ids.is_empty() => Step::Done(Command::Move { ids: self.selection.iter().copied().collect(), delta }),
             Step::Done(Command::Rotate { ids, center, axis, angle }) if ids.is_empty() => {
                 Step::Done(Command::Rotate { ids: self.selection.iter().copied().collect(), center, axis, angle })
             }
@@ -1190,7 +1255,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Polygon | Tool::Ellipse | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale);
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Polygon | Tool::Ellipse | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale | Tool::Move);
                 if let (Tool::Array, Some(outcome)) = (self.tool, &outcome) {
                     // The originals stay selected, with any curve copies added.
                     if let Outcome::Changed { created, .. } = outcome {
@@ -1273,6 +1338,7 @@ impl KerfApp {
     /// Join or Explode the selected curves; the toolbar button then shows it.
     fn run_op(&mut self, explode: bool) {
         self.ops_explode = explode;
+        self.ops_trim = false;
         if explode {
             self.explode_selection();
         } else {
@@ -1457,6 +1523,37 @@ impl KerfApp {
                 }
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
                     actions.push(Box::new(|s| s.scale_typed()));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
+            // Move's input box (one field, the distance): typing locks it
+            // (the cursor still aims), arrows step 1 (Shift 10), Backspace
+            // edits (on an empty field: back to the cursor), Enter moves,
+            // Esc cancels.
+            if self.tool == Tool::Move && self.draft.points.len() == 1 {
+                i.consume_key(Modifiers::SHIFT, Key::Tab);
+                i.consume_key(Modifiers::NONE, Key::Tab);
+                for (mods, key, by) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, 10.0),
+                    (Modifiers::SHIFT, Key::ArrowDown, -10.0),
+                    (Modifiers::NONE, Key::ArrowUp, 1.0),
+                    (Modifiers::NONE, Key::ArrowDown, -1.0),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_move(by)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() {
+                            s.draft.dist_set = None;
+                        }
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| s.move_done()));
                 }
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
                     actions.push(Box::new(|s| s.cancel_tool()));
@@ -2017,24 +2114,17 @@ impl KerfApp {
             };
             tool_btn(self, ui, Tool::Select);
             widgets::hdivider(ui);
-            for t in [Tool::Polyline, Tool::Curve] {
-                tool_btn(self, ui, t);
-            }
+            self.flyout_button(ui, Group::Line);
             self.flyout_button(ui, Group::Rect);
-            self.flyout_button(ui, Group::Round);
             self.primitive_button(ui);
             self.flyout_button(ui, Group::Edge);
             widgets::hdivider(ui);
-            tool_btn(self, ui, Tool::Trim);
             self.flyout_button(ui, Group::Ops);
             widgets::hdivider(ui);
-            tool_btn(self, ui, Tool::Rotate);
-            tool_btn(self, ui, Tool::Mirror);
-            tool_btn(self, ui, Tool::Scale);
-            tool_btn(self, ui, Tool::Array);
+            self.flyout_button(ui, Group::Xform);
+            self.flyout_button(ui, Group::Turn);
             widgets::hdivider(ui);
-            tool_btn(self, ui, Tool::Extrude);
-            tool_btn(self, ui, Tool::Revolve);
+            self.flyout_button(ui, Group::Sweep);
             widgets::hdivider(ui);
             self.flyout_button(ui, Group::Bool);
             widgets::hdivider(ui);
@@ -2373,6 +2463,23 @@ impl KerfApp {
                 if self.tool == Tool::Scale && !self.draft.points.is_empty() {
                     self.draft.factor = self.scale_factor(cursor_point);
                 }
+                if self.tool == Tool::Move && self.draft.points.len() == 1 {
+                    let base = self.draft.points[0];
+                    let plane = self.draft.plane.unwrap_or(cam.kind);
+                    // Aim at the snapped cursor (so you can land on a point);
+                    // with Shift, the raw cursor locked to an axis or 45°.
+                    let aim = if shift { None } else { cursor_point };
+                    if let Some(q) = aim.or_else(|| cam.plane_point_at(px, size, base)) {
+                        let mut d = q - base;
+                        if shift {
+                            d = tools::move_snap45(d, plane);
+                        }
+                        self.draft.move_delta = match self.move_dist() {
+                            Some(dist) => tools::move_lock(d, dist, plane),
+                            None => d,
+                        };
+                    }
+                }
                 if self.tool == Tool::Measure {
                     self.measure_hover = if self.measure_mode == measure::Mode::Edge {
                         let occlude = self.modes[i] == DisplayMode::Shaded;
@@ -2584,6 +2691,7 @@ impl KerfApp {
                 }
                 Tool::Scale if self.draft.points.len() == 1 && (!self.typed.trim().is_empty() || self.draft.factor_set.is_some()) => self.scale_typed(),
                 Tool::Measure => self.measure_click(cursor_point),
+                Tool::Move if self.draft.points.len() == 1 => self.move_done(),
                 tool => {
                     if let Some(p) = self.typed_target().or(cursor_point) {
                         let close_tol = cam.units_per_pixel(size) * 10.0;
@@ -2964,7 +3072,7 @@ impl KerfApp {
                         }
                     }
                     let height_step = matches!(self.tool, Tool::Primitive(p) if p.stage(&self.draft) == Stage::Height);
-                    if self.tool == Tool::Scale && !self.draft.points.is_empty() {
+                    if matches!(self.tool, Tool::Scale | Tool::Move) && !self.draft.points.is_empty() {
                         // Its values are in the input box.
                     } else if let (Tool::Primitive(_), false) = (self.tool, self.draft.targets.is_empty()) {
                         // Pipe: its values are in the input box.
@@ -3309,11 +3417,18 @@ impl KerfApp {
     /// A toolbar button that runs its group's current tool on click, and
     /// opens the group's menu when held or right-clicked.
     fn flyout_button(&mut self, ui: &mut egui::Ui, group: Group) {
+        if group == Group::Ops && self.ops_trim {
+            let resp = IconButton::new(Icon::Trim, "Trim  T\nHold or right-click for Join, Explode").tool().strong(self.tool == Tool::Trim).show(ui);
+            if self.flyout_press(ui, &resp, group) {
+                self.set_tool(Tool::Trim);
+            }
+            return;
+        }
         if group == Group::Ops {
             let (icon, tip) = if self.ops_explode {
-                (Icon::Explode, "Explode selected curves or arrays  X\nHold or right-click for Join")
+                (Icon::Explode, "Explode selected curves or arrays  X\nHold or right-click for Trim, Join")
             } else {
-                (Icon::Join, "Join selected curves  J\nHold or right-click for Explode")
+                (Icon::Join, "Join selected curves  J\nHold or right-click for Trim, Explode")
             };
             let resp = IconButton::new(icon, tip).tool().show(ui);
             if self.flyout_press(ui, &resp, group) {
@@ -3344,9 +3459,23 @@ impl KerfApp {
             theme::MUTED,
             Stroke::NONE,
         ));
-        if resp.is_pointer_button_down_on() {
+        // A press on this button is remembered while the button stays down:
+        // egui stops counting it as "down on" the button once the pointer
+        // leaves, and dragging off to the right should open the menu at once.
+        let down = ui.input(|i| i.pointer.primary_down());
+        if resp.is_pointer_button_down_on() && self.flyout_press_on.is_none() {
+            self.flyout_press_on = Some(group);
+        }
+        if !down {
+            self.flyout_press_on = None;
+        }
+        if self.flyout_press_on == Some(group) && down {
             let held = ui.input(|i| i.pointer.press_start_time().map(|t| i.time - t)).unwrap_or(0.0);
-            if held > 0.4 && self.prim_menu.is_none() {
+            let dragged_right = ui.input(|i| match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+                (Some(o), Some(p)) => p.x - o.x > 8.0,
+                _ => false,
+            });
+            if (held > 0.4 || dragged_right) && self.prim_menu.is_none() {
                 self.prim_menu = Some(r.right_top() + vec2(6.0, 0.0));
                 self.prim_menu_held = true;
                 self.menu_group = group;
@@ -3373,7 +3502,10 @@ impl KerfApp {
                 BoolOp::ALL.iter().map(|o| (tools::bool_icon(*o), o.name())).collect(),
                 BoolOp::ALL.iter().position(|o| *o == self.bool_op).unwrap_or(0),
             ),
-            Group::Ops => (vec![(Icon::Join, "Join  J"), (Icon::Explode, "Explode  X")], self.ops_explode as usize),
+            Group::Ops => (
+                vec![(Icon::Trim, "Trim  T"), (Icon::Join, "Join  J"), (Icon::Explode, "Explode  X")],
+                if self.ops_trim { 0 } else { 1 + self.ops_explode as usize },
+            ),
             g => (
                 g.tools().iter().map(|t| (t.icon(), t.name())).collect(),
                 g.tools().iter().position(|t| *t == self.group_pick[g.index()]).unwrap_or(0),
@@ -3420,7 +3552,8 @@ impl KerfApp {
                     self.bool_op = BoolOp::ALL[k];
                     self.set_tool(Tool::Boolean(self.bool_op));
                 }
-                Group::Ops => self.run_op(k == 1),
+                Group::Ops if k == 0 => self.set_tool(Tool::Trim),
+                Group::Ops => self.run_op(k == 2),
                 g => self.set_tool(g.tools()[k]),
             }
             return;
@@ -4519,6 +4652,9 @@ impl KerfApp {
                 let x = kerf_core::xform::Xform::scaling(self.draft.points[0], self.draft.factor);
                 Preview { xform: Some((self.selection.clone(), x)), ..Preview::default() }
             }
+            Some(Drag::Box { .. }) | None if self.tool == Tool::Move && self.draft.points.len() == 1 && self.draft.move_delta.length() > 1e-9 => {
+                Preview { offset: Some((self.selection.clone(), self.draft.move_delta)), ..Preview::default() }
+            }
             Some(Drag::Box { .. }) | None if self.tool == Tool::Rotate && self.draft.points.len() == 2 => {
                 let axis = self.draft.plane.unwrap_or(ViewKind::Top).plane_normal();
                 let x = kerf_core::xform::Xform::rotation(self.draft.points[0], axis, self.draft.angle);
@@ -4754,7 +4890,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("recess", "Torx or hex drive socket", "recess torx T6 x,y,z depth | recess hex 2.5 x,y,z depth", None),
             e("fillet", "round a corner or solid edges", "fillet <id> r x,y | x,y,z …", Some(Tool::Fillet)),
             e("chamfer", "cut a corner or solid edges back", "chamfer <id> d x,y | x,y,z …", Some(Tool::Chamfer)),
-            e("move", "move objects", "move <ids> dx,dy[,dz]", None),
+            e("move", "move objects", "move <ids> dx,dy[,dz]", Some(Tool::Move)),
             e("copy", "copy objects with an offset", "copy <ids> dx,dy[,dz]", None),
             e("rotate", "rotate around a point", "rotate <ids> x,y angle [x|y|z]", Some(Tool::Rotate)),
             e("mirror", "mirror across a line", "mirror <ids> x,y x,y [x|y|z] [delete]", Some(Tool::Mirror)),
