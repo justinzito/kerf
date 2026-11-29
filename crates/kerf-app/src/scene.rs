@@ -29,6 +29,11 @@ impl TessCache {
         self.map.get(&obj.id).map(|(_, t)| t)
     }
 
+    /// The cached drawing of `obj`, without building it.
+    pub fn peek(&self, obj: &Object) -> Option<&Tessellation> {
+        self.map.get(&obj.id).and_then(|(_, t)| t.as_ref().ok())
+    }
+
     pub fn retain(&mut self, doc: &Document) {
         self.map.retain(|id, _| doc.get(*id).is_some());
     }
@@ -53,6 +58,9 @@ pub struct Preview {
     /// Draw the transformed objects as extra copies, leaving the originals
     /// in place (Mirror keeping the original).
     pub copy: bool,
+    /// Extra copies of these objects, one per transform (a polar array's
+    /// ghosts), drawn as ordinary unselected objects.
+    pub copies: Option<(BTreeSet<ObjectId>, Vec<kerf_core::xform::Xform>)>,
 }
 
 impl Preview {
@@ -84,12 +92,22 @@ pub fn build(
     let mut s = SceneData::default();
     let mut errors = Vec::new();
     for obj in &doc.objects {
-        let passes = match preview.xform_of(obj.id) {
+        let mut passes = match preview.xform_of(obj.id) {
             Some(x) if preview.copy => vec![None, Some(x)],
             xf => vec![xf],
         };
-        for xf in passes {
-            let selected = selection.contains(&obj.id);
+        let mut ghosts_from = usize::MAX;
+        if let Some((ids, xs)) = &preview.copies {
+            if ids.contains(&obj.id) {
+                ghosts_from = passes.len();
+                passes.extend(xs.iter().map(|x| Some(*x)));
+            }
+        }
+        for (pass, xf) in passes.into_iter().enumerate() {
+            // Copies (a mirror kept beside its original, an array's ghosts)
+            // look like ordinary objects, not more of the selection.
+            let ghost = pass >= ghosts_from || (preview.copy && xf.is_some());
+            let selected = selection.contains(&obj.id) && !ghost;
             let hovered = hover == Some(obj.id) && !selected;
             let marked = marked.contains(&obj.id) && !selected;
             let off = preview.offset_of(obj.id);
@@ -488,5 +506,30 @@ mod grid_tests {
         assert!([20.0, 50.0].contains(&len), "{len}");
         assert_eq!(format_mm(0.5), "0.5 mm");
         assert_eq!(format_mm(10.0), "10 mm");
+    }
+}
+
+#[cfg(test)]
+mod copies_tests {
+    use super::*;
+
+    #[test]
+    fn array_ghosts_are_shaded_copies() {
+        let mut d = Document::new();
+        let cmd = kerf_core::command::parse("sphere 10,0 2", &d).unwrap();
+        kerf_core::command::apply(cmd, &mut d).unwrap();
+        let id = d.objects[0].id;
+        let mut cache = TessCache::default();
+        let mut pc = TessCache::default();
+        let sel: BTreeSet<ObjectId> = [id].into();
+        let one = build(&d, &mut cache, &sel, None, &Preview::default(), false, &BTreeSet::new(), &mut pc).0;
+        let xs: Vec<_> = (1..5).map(|k| kerf_core::xform::Xform::rotation(DVec3::ZERO, DVec3::Z, k as f64 * 1.2)).collect();
+        let p = Preview { copies: Some((sel.clone(), xs)), ..Preview::default() };
+        let five = build(&d, &mut cache, &sel, None, &p, false, &BTreeSet::new(), &mut pc).0;
+        // A sphere has no edges to draw, so the ghosts must be meshes.
+        assert_eq!(five.indices.len(), 5 * one.indices.len());
+        // Only the original looks selected.
+        let selected = five.vertices.iter().filter(|v| v.color == [theme::FACE_SELECTED[0], theme::FACE_SELECTED[1], theme::FACE_SELECTED[2]]).count();
+        assert_eq!(selected, one.vertices.len());
     }
 }

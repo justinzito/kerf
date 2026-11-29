@@ -111,6 +111,14 @@ struct Message {
     at: Instant,
 }
 
+/// Rhino-style navigation (trying it, 2026-11-28; false restores the old
+/// scheme): left drag selects in every view; Perspective orbits with a
+/// two-finger swipe (Shift pans); right drag pans.
+const RHINO_NAV: bool = true;
+/// How fast a two-finger swipe turns the Perspective camera, relative to
+/// the old right-drag orbit (1.0 is the same speed). Lower is gentler.
+const SWIPE_ORBIT: f64 = 0.4;
+
 pub struct KerfApp {
     render_state: egui_wgpu::RenderState,
     renderer: Renderer,
@@ -303,6 +311,11 @@ pub struct KerfApp {
 impl KerfApp {
     pub fn new(cc: &eframe::CreationContext, path: Option<PathBuf>) -> anyhow::Result<Self> {
         theme::install(&cc.egui_ctx);
+        if RHINO_NAV {
+            // Shift + two-finger swipe pans in Perspective; egui would turn
+            // it into horizontal-only scrolling.
+            cc.egui_ctx.options_mut(|o| o.input_options.horizontal_scroll_modifier = Modifiers::NONE);
+        }
         let render_state = cc.wgpu_render_state.clone().ok_or_else(|| anyhow::anyhow!("wgpu is required"))?;
         let renderer = Renderer::new(&render_state.device);
         let mut app = Self {
@@ -2221,6 +2234,11 @@ impl KerfApp {
         let local = |p: Pos2| DVec2::new((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
 
         // --- navigation
+        // RHINO_NAV (Rhino on a Mac): left drag always selects; in
+        // Perspective a two-finger swipe orbits and Shift
+        // with it pans; flat views pan. Pinch zooms everywhere. Otherwise the
+        // old scheme: left drag orbits Perspective, ⌘-drag selects there,
+        // two-finger swipe pans.
         let (scroll, zoom, shift) = ui.input(|inp| (inp.smooth_scroll_delta, inp.zoom_delta(), inp.modifiers.shift));
         // Two-finger scroll pans (content follows the fingers); pinch zooms
         // at the cursor. egui reports ⌘ + scroll wheel as zoom too, so mouse
@@ -2231,7 +2249,13 @@ impl KerfApp {
                 self.cameras[i].zoom_at(zoom as f64, px, size);
             }
             if scroll != egui::Vec2::ZERO {
-                self.cameras[i].pan_pixels(DVec2::new(scroll.x as f64, scroll.y as f64), size);
+                let d = DVec2::new(scroll.x as f64, scroll.y as f64);
+                let cam = &mut self.cameras[i];
+                if RHINO_NAV && !cam.is_ortho() && !shift {
+                    cam.orbit(d * SWIPE_ORBIT);
+                } else {
+                    cam.pan_pixels(d, size);
+                }
             }
         }
         // Select tool: a drag that starts on a control point or an object edits it.
@@ -2272,12 +2296,13 @@ impl KerfApp {
         let delta = resp.drag_delta();
         let d = DVec2::new(delta.x as f64, delta.y as f64);
         let cam = &mut self.cameras[i];
-        // Right or middle drag pans in every view. In Perspective a left drag
+        // Right or middle drag pans in every view. (Old scheme only: in Perspective a left drag
         // orbits (clicks still select and draw), except while the pen is
         // pulling Bezier handles.
         if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
             cam.pan_pixels(d, size);
-        } else if resp.dragged_by(egui::PointerButton::Primary)
+        } else if !RHINO_NAV
+            && resp.dragged_by(egui::PointerButton::Primary)
             && !cam.is_ortho()
             && self.drag.is_none()
             && self.corner_drag.is_none()
@@ -2716,39 +2741,6 @@ impl KerfApp {
         let silhouette = self.sil_cache[i].1.clone();
         let mut overlay: Vec<Segment> = Vec::new();
         let cursor_here = self.cursor.filter(|c| c.0 == i).map(|c| c.1);
-        // Polar array: ghosts of the copies (the original is the first).
-        if let (Tool::Array, Some(&center)) = (self.tool, self.draft.points.first()) {
-            let n = self.draft.count;
-            if n >= 2 {
-                let axis = self.draft.plane.unwrap_or(cam.kind).plane_normal().abs();
-                let a = self.draft.angle;
-                let full = (a.abs() - std::f64::consts::TAU).abs() < 1e-9;
-                let step = if full { a / n as f64 } else { a / (n - 1) as f64 };
-                // Cap the ghost line count so huge arrays stay responsive.
-                let mut budget = 200_000usize;
-                for id in self.selection.clone() {
-                    let Some(obj) = self.doc.get(id).cloned() else { continue };
-                    let lines: Vec<Vec<DVec3>> = match &obj.kind {
-                        ObjectKind::Curve { curve } => vec![curve.sample(0.02)],
-                        ObjectKind::Solid { .. } => match self.cache.get(&obj) {
-                            Some(Ok(t)) => t.edges.iter().map(|e| e.iter().map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)).collect()).collect(),
-                            _ => vec![],
-                        },
-                    };
-                    for k in 1..n {
-                        let x = kerf_core::xform::Xform::rotation(center, axis, step * k as f64);
-                        for l in &lines {
-                            if budget < l.len() {
-                                break;
-                            }
-                            budget -= l.len();
-                            let pts: Vec<[f32; 3]> = l.iter().map(|p| x.point(*p)).map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
-                            render::polyline(&mut overlay, &pts, theme::PREVIEW, 0.75);
-                        }
-                    }
-                }
-            }
-        }
         // Claude's proposed change (`kerf try --show`), as a violet ghost, at
         // the selection stroke weights (scene.rs: curves 1.5, edges 1.25, isos 0.5).
         if let Some((_, gdoc, ids)) = &self.ghost {
@@ -4478,7 +4470,48 @@ impl KerfApp {
         })
     }
 
+    /// A polar array's ghost copies (the original is the first, so not here),
+    /// capped so a heavy part times many copies stays quick to draw.
+    fn array_ghosts(&self) -> Option<(BTreeSet<ObjectId>, Vec<kerf_core::xform::Xform>)> {
+        let &center = self.draft.points.first()?;
+        let n = self.draft.count;
+        if self.tool != Tool::Array || n < 2 {
+            return None;
+        }
+        let axis = self.draft.plane.unwrap_or(ViewKind::Top).plane_normal().abs();
+        let a = self.draft.angle;
+        let full = (a.abs() - std::f64::consts::TAU).abs() < 1e-9;
+        let step = if full { a / n as f64 } else { a / (n - 1) as f64 };
+        // Triangles per copy, from what's already drawn.
+        let tris: usize = self
+            .selection
+            .iter()
+            .filter_map(|id| self.cache_peek(*id))
+            .sum::<usize>()
+            .max(1);
+        let budget = 3_000_000 / tris;
+        let shown = (n - 1).min(budget.max(1));
+        // Spread the shown ones across the whole array if capped.
+        let xs = (0..shown)
+            .map(|j| 1 + j * (n - 1) / shown)
+            .map(|k| kerf_core::xform::Xform::rotation(center, axis, step * k as f64))
+            .collect();
+        Some((self.selection.clone(), xs))
+    }
+
+    /// How many triangles an object's current drawing has (0 if not built).
+    fn cache_peek(&self, id: ObjectId) -> Option<usize> {
+        let obj = self.doc.get(id)?;
+        match &obj.kind {
+            ObjectKind::Solid { .. } => self.cache.peek(obj).map(|t| t.indices.len() / 3),
+            ObjectKind::Curve { .. } => Some(1),
+        }
+    }
+
     fn preview(&self) -> Preview {
+        if let Some(copies) = self.array_ghosts() {
+            return Preview { copies: Some(copies), ..Preview::default() };
+        }
         match &self.drag {
             Some(Drag::Move { ids, delta, .. }) => Preview { offset: Some((ids.clone(), *delta)), ..Preview::default() },
             Some(Drag::Grip { id, current, .. }) => Preview { replace: Some((*id, current.clone())), ..Preview::default() },
@@ -4515,7 +4548,8 @@ impl KerfApp {
 
     /// Control point under the cursor first, then an object (selecting it
     /// if needed). Empty space starts a selection box in flat views, or in
-    /// Perspective with ⌘ held (a plain drag there orbits).
+    /// Perspective with ⌘ held (a plain drag there orbits), or anywhere with
+    /// RHINO_NAV.
     fn start_drag(&mut self, pane: usize, cam: &Camera, size: DVec2, px: DVec2, shift: bool, cmd: bool) -> Option<Drag> {
         for id in self.selection.clone().into_iter().filter(|_| self.show_points) {
             let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| o.kind.clone()) else { continue };
@@ -4526,7 +4560,7 @@ impl KerfApp {
             }
         }
         let Some(hit) = tools::pick_preferring(cam, size, px, &self.doc, &mut self.cache, &self.selection) else {
-            return (cam.is_ortho() || cmd).then(|| Drag::Box {
+            return (RHINO_NAV || cam.is_ortho() || cmd).then(|| Drag::Box {
                 pane,
                 start: px,
                 end: px,

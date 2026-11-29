@@ -320,7 +320,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Pick a reference point (the starting direction)",
             _ => "Move to rotate (Shift: 15° steps) or type the angle (degrees, or 1.5rad / pi/2); ↑↓ steps 15°. Click or Enter rotates, Esc cancels",
         },
-        Tool::Select => "Click to select, Shift adds. Drag a box to select what's fully inside (⌘-drag in Perspective). Drag objects to move, Shift keeps it on one axis.",
+        Tool::Select => "Click to select, Shift adds. Drag a box to select what's fully inside. Drag objects to move, Shift keeps it on one axis. Perspective: swipe two fingers to orbit, Shift to pan",
         Tool::Polyline => match n {
             0 => "Pick start point",
             1 => "Pick next point, or type a length (or x,y) and click",
