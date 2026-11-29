@@ -146,6 +146,9 @@ pub struct KerfApp {
     /// Polar array: typing goes to the angle (else the count). Tab or a click
     /// on the tag's field switches.
     array_field_angle: bool,
+    /// Scale, after the reference point: typing goes to the factor (else the
+    /// reference's new length).
+    scale_on_factor: bool,
     /// The typed entry was backspaced to empty: its tag stays up (showing an
     /// empty field) until Esc, more typing, or the value being used.
     typed_open: bool,
@@ -325,6 +328,7 @@ impl KerfApp {
             array_count: 6,
             array_angle: std::f64::consts::TAU,
             array_field_angle: false,
+            scale_on_factor: false,
             typed_open: false,
             command_id: None,
             command_wanted: false,
@@ -724,6 +728,7 @@ impl KerfApp {
             return;
         }
         self.array_field_angle = false;
+        self.scale_on_factor = false;
         if tool == Tool::Rotate && self.selection.is_empty() {
             self.say("Select what to rotate first, then pick Rotate", true);
             return;
@@ -865,6 +870,21 @@ impl KerfApp {
                     hint: if self.array_field_angle { "↑↓ angle".into() } else { "↑↓ count".into() },
                 })
             }
+            Tool::Scale if !self.draft.points.is_empty() => {
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let f = self.draft.factor_set.unwrap_or(self.draft.factor);
+                let r = self.scale_ref();
+                let on_factor = r.is_none() || self.scale_on_factor;
+                let factor = if typing && on_factor { format!("×{}▏", self.typed) } else { format!("×{}", trim_num(f)) };
+                let mut fields = Vec::new();
+                if let Some(r) = r {
+                    let len = if typing && !on_factor { format!("{}▏", self.typed) } else { trim_num(r * f) };
+                    fields.push(Field { label: "Length", value: len, active: !on_factor, bad: false });
+                }
+                fields.push(Field { label: "Factor", value: factor, active: on_factor, bad: false });
+                let hint = if r.is_none() { "or click a reference point".into() } else { "↑↓ steps".into() };
+                Some(Spec { title: "Scale", fields, chips: vec![], hint })
+            }
             Tool::Rotate if self.draft.points.len() == 2 => {
                 let typing = !self.typed.is_empty() || self.typed_open;
                 let value = if typing { format!("{}▏°", self.typed) } else { format!("{}°", trim_num((self.draft.angle.to_degrees() * 10.0).round() / 10.0)) };
@@ -915,6 +935,8 @@ impl KerfApp {
             match self.tool {
                 Tool::Array => self.set_array_field(k == 1),
                 Tool::Primitive(p) if p.is_pipe() => self.set_pipe_field(k),
+                // Length comes first once there's a reference point.
+                Tool::Scale => self.set_scale_field(self.scale_ref().is_none() || k == 1),
                 _ => {}
             }
         }
@@ -1397,6 +1419,36 @@ impl KerfApp {
                     actions.push(Box::new(|s| s.cancel_tool()));
                 }
             }
+            // Scale's input box: Factor (and, after a reference point, the
+            // reference's new Length). Same keys as the others.
+            if self.tool == Tool::Scale && !self.draft.points.is_empty() {
+                if i.consume_key(Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                    actions.push(Box::new(|s| s.set_scale_field(!s.scale_on_factor)));
+                }
+                for (mods, key, up, big) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, true, true),
+                    (Modifiers::SHIFT, Key::ArrowDown, false, true),
+                    (Modifiers::NONE, Key::ArrowUp, true, false),
+                    (Modifiers::NONE, Key::ArrowDown, false, false),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_scale(up, big)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() {
+                            s.draft.factor_set = None;
+                        }
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| s.scale_typed()));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
             // Rotate's input box (one field, the angle): typing sets it,
             // arrows step 15° (Shift 90°), Backspace edits (on an empty field:
             // back to the cursor), Enter rotates, Esc cancels.
@@ -1485,8 +1537,6 @@ impl KerfApp {
                     actions.push(Box::new(|s| {
                         if matches!(s.tool, Tool::Fillet | Tool::Chamfer) {
                             if s.edge_pick.is_some() { s.apply_edges() } else { s.apply_corner() }
-                        } else if s.tool == Tool::Scale && !s.draft.points.is_empty() {
-                            s.scale_typed();
                         } else if s.tool == Tool::Revolve && s.draft.points.len() == 2 {
                             if let Ok(a) = kerf_core::xform::parse_angle(&s.typed) {
                                 s.draft.angle = a;
@@ -2507,7 +2557,7 @@ impl KerfApp {
                         self.hover = None;
                     }
                 }
-                Tool::Scale if self.draft.points.len() == 1 && !self.typed.trim().is_empty() => self.scale_typed(),
+                Tool::Scale if self.draft.points.len() == 1 && (!self.typed.trim().is_empty() || self.draft.factor_set.is_some()) => self.scale_typed(),
                 Tool::Measure => self.measure_click(cursor_point),
                 tool => {
                     if let Some(p) = self.typed_target().or(cursor_point) {
@@ -2923,14 +2973,7 @@ impl KerfApp {
                     }
                     let height_step = matches!(self.tool, Tool::Primitive(p) if p.stage(&self.draft) == Stage::Height);
                     if self.tool == Tool::Scale && !self.draft.points.is_empty() {
-                        let f = self.draft.factor;
-                        let text = match (self.draft.points.len(), self.typed.is_empty()) {
-                            (1, true) => "type a factor, or pick a reference".to_string(),
-                            (1, false) => format!("× {}▏", self.typed),
-                            (_, true) => format!("× {f:.3}"),
-                            (_, false) => format!("{}▏  (× {f:.3})", self.typed),
-                        };
-                        self.float_tag(i, s, text);
+                        // Its values are in the input box.
                     } else if let (Tool::Primitive(_), false) = (self.tool, self.draft.targets.is_empty()) {
                         // Pipe: its values are in the input box.
                     } else if self.tool == Tool::Array && !self.draft.points.is_empty() {
@@ -3778,20 +3821,67 @@ impl KerfApp {
     fn scale_factor(&self, cursor: Option<DVec3>) -> f64 {
         let d = &self.draft;
         let typed = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0);
+        let on_length = d.points.len() >= 2 && !self.scale_on_factor;
         match (d.points.as_slice(), typed) {
-            ([_], Some(f)) => f,
+            ([c, r, ..], Some(len)) if on_length => len / c.distance(*r).max(1e-12),
+            (_, Some(f)) => f,
+            _ if d.factor_set.is_some() => d.factor_set.unwrap(),
             ([_], None) => 1.0,
-            ([c, r, ..], Some(len)) => len / c.distance(*r).max(1e-12),
             ([c, r, ..], None) => cursor.map_or(d.factor, |q| q.distance(*c) / c.distance(*r).max(1e-12)),
             _ => 1.0,
         }
     }
 
+    /// The scale's reference length (base to reference point), once picked.
+    fn scale_ref(&self) -> Option<f64> {
+        match self.draft.points.as_slice() {
+            [c, r, ..] => Some(c.distance(*r)),
+            _ => None,
+        }
+    }
+
+    /// Keep what's typed in the active scale field as the set factor.
+    fn commit_scale_field(&mut self) {
+        if self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0).is_some() {
+            self.draft.factor_set = Some(self.scale_factor(None));
+        }
+        self.typed.clear();
+    }
+
+    fn set_scale_field(&mut self, factor: bool) {
+        if self.draft.points.len() < 2 {
+            return;
+        }
+        self.commit_scale_field();
+        self.scale_on_factor = factor;
+    }
+
+    /// Arrows: the factor by 0.1 (Shift 1), the length by 1 (Shift 10),
+    /// onto the next multiple of the step.
+    fn step_scale(&mut self, up: bool, big: bool) {
+        self.commit_scale_field();
+        let f = self.draft.factor_set.unwrap_or(self.draft.factor);
+        let next = |v: f64, step: f64| if up { ((v / step + 1e-9).floor() + 1.0) * step } else { ((v / step - 1e-9).ceil() - 1.0) * step };
+        let f = match self.scale_ref() {
+            Some(r) if !self.scale_on_factor => {
+                let len = next(f * r, if big { 10.0 } else { 1.0 }).max(0.001);
+                len / r.max(1e-12)
+            }
+            _ => next(f, if big { 1.0 } else { 0.1 }).max(0.001),
+        };
+        self.draft.factor_set = Some((f * 1e6).round() / 1e6);
+        self.draft.factor = self.draft.factor_set.unwrap();
+    }
+
     /// Apply the typed factor (after the base) or length (after the reference).
     fn scale_typed(&mut self) {
         let f = self.scale_factor(None);
-        if self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0).is_none() {
-            return self.say("Type a number above 0", true);
+        let typed = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0).is_some();
+        if !typed && self.draft.factor_set.is_none() && self.draft.points.len() < 2 {
+            return self.say("Type a factor above 0, or click a reference point", true);
+        }
+        if (f - 1.0).abs() < 1e-12 {
+            return self.say("That's the same size: type or move to a different scale", true);
         }
         self.typed.clear();
         let ids = self.selection.iter().copied().collect();

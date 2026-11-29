@@ -219,6 +219,8 @@ pub struct Draft {
     pub pipe_field: usize,
     /// Rotate: the angle once set (typed or stepped); unset, the cursor drives it.
     pub angle_set: Option<f64>,
+    /// Scale: the factor once set (typed or stepped); unset, the cursor drives it.
+    pub factor_set: Option<f64>,
     /// Polar array: how many copies (and `angle`: the turn they span).
     pub count: usize,
 }
@@ -310,8 +312,8 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
         },
         Tool::Scale => match n {
             0 => "Pick the base point (what stays put)",
-            1 => "Type a factor (1.5 = 150%) and click or Enter, or pick a reference point",
-            _ => "Move to scale, or type the new length of the reference, then click or Enter",
+            1 => "Type a factor (1.5 = 150%) and click or Enter, or click a reference point",
+            _ => "Move to scale, or type the reference's new length (or Tab to the factor). Click or Enter scales, Esc cancels",
         },
         Tool::Rotate => match n {
             0 => "Pick the center of rotation",
