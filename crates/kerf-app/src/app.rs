@@ -1011,6 +1011,11 @@ impl KerfApp {
                     hint: "↑↓ steps".into(),
                 })
             }
+            Tool::Revolve if self.draft.points.len() == 2 => {
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let value = if typing { format!("{}▏°", self.typed) } else { format!("{}°", trim_num((self.draft.angle.to_degrees() * 10.0).round() / 10.0)) };
+                Some(Spec { title: "Revolve", fields: vec![Field { label: "Angle", value, active: true, bad: false }], chips: vec![], hint: "↑↓ 15°".into() })
+            }
             Tool::Extrude if self.draft.extrude.is_some() => {
                 let typing = !self.typed.is_empty() || self.typed_open;
                 let d = self.draft.extrude.as_ref().map_or(0.0, |e| e.distance);
@@ -1326,6 +1331,31 @@ impl KerfApp {
             return self.say("Move to set a distance first (or type one)", true);
         }
         let step = tools::finish(Tool::Extrude, &self.draft);
+        self.handle_step(step);
+    }
+
+    /// Revolve: the angle typed, else the one set, else a full turn.
+    fn revolve_angle(&self) -> f64 {
+        let typed = (!self.typed.trim().is_empty()).then(|| kerf_core::xform::parse_angle(&self.typed).ok()).flatten();
+        typed.or(self.draft.angle_set).filter(|a| a.abs() > 1e-9).unwrap_or(std::f64::consts::TAU)
+    }
+
+    /// Revolve: arrows step the angle by 15° (Shift 90°), between 15° and a full turn.
+    fn step_revolve(&mut self, by: f64) {
+        let cur = self.revolve_angle().to_degrees();
+        self.typed.clear();
+        let step = by.abs();
+        let next = if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+        let next = next.clamp(step.min(15.0), 360.0);
+        self.draft.angle_set = Some(next.to_radians());
+        self.draft.angle = next.to_radians();
+    }
+
+    /// Revolve: make it at the typed, set or full angle.
+    fn revolve_done(&mut self) {
+        self.draft.angle = self.revolve_angle();
+        self.typed.clear();
+        let step = tools::finish(Tool::Revolve, &self.draft);
         self.handle_step(step);
     }
 
@@ -1761,6 +1791,36 @@ impl KerfApp {
                 }
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
                     actions.push(Box::new(|s| s.move_done()));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
+            // Revolve's input box (one field, the angle): typing sets it,
+            // arrows step 15° (Shift 90°), Backspace edits (on an empty field:
+            // back to a full turn), Enter revolves, Esc cancels.
+            if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
+                i.consume_key(Modifiers::SHIFT, Key::Tab);
+                i.consume_key(Modifiers::NONE, Key::Tab);
+                for (mods, key, by) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, 90.0),
+                    (Modifiers::SHIFT, Key::ArrowDown, -90.0),
+                    (Modifiers::NONE, Key::ArrowUp, 15.0),
+                    (Modifiers::NONE, Key::ArrowDown, -15.0),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_revolve(by)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() {
+                            s.draft.angle_set = None;
+                        }
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| s.revolve_done()));
                 }
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
                     actions.push(Box::new(|s| s.cancel_tool()));
@@ -2818,8 +2878,7 @@ impl KerfApp {
                     };
                 }
                 if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
-                    let typed = (!self.typed.trim().is_empty()).then(|| kerf_core::xform::parse_angle(&self.typed).ok()).flatten();
-                    self.draft.angle = typed.filter(|a| a.abs() > 1e-9).unwrap_or(std::f64::consts::TAU);
+                    self.draft.angle = self.revolve_angle();
                 }
                 if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
                     let axis = self.draft.plane.unwrap_or(cam.kind).plane_normal();
@@ -3020,6 +3079,7 @@ impl KerfApp {
                 Tool::Scale if self.draft.points.len() == 1 && (!self.typed.trim().is_empty() || self.draft.factor_set.is_some()) => self.scale_typed(),
                 Tool::Measure => self.measure_click(cursor_point),
                 Tool::Move if self.draft.points.len() == 1 => self.move_done(),
+                Tool::Revolve if self.draft.points.len() == 2 => self.revolve_done(),
                 Tool::Polygon if self.draft.points.len() == 1 => self.poly_place(cursor_point),
                 Tool::Offset => {
                     if self.draft.targets.is_empty() {
@@ -3422,7 +3482,7 @@ impl KerfApp {
                         // (Tools with an input box show what's typed there.)
                         self.float_tag(i, s, format!("{}▏  click to place", self.typed));
                     } else if self.tool == Tool::Revolve && self.draft.points.len() == 2 {
-                        self.float_tag(i, s, format!("{:.0}°", self.draft.angle.to_degrees()));
+                        // Its angle is in the input box.
                     } else if self.tool == Tool::Rotate && self.draft.points.len() == 2 {
                         // Its angle is in the input box.
                     } else if self.tool == Tool::Mirror && self.draft.points.len() == 1 {

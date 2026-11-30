@@ -309,7 +309,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
         Tool::Revolve => match n {
             0 => "Pick the first point of the axis",
             1 => "Pick the second point of the axis (Shift locks 45°)",
-            _ => "A full turn is shown. Type an angle for less; click or Enter to revolve",
+            _ => "A full turn is shown. Type an angle for less (degrees, or pi/2); ↑↓ steps 15° (Shift 90°). Click or Enter revolves, Esc cancels",
         },
         Tool::Fillet => "Curves: hover a corner, click to round it. Solids: click edges to pick them, type a radius, Enter to round",
         Tool::Chamfer => "Curves: hover a corner, click to cut it. Solids: click edges, type a distance (3,1 for a ramp, Tab swaps), Enter",
