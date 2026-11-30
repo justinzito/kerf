@@ -1011,6 +1011,12 @@ impl KerfApp {
                     hint: "↑↓ steps".into(),
                 })
             }
+            Tool::Extrude if self.draft.extrude.is_some() => {
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let d = self.draft.extrude.as_ref().map_or(0.0, |e| e.distance);
+                let value = if typing { format!("{}▏", self.typed) } else { trim_num((d * 1000.0).round() / 1000.0) };
+                Some(Spec { title: "Extrude", fields: vec![Field { label: "Distance", value, active: true, bad: false }], chips: vec![], hint: "↑↓ steps".into() })
+            }
             Tool::Offset if !self.draft.targets.is_empty() => {
                 let typing = !self.typed.is_empty() || self.typed_open;
                 let value = if typing { format!("{}▏", self.typed) } else { trim_num((self.draft.offset_dist * 1000.0).round() / 1000.0) };
@@ -1290,6 +1296,37 @@ impl KerfApp {
             self.point_placed();
             self.handle_step(step);
         }
+    }
+
+    /// Extrude: arrows step the distance to the next whole step (never 0).
+    fn step_extrude(&mut self, by: f64) {
+        let Some(e) = &self.draft.extrude else { return };
+        let cur = self.typed.trim().parse::<f64>().ok().or(self.draft.dist_set).unwrap_or(e.distance);
+        self.typed.clear();
+        let step = by.abs();
+        let mut next = if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+        if next.abs() < 1e-9 {
+            next = by;
+        }
+        self.draft.dist_set = Some(next);
+        if let Some(e) = self.draft.extrude.as_mut() {
+            e.distance = next;
+        }
+    }
+
+    /// Extrude: make the solid at the typed, set or live distance.
+    fn extrude_done(&mut self) {
+        let typed = self.typed.trim().parse::<f64>().ok().filter(|v| v.abs() > 1e-9);
+        let d = typed.or(self.draft.dist_set);
+        if let (Some(d), Some(e)) = (d, self.draft.extrude.as_mut()) {
+            e.distance = d;
+        }
+        self.typed.clear();
+        if self.draft.extrude.as_ref().is_some_and(|e| e.distance.abs() < 1e-9) {
+            return self.say("Move to set a distance first (or type one)", true);
+        }
+        let step = tools::finish(Tool::Extrude, &self.draft);
+        self.handle_step(step);
     }
 
     fn step_rotate(&mut self, by: f64) {
@@ -1724,6 +1761,36 @@ impl KerfApp {
                 }
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
                     actions.push(Box::new(|s| s.move_done()));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
+            // Extrude's input box (one field, the distance): typing locks it,
+            // arrows step 1 (Shift 10), Backspace edits (on an empty field:
+            // back to the cursor), Enter extrudes, Esc cancels.
+            if self.tool == Tool::Extrude && self.draft.extrude.is_some() {
+                i.consume_key(Modifiers::SHIFT, Key::Tab);
+                i.consume_key(Modifiers::NONE, Key::Tab);
+                for (mods, key, by) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, 10.0),
+                    (Modifiers::SHIFT, Key::ArrowDown, -10.0),
+                    (Modifiers::NONE, Key::ArrowUp, 1.0),
+                    (Modifiers::NONE, Key::ArrowDown, -1.0),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_extrude(by)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() {
+                            s.draft.dist_set = None;
+                        }
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| s.extrude_done()));
                 }
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
                     actions.push(Box::new(|s| s.cancel_tool()));
@@ -2840,8 +2907,9 @@ impl KerfApp {
                     self.corner_preview = near.or(self.corner_pinned.filter(|c| c.0 == i)).map(|(p, id, at)| self.corner_result(p, id, at));
                 }
                 let typed_distance = self.typed.trim().parse::<f64>().ok().filter(|v| v.abs() > 1e-9);
+                let set_distance = self.draft.dist_set;
                 if let Some(e) = self.draft.extrude.as_mut() {
-                    if let Some(v) = typed_distance {
+                    if let Some(v) = typed_distance.or(set_distance) {
                         e.distance = v;
                     } else if let Some(t) = tools::extrude_distance(e, cam.ray(px, size)) {
                         let t = if self.snaps.grid { (t / step).round() * step } else { t };
@@ -2907,9 +2975,7 @@ impl KerfApp {
                 }
                 Tool::Extrude => {
                     if self.draft.extrude.is_some() {
-                        let step = tools::finish(Tool::Extrude, &self.draft);
-                        self.typed.clear();
-                        self.handle_step(step);
+                        self.extrude_done();
                     } else if let Some(id) = tools::pick(&cam, size, px, &self.doc, &mut self.cache) {
                         // Picking one of several selected curves extrudes them all.
                         let base: Vec<ObjectId> =
@@ -3407,17 +3473,7 @@ impl KerfApp {
                 }
             }
         }
-        if let Some(e) = &self.draft.extrude {
-            // In the view with the cursor (or wherever the tag already is).
-            let here = match self.float_tag_at {
-                Some((p, _)) => p == i,
-                None => self.cursor.is_some_and(|c| c.0 == i),
-            };
-            if let (true, Some(s)) = (here, to_screen(e.origin + e.normal * e.distance)) {
-                let text = format!("{:.2}", e.distance);
-                self.float_tag(i, s, text);
-            }
-        }
+        // (Extrude's distance is in the input box.)
 
         // Annotations drawn in this view, pinned to the model.
         for a in self.annotations.iter().filter(|a| a.view == cam.kind && self.show_marks) {

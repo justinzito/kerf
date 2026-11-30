@@ -363,7 +363,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
         Tool::Annotate => "Drag to mark up the view. Shape and color are in the top bar",
         Tool::Extrude => {
             if d.extrude.is_some() {
-                "Drag to set distance, click or type it"
+                "Move to set the distance, or type it (negative goes the other way); ↑↓ steps 1 (Shift 10). Click or Enter extrudes, Esc cancels"
             } else {
                 "Pick a closed curve to extrude"
             }
