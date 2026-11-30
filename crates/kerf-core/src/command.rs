@@ -108,6 +108,8 @@ pub enum Command {
     AddSolid(SolidRecipe),
     /// A pipe along a curve (the curve is kept).
     Pipe { id: ObjectId, radius: f64, end_radius: Option<f64>, cap: crate::doc::PipeCap },
+    /// A copy of a curve `distance` away, on the side `toward` is on (the curve is kept).
+    Offset { id: ObjectId, distance: f64, toward: DVec3 },
 }
 
 /// What a command did, for the status bar and CLI output.
@@ -121,7 +123,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "offset", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -257,6 +259,13 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             ensure!(!radii.is_empty() && radii.len() <= 2, "pipe takes a radius, and for an open curve an end radius");
             ensure!(radii.iter().all(|r| *r > 0.0), "radius must be positive");
             Command::Pipe { id, radius: radii[0], end_radius: radii.get(1).copied(), cap }
+        }
+        "offset" => {
+            ensure!(args.len() == 3, "offset needs a curve, a distance and a point on the side to go: offset <curve> 2 x,y[,z]");
+            let id = parse_id(args[0], doc)?;
+            let distance: f64 = args[1].parse().context("distance must be a number")?;
+            ensure!(distance > 0.0, "distance must be positive");
+            Command::Offset { id, distance, toward: parse_point(args[2])? }
         }
         "cut" | "boss" => {
             ensure!(args.len() >= 2, "{name} needs a curve and a distance: {name} <curve> -2 [<solid> ...]");
@@ -469,6 +478,11 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
 pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
     match cmd {
         Command::AddCurve(curve) => Ok(Outcome::Created(add_curve(doc, curve))),
+        Command::Offset { id, distance, toward } => {
+            let curve = curve_of(doc, id)?.clone();
+            let out = crate::offset::offset(&curve, distance, toward).map_err(|e| anyhow!(e))?;
+            Ok(Outcome::Created(add_curve(doc, out)))
+        }
         Command::Trim { id, near } => {
             let target = curve_of(doc, id)?.clone();
             let cutters: Vec<Curve> = doc

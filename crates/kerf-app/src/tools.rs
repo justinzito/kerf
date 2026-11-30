@@ -45,10 +45,12 @@ pub enum Tool {
     Array,
     /// Move the selection from a base point (typed distance locks it).
     Move,
+    /// A copy of a curve at a distance, on the cursor's side.
+    Offset,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 21] = [
+    pub const ALL: [Tool; 22] = [
         Tool::Select,
         Tool::Polyline,
         Tool::Curve,
@@ -70,6 +72,7 @@ impl Tool {
         Tool::Measure,
         Tool::Array,
         Tool::Move,
+        Tool::Offset,
     ];
 
     /// Tools that pick existing objects instead of placing new points.
@@ -96,6 +99,7 @@ impl Tool {
             Tool::Scale => "Scale",
             Tool::Array => "Polar array",
             Tool::Move => "Move",
+            Tool::Offset => "Offset",
             Tool::Polygon => "Polygon",
             Tool::Ellipse => "Ellipse",
             Tool::Measure => "Measure",
@@ -120,6 +124,7 @@ impl Tool {
             Tool::Scale => Icon::Scale,
             Tool::Array => Icon::PolarArray,
             Tool::Move => Icon::Move,
+            Tool::Offset => Icon::Offset,
             Tool::Polygon => Icon::Polygon,
             Tool::Ellipse => Icon::Ellipse,
             Tool::Measure => Icon::Measure,
@@ -146,7 +151,7 @@ impl Tool {
             Tool::Boolean(_) => 'U',
             Tool::Scale => 'S',
             Tool::Measure => 'D',
-            Tool::Fillet | Tool::Chamfer | Tool::Polygon | Tool::Ellipse | Tool::Array | Tool::Move => return None,
+            Tool::Fillet | Tool::Chamfer | Tool::Polygon | Tool::Ellipse | Tool::Array | Tool::Move | Tool::Offset => return None,
         })
     }
 }
@@ -230,8 +235,12 @@ pub struct Draft {
     pub count: usize,
     /// Move: the live offset from the base point.
     pub move_delta: DVec3,
-    /// Move: the distance once set (typed or stepped); unset, the cursor drives it.
+    /// Move / Offset: the distance once set (typed or stepped); unset, the cursor drives it.
     pub dist_set: Option<f64>,
+    /// Offset: the live distance, the point that picks the side, and the result.
+    pub offset_dist: f64,
+    pub offset_toward: DVec3,
+    pub offset_live: Option<Curve>,
 }
 
 pub fn bool_icon(op: BoolOp) -> Icon {
@@ -324,6 +333,8 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Type a factor (1.5 = 150%) and click or Enter, or click a reference point",
             _ => "Move to scale, or type the reference's new length (or Tab to the factor). Click or Enter scales, Esc cancels",
         },
+        Tool::Offset if d.targets.is_empty() => "Pick the curve to offset (or select it first)",
+        Tool::Offset => "Move to the side and distance you want, or type a distance (the cursor picks the side). ↑↓ steps 0.5 (Shift 5). Click or Enter makes it, Esc cancels",
         Tool::Move => match n {
             0 => "Pick the base point (snaps to points)",
             _ => "Move to place (Shift: straight along an axis or 45°), or type a distance to lock it and aim with the cursor. ↑↓ steps 1 (Shift 10). Click or Enter moves, Esc cancels",
@@ -340,7 +351,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             _ => "Pick next point or type a length (Shift locks 45°), click the start to close, Enter to finish",
         },
         Tool::Circle => ["Pick center", "Pick radius, or type it"][n.min(1)],
-        Tool::Polygon => ["Pick center", "Pick a corner, or type the size. ↑/↓ change the sides, Tab what the size means"][n.min(1)],
+        Tool::Polygon => ["Pick center (↑↓ change the sides)", "Pick a corner (across flats: the middle of a side), or type into the box. Tab switches Sides / Size, ↑↓ steps it. Click or Enter places, Esc cancels"][n.min(1)],
         Tool::Ellipse => ["Pick center", "Pick the end of the first axis, or type its radius", "Pick the second radius, or type it"][n.min(2)],
         Tool::Rectangle => ["Pick first corner", "Pick opposite corner, or type width,height and click"][n.min(1)],
         Tool::Curve => match d.nodes.len() {
@@ -548,7 +559,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure | Tool::Array | Tool::Move => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure | Tool::Array | Tool::Move | Tool::Offset => {}
     }
     Step::Continue
 }
@@ -862,6 +873,9 @@ pub fn rotation_angle(center: DVec3, reference: DVec3, target: DVec3, axis: DVec
 }
 
 pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> {
+    if tool == Tool::Offset {
+        return d.offset_live.iter().map(|c| c.sample(0.01)).collect();
+    }
     if tool == Tool::Revolve {
         let mut out = Vec::new();
         match d.points.as_slice() {

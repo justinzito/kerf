@@ -166,6 +166,10 @@ pub struct KerfApp {
     /// Polar array: typing goes to the angle (else the count). Tab or a click
     /// on the tag's field switches.
     array_field_angle: bool,
+    /// Polygon's input box: typing goes to Sides (else Size).
+    poly_field_sides: bool,
+    /// Polygon: the size the cursor gives right now (for the input box).
+    poly_live: f64,
     /// Scale, after the reference point: typing goes to the factor (else the
     /// reference's new length).
     scale_on_factor: bool,
@@ -218,8 +222,8 @@ pub struct KerfApp {
     group_pick: [Tool; 7],
     /// Join/Explode button: which action it shows (false = Join).
     ops_explode: bool,
-    /// The Trim / Join / Explode button shows Trim (else Join or Explode).
-    ops_trim: bool,
+    /// The Trim / Offset / Join / Explode button shows this tool (else Join or Explode).
+    ops_tool: Option<Tool>,
     /// The flyout button the primary button went down on (until it's released).
     flyout_press_on: Option<Group>,
     /// The boolean the toolbar's boolean button runs (its flyout picks another).
@@ -357,6 +361,8 @@ impl KerfApp {
             array_count: 6,
             array_angle: std::f64::consts::TAU,
             array_field_angle: false,
+            poly_field_sides: false,
+            poly_live: 0.0,
             scale_on_factor: false,
             typed_open: false,
             command_id: None,
@@ -385,7 +391,7 @@ impl KerfApp {
             prim: Prim::Box,
             group_pick: [Tool::Rectangle, Tool::Circle, Tool::Fillet, Tool::Move, Tool::Rotate, Tool::Extrude, Tool::Polyline],
             ops_explode: false,
-            ops_trim: true,
+            ops_tool: Some(Tool::Trim),
             flyout_press_on: None,
             bool_op: BoolOp::Union,
             menu_group: Group::Prim,
@@ -717,8 +723,8 @@ impl KerfApp {
                 self.group_pick[g.index()] = tool;
             }
         }
-        if tool == Tool::Trim {
-            self.ops_trim = true;
+        if matches!(tool, Tool::Trim | Tool::Offset) {
+            self.ops_tool = Some(tool);
         }
         self.corner_editing = false;
         self.corner_pinned = None;
@@ -789,6 +795,18 @@ impl KerfApp {
                 self.start_pipe(*one);
             }
         }
+        if tool == Tool::Offset {
+            // One selected curve skips the pick step.
+            let curves: Vec<ObjectId> = self
+                .selection
+                .iter()
+                .copied()
+                .filter(|id| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { .. })))
+                .collect();
+            if let [one] = curves.as_slice() {
+                self.start_offset(*one);
+            }
+        }
         if tool == Tool::Extrude {
             // Selected closed curves skip the pick step; curves inside them join as holes.
             let selected: Vec<ObjectId> = self.selection.iter().copied().collect();
@@ -813,6 +831,51 @@ impl KerfApp {
         self.draft.pipe_r = [None, None];
         self.draft.pipe_field = 0;
         self.selection = [id].into_iter().collect();
+    }
+
+    fn start_offset(&mut self, id: ObjectId) {
+        let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| &o.kind) else { return };
+        self.draft.targets = vec![id];
+        self.draft.profiles = vec![curve.clone()];
+        self.draft.offset_live = None;
+        self.selection = [id].into_iter().collect();
+    }
+
+    /// Offset: the distance typed, else the one set, else none (the cursor).
+    fn offset_dist(&self) -> Option<f64> {
+        self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0).or(self.draft.dist_set)
+    }
+
+    /// Offset: rebuild the live result for this distance and side.
+    fn offset_update(&mut self, dist: f64, toward: DVec3) {
+        self.draft.offset_dist = dist;
+        self.draft.offset_toward = toward;
+        self.draft.offset_live = self.draft.profiles.first().and_then(|c| kerf_core::offset::offset(c, dist, toward).ok());
+    }
+
+    /// Offset: arrows step the distance to the next whole step.
+    fn step_offset(&mut self, by: f64) {
+        let cur = self.offset_dist().unwrap_or(self.draft.offset_dist);
+        self.typed.clear();
+        let step = by.abs();
+        let next = if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+        let next = next.max(step);
+        self.draft.dist_set = Some(next);
+        self.offset_update(next, self.draft.offset_toward);
+    }
+
+    /// Offset: make the curve at the live distance and side.
+    fn offset_done(&mut self) {
+        if let Some(d) = self.offset_dist() {
+            self.offset_update(d, self.draft.offset_toward);
+        }
+        self.typed.clear();
+        let Some(&id) = self.draft.targets.first() else { return };
+        if self.draft.offset_live.is_none() {
+            return self.say("Can't offset that far on that side", true);
+        }
+        let (distance, toward) = (self.draft.offset_dist, self.draft.offset_toward);
+        self.handle_step(Step::Done(Command::Offset { id, distance, toward }));
     }
 
     /// Pipe: set the next radius (typed, or the live one) and maybe finish.
@@ -923,6 +986,38 @@ impl KerfApp {
                 let hint = if r.is_none() { "or click a reference point".into() } else { "↑↓ steps".into() };
                 Some(Spec { title: "Scale", fields, chips: vec![], hint })
             }
+            Tool::Polygon if self.draft.points.len() == 1 => {
+                use kerf_core::geom::PolySize;
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let sides = if typing && self.poly_field_sides { format!("{}▏", self.typed) } else { self.poly_sides.to_string() };
+                let size_now = self.draft.dist_set.unwrap_or(self.poly_live);
+                let size = if typing && !self.poly_field_sides { format!("{}▏", self.typed) } else { trim_num((size_now * 1000.0).round() / 1000.0) };
+                let label = match self.poly_size {
+                    PolySize::Corner => "Corner r",
+                    PolySize::Flats => "Across flats",
+                    PolySize::Side => "Side",
+                };
+                Some(Spec {
+                    title: "Polygon",
+                    fields: vec![
+                        Field { label: "Sides", value: sides, active: self.poly_field_sides, bad: false },
+                        Field { label, value: size, active: !self.poly_field_sides, bad: false },
+                    ],
+                    chips: vec![
+                        input_box::Chip { label: "corner r", on: self.poly_size == PolySize::Corner },
+                        input_box::Chip { label: "across flats", on: self.poly_size == PolySize::Flats },
+                        input_box::Chip { label: "side", on: self.poly_size == PolySize::Side },
+                    ],
+                    hint: "↑↓ steps".into(),
+                })
+            }
+            Tool::Offset if !self.draft.targets.is_empty() => {
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let value = if typing { format!("{}▏", self.typed) } else { trim_num((self.draft.offset_dist * 1000.0).round() / 1000.0) };
+                let bad = self.draft.offset_live.is_none() && self.draft.offset_dist > 0.0;
+                let hint = if bad { "too far on that side".into() } else { "↑↓ 0.5".into() };
+                Some(Spec { title: "Offset", fields: vec![Field { label: "Distance", value, active: true, bad }], chips: vec![], hint })
+            }
             Tool::Move if self.draft.points.len() == 1 => {
                 let typing = !self.typed.is_empty() || self.typed_open;
                 let d = self.draft.move_delta;
@@ -983,8 +1078,12 @@ impl KerfApp {
                 Tool::Primitive(p) if p.is_pipe() => self.set_pipe_field(k),
                 // Length comes first once there's a reference point.
                 Tool::Scale => self.set_scale_field(self.scale_ref().is_none() || k == 1),
+                Tool::Polygon => self.set_poly_field(k == 0),
                 _ => {}
             }
+        }
+        if let (Some(k), Tool::Polygon) = (ev.chip, self.tool) {
+            self.set_poly_mode(k);
         }
         if let (Some(k), Tool::Primitive(p)) = (ev.chip, self.tool) {
             if p.is_pipe() {
@@ -1133,6 +1232,66 @@ impl KerfApp {
         self.handle_step(Step::Done(Command::Move { ids: vec![], delta: self.draft.move_delta }));
     }
 
+    /// Polygon: whatever's typed goes into its field (Sides or Size).
+    fn commit_poly_typed(&mut self) {
+        let t = std::mem::take(&mut self.typed);
+        if t.trim().is_empty() {
+            return;
+        }
+        if self.poly_field_sides {
+            if let Ok(n) = t.trim().parse::<usize>() {
+                self.poly_sides = n.clamp(3, 64);
+                self.draft.sides = self.poly_sides;
+            }
+        } else if let Ok(v) = t.trim().parse::<f64>() {
+            if v > 0.0 {
+                self.draft.dist_set = Some(v);
+            }
+        }
+    }
+
+    fn set_poly_field(&mut self, sides: bool) {
+        self.commit_poly_typed();
+        self.typed_open = false;
+        self.poly_field_sides = sides;
+    }
+
+    fn set_poly_mode(&mut self, k: usize) {
+        use kerf_core::geom::PolySize;
+        self.commit_poly_typed();
+        self.poly_size = [PolySize::Corner, PolySize::Flats, PolySize::Side][k.min(2)];
+        self.draft.poly_size = Some(self.poly_size);
+    }
+
+    /// Polygon: arrows step the active field (sides by 1; size to the next 0.5, Shift 5).
+    fn step_poly(&mut self, up: bool, big: bool) {
+        if self.poly_field_sides {
+            let cur = self.typed.trim().parse::<usize>().unwrap_or(self.poly_sides);
+            self.typed.clear();
+            self.poly_sides = if up { (cur + 1).min(64) } else { cur.saturating_sub(1).max(3) };
+            self.draft.sides = self.poly_sides;
+            return;
+        }
+        let cur = self.typed.trim().parse::<f64>().ok().or(self.draft.dist_set).unwrap_or(self.poly_live);
+        self.typed.clear();
+        let step = if big { 5.0 } else { 0.5 };
+        let next = if up { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+        self.draft.dist_set = Some(next.max(step));
+    }
+
+    /// Polygon: place it (Enter, or a click).
+    fn poly_place(&mut self, at: Option<DVec3>) {
+        self.commit_poly_typed();
+        self.draft.sides = self.poly_sides;
+        self.draft.poly_size = Some(self.poly_size);
+        let view = self.cameras[self.active].kind;
+        if let Some(p) = self.typed_target().or(at) {
+            let step = tools::add_point(Tool::Polygon, &mut self.draft, p, view, 0.0);
+            self.point_placed();
+            self.handle_step(step);
+        }
+    }
+
     fn step_rotate(&mut self, by: f64) {
         let cur = match kerf_core::xform::parse_angle(&self.typed) {
             Ok(a) if !self.typed.trim().is_empty() => a,
@@ -1185,7 +1344,8 @@ impl KerfApp {
         let n = self.draft.points.len();
         match self.tool {
             Tool::Array | Tool::Scale => n >= 1,
-            Tool::Move => n == 1,
+            Tool::Move | Tool::Polygon => n == 1,
+            Tool::Offset => !self.draft.targets.is_empty(),
             Tool::Rotate | Tool::Revolve => n == 2,
             Tool::Primitive(p) if p.is_pipe() => !self.draft.targets.is_empty(),
             Tool::Primitive(p) => p.stage(&self.draft) == Stage::Height,
@@ -1205,6 +1365,7 @@ impl KerfApp {
             Tool::Rotate | Tool::Revolve => self.draft.points.len() == 2,
             Tool::Scale => !self.draft.points.is_empty(),
             Tool::Move => self.draft.points.len() == 1,
+            Tool::Offset => !self.draft.targets.is_empty(),
             Tool::Array => !self.draft.points.is_empty(),
             Tool::Polygon | Tool::Ellipse => !self.draft.points.is_empty(),
             Tool::Fillet | Tool::Chamfer => true,
@@ -1216,6 +1377,15 @@ impl KerfApp {
     /// (length toward the cursor, an exact x,y, a rectangle size, a radius);
     /// a click places it. Enter doesn't.
     fn typed_target(&self) -> Option<DVec3> {
+        if self.tool == Tool::Polygon && self.draft.points.len() == 1 {
+            // The size typed into the Size field, else the one set.
+            let text = if !self.poly_field_sides && !self.typed.trim().is_empty() {
+                self.typed.clone()
+            } else {
+                format!("{}", self.draft.dist_set?)
+            };
+            return tools::typed_point(self.tool, &self.draft, &text, self.cursor.map(|c| c.1), self.cameras[self.active].kind).ok();
+        }
         if self.typed.trim().is_empty()
             || matches!(self.tool, Tool::Primitive(p) if p.is_pipe())
             || !matches!(self.tool, Tool::Polyline | Tool::Curve | Tool::Rectangle | Tool::Circle | Tool::Primitive(_) | Tool::Polygon | Tool::Ellipse)
@@ -1255,7 +1425,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Polygon | Tool::Ellipse | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale | Tool::Move);
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Polygon | Tool::Ellipse | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale | Tool::Move | Tool::Offset);
                 if let (Tool::Array, Some(outcome)) = (self.tool, &outcome) {
                     // The originals stay selected, with any curve copies added.
                     if let Outcome::Changed { created, .. } = outcome {
@@ -1338,7 +1508,7 @@ impl KerfApp {
     /// Join or Explode the selected curves; the toolbar button then shows it.
     fn run_op(&mut self, explode: bool) {
         self.ops_explode = explode;
-        self.ops_trim = false;
+        self.ops_tool = None;
         if explode {
             self.explode_selection();
         } else {
@@ -1559,6 +1729,72 @@ impl KerfApp {
                     actions.push(Box::new(|s| s.cancel_tool()));
                 }
             }
+            // Polygon's input box: Tab / Shift+Tab switch Sides <-> Size,
+            // typing goes to the active one, arrows step it, Backspace edits
+            // (on an empty Size: back to the cursor), Enter places, Esc cancels.
+            if self.tool == Tool::Polygon && self.draft.points.len() == 1 {
+                if i.consume_key(Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                    actions.push(Box::new(|s| s.set_poly_field(!s.poly_field_sides)));
+                }
+                for (mods, key, up, big) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, true, true),
+                    (Modifiers::SHIFT, Key::ArrowDown, false, true),
+                    (Modifiers::NONE, Key::ArrowUp, true, false),
+                    (Modifiers::NONE, Key::ArrowDown, false, false),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_poly(up, big)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() && !s.poly_field_sides {
+                            s.draft.dist_set = None;
+                        }
+                        s.typed_open = s.typed.is_empty();
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| {
+                        let at = s.cursor.map(|c| c.1);
+                        s.poly_place(at);
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
+            // Offset's input box (one field, the distance): typing locks it
+            // (the cursor picks the side), arrows step 0.5 (Shift 5),
+            // Backspace edits (on an empty field: back to the cursor), Enter
+            // makes it, Esc cancels.
+            if self.tool == Tool::Offset && !self.draft.targets.is_empty() {
+                i.consume_key(Modifiers::SHIFT, Key::Tab);
+                i.consume_key(Modifiers::NONE, Key::Tab);
+                for (mods, key, by) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, 5.0),
+                    (Modifiers::SHIFT, Key::ArrowDown, -5.0),
+                    (Modifiers::NONE, Key::ArrowUp, 0.5),
+                    (Modifiers::NONE, Key::ArrowDown, -0.5),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_offset(by)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() {
+                            s.draft.dist_set = None;
+                        }
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| s.offset_done()));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
             // Rotate's input box (one field, the angle): typing sets it,
             // arrows step 15° (Shift 90°), Backspace edits (on an empty field:
             // back to the cursor), Enter rotates, Esc cancels.
@@ -1771,7 +2007,7 @@ impl KerfApp {
                     }));
                 }
             }
-            if self.tool == Tool::Polygon {
+            if self.tool == Tool::Polygon && self.draft.points.is_empty() {
                 if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
                     actions.push(Box::new(|s| s.poly_sides = (s.poly_sides + 1).min(64)));
                 }
@@ -2463,6 +2699,32 @@ impl KerfApp {
                 if self.tool == Tool::Scale && !self.draft.points.is_empty() {
                     self.draft.factor = self.scale_factor(cursor_point);
                 }
+                if self.tool == Tool::Polygon && self.draft.points.len() == 1 {
+                    if let Some(p) = cursor_point {
+                        use kerf_core::geom::PolySize;
+                        let c = self.draft.points[0];
+                        let n = self.draft.plane.unwrap_or(cam.kind).plane_normal().abs();
+                        let dist = ((p - c) - n * (p - c).dot(n)).length();
+                        let k = self.poly_sides.max(3);
+                        let r = if self.poly_size == PolySize::Flats { dist / (std::f64::consts::PI / k as f64).cos() } else { dist };
+                        self.poly_live = self.poly_size.from_circumradius(k, r);
+                    }
+                }
+                if let (Tool::Offset, Some(curve)) = (self.tool, self.draft.profiles.first().cloned()) {
+                    let near = curve.sample(0.05)[0];
+                    if let Some(q) = cursor_point.or_else(|| cam.plane_point_at(px, size, near)) {
+                        let dist = match self.offset_dist() {
+                            Some(d) => d,
+                            None => {
+                                let d = kerf_core::offset::distance_to(&curve, q);
+                                if self.snaps.grid { ((d / step).round() * step).max(step) } else { d.max(1e-3) }
+                            }
+                        };
+                        if (dist - self.draft.offset_dist).abs() > 1e-9 || q.distance(self.draft.offset_toward) > 1e-9 || self.draft.offset_live.is_none() {
+                            self.offset_update(dist, q);
+                        }
+                    }
+                }
                 if self.tool == Tool::Move && self.draft.points.len() == 1 {
                     let base = self.draft.points[0];
                     let plane = self.draft.plane.unwrap_or(cam.kind);
@@ -2692,6 +2954,18 @@ impl KerfApp {
                 Tool::Scale if self.draft.points.len() == 1 && (!self.typed.trim().is_empty() || self.draft.factor_set.is_some()) => self.scale_typed(),
                 Tool::Measure => self.measure_click(cursor_point),
                 Tool::Move if self.draft.points.len() == 1 => self.move_done(),
+                Tool::Polygon if self.draft.points.len() == 1 => self.poly_place(cursor_point),
+                Tool::Offset => {
+                    if self.draft.targets.is_empty() {
+                        match tools::pick(&cam, size, px, &self.doc, &mut self.cache) {
+                            Some(id) if matches!(self.doc.get(id).map(|o| &o.kind), Some(ObjectKind::Curve { .. })) => self.start_offset(id),
+                            Some(_) => self.say("Offset works on curves; pick a curve", true),
+                            None => {}
+                        }
+                    } else {
+                        self.offset_done();
+                    }
+                }
                 tool => {
                     if let Some(p) = self.typed_target().or(cursor_point) {
                         let close_tol = cam.units_per_pixel(size) * 10.0;
@@ -3072,7 +3346,7 @@ impl KerfApp {
                         }
                     }
                     let height_step = matches!(self.tool, Tool::Primitive(p) if p.stage(&self.draft) == Stage::Height);
-                    if matches!(self.tool, Tool::Scale | Tool::Move) && !self.draft.points.is_empty() {
+                    if (matches!(self.tool, Tool::Scale | Tool::Move | Tool::Polygon) && !self.draft.points.is_empty()) || self.tool == Tool::Offset {
                         // Its values are in the input box.
                     } else if let (Tool::Primitive(_), false) = (self.tool, self.draft.targets.is_empty()) {
                         // Pipe: its values are in the input box.
@@ -3417,18 +3691,20 @@ impl KerfApp {
     /// A toolbar button that runs its group's current tool on click, and
     /// opens the group's menu when held or right-clicked.
     fn flyout_button(&mut self, ui: &mut egui::Ui, group: Group) {
-        if group == Group::Ops && self.ops_trim {
-            let resp = IconButton::new(Icon::Trim, "Trim  T\nHold or right-click for Join, Explode").tool().strong(self.tool == Tool::Trim).show(ui);
+        if let (Group::Ops, Some(t)) = (group, self.ops_tool) {
+            let key = t.shortcut().map(|c| format!("  {c}")).unwrap_or_default();
+            let tip = format!("{}{key}\nHold or right-click for Trim, Offset, Join, Explode", t.name());
+            let resp = IconButton::new(t.icon(), tip).tool().strong(self.tool == t).show(ui);
             if self.flyout_press(ui, &resp, group) {
-                self.set_tool(Tool::Trim);
+                self.set_tool(t);
             }
             return;
         }
         if group == Group::Ops {
             let (icon, tip) = if self.ops_explode {
-                (Icon::Explode, "Explode selected curves or arrays  X\nHold or right-click for Trim, Join")
+                (Icon::Explode, "Explode selected curves or arrays  X\nHold or right-click for Trim, Offset, Join")
             } else {
-                (Icon::Join, "Join selected curves  J\nHold or right-click for Trim, Explode")
+                (Icon::Join, "Join selected curves  J\nHold or right-click for Trim, Offset, Explode")
             };
             let resp = IconButton::new(icon, tip).tool().show(ui);
             if self.flyout_press(ui, &resp, group) {
@@ -3503,8 +3779,12 @@ impl KerfApp {
                 BoolOp::ALL.iter().position(|o| *o == self.bool_op).unwrap_or(0),
             ),
             Group::Ops => (
-                vec![(Icon::Trim, "Trim  T"), (Icon::Join, "Join  J"), (Icon::Explode, "Explode  X")],
-                if self.ops_trim { 0 } else { 1 + self.ops_explode as usize },
+                vec![(Icon::Trim, "Trim  T"), (Icon::Offset, "Offset"), (Icon::Join, "Join  J"), (Icon::Explode, "Explode  X")],
+                match self.ops_tool {
+                    Some(Tool::Trim) => 0,
+                    Some(_) => 1,
+                    None => 2 + self.ops_explode as usize,
+                },
             ),
             g => (
                 g.tools().iter().map(|t| (t.icon(), t.name())).collect(),
@@ -3553,7 +3833,8 @@ impl KerfApp {
                     self.set_tool(Tool::Boolean(self.bool_op));
                 }
                 Group::Ops if k == 0 => self.set_tool(Tool::Trim),
-                Group::Ops => self.run_op(k == 2),
+                Group::Ops if k == 1 => self.set_tool(Tool::Offset),
+                Group::Ops => self.run_op(k == 3),
                 g => self.set_tool(g.tools()[k]),
             }
             return;
@@ -4890,6 +5171,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("recess", "Torx or hex drive socket", "recess torx T6 x,y,z depth | recess hex 2.5 x,y,z depth", None),
             e("fillet", "round a corner or solid edges", "fillet <id> r x,y | x,y,z …", Some(Tool::Fillet)),
             e("chamfer", "cut a corner or solid edges back", "chamfer <id> d x,y | x,y,z …", Some(Tool::Chamfer)),
+            e("offset", "copy a curve at a distance", "offset <curve> d x,y[,z]", Some(Tool::Offset)),
             e("move", "move objects", "move <ids> dx,dy[,dz]", Some(Tool::Move)),
             e("copy", "copy objects with an offset", "copy <ids> dx,dy[,dz]", None),
             e("rotate", "rotate around a point", "rotate <ids> x,y angle [x|y|z]", Some(Tool::Rotate)),
