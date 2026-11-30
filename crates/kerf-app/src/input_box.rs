@@ -39,6 +39,8 @@ pub struct Events {
     pub close: bool,
     /// The box was dragged (save its spot).
     pub moved: bool,
+    /// The pointer is over the box.
+    pub hovered: bool,
 }
 
 const H: f32 = 34.0;
@@ -68,6 +70,7 @@ pub fn show(ctx: &egui::Context, anchor: Pos2, bounds: Rect, spec: &Spec) -> (Ev
     min.y = min.y.clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top()));
     let rect = Rect::from_min_size(min, size);
 
+    ev.hovered = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
     egui::Area::new(egui::Id::unique("kerf-input-box")).fixed_pos(rect.min).order(egui::Order::Foreground).show(ctx, |ui| {
         let (_, _) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter();

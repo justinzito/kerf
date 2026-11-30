@@ -274,6 +274,8 @@ pub struct KerfApp {
     corner_editing: bool,
     /// The last uneven chamfer's second distance (solid edges).
     chamfer_size2: Option<f64>,
+    /// Chamfer's input box: typing goes to the second distance (solid edges).
+    corner_field2: bool,
     /// Dragging from a corner sets the size live: (pane, curve, corner).
     corner_drag: Option<(usize, ObjectId, DVec3)>,
     /// The corner last dragged stays picked (for typing, then click/Enter)
@@ -421,6 +423,7 @@ impl KerfApp {
             poly_size: kerf_core::geom::PolySize::Corner,
             corner_editing: false,
             chamfer_size2: None,
+            corner_field2: false,
             corner_drag: None,
             corner_pinned: None,
             corner_tag_pos: None,
@@ -729,6 +732,7 @@ impl KerfApp {
         self.corner_editing = false;
         self.corner_pinned = None;
         self.edge_pick = None;
+        self.corner_field2 = false;
         self.edge_hover = None;
         if !matches!(tool, Tool::Fillet | Tool::Chamfer) {
             self.corner_tag_pos = None;
@@ -1000,8 +1004,8 @@ impl KerfApp {
                 Some(Spec {
                     title: "Polygon",
                     fields: vec![
-                        Field { label: "Sides", value: sides, active: self.poly_field_sides, bad: false },
                         Field { label, value: size, active: !self.poly_field_sides, bad: false },
+                        Field { label: "Sides", value: sides, active: self.poly_field_sides, bad: false },
                     ],
                     chips: vec![
                         input_box::Chip { label: "corner r", on: self.poly_size == PolySize::Corner },
@@ -1010,6 +1014,36 @@ impl KerfApp {
                     ],
                     hint: "↑↓ steps".into(),
                 })
+            }
+            Tool::Fillet | Tool::Chamfer => {
+                let typing = !self.typed.is_empty() || self.typed_open || self.corner_editing;
+                let chamfer = self.tool == Tool::Chamfer;
+                let two = chamfer && self.edge_pick.is_some();
+                let bad = self.edge_preview_bad || self.corner_preview.as_ref().is_some_and(|c| c.3.is_err());
+                let first = if typing && !self.corner_field2 { format!("{}▏", self.typed) } else { trim_num(self.corner_size()) };
+                let mut fields = vec![Field { label: if chamfer { "Distance" } else { "Radius" }, value: first, active: !self.corner_field2, bad: bad && !self.corner_field2 }];
+                let mut chips = vec![];
+                if two {
+                    let second = if typing && self.corner_field2 {
+                        format!("{}▏", self.typed)
+                    } else {
+                        self.chamfer_second().map_or("same".to_string(), trim_num)
+                    };
+                    fields.push(Field { label: "Other side", value: second, active: self.corner_field2, bad: bad && self.corner_field2 });
+                    chips.push(input_box::Chip { label: "swap", on: false });
+                }
+                // Too big for a curve corner: the most it takes.
+                let max = self.corner_preview.as_ref().filter(|c| c.3.is_err()).and_then(|(_, id, at, _)| match self.doc.get(*id).map(|o| &o.kind) {
+                    Some(ObjectKind::Curve { curve }) => kerf_core::curves::corner_max(curve, *at, chamfer),
+                    _ => None,
+                });
+                let hint = match max {
+                    Some(m) => format!("≤{} fits", trim_num((m * 100.0 + 1e-9).floor() / 100.0)),
+                    None if bad => "too big".into(),
+                    None if self.edge_pick.is_some() => "Enter applies".into(),
+                    None => "↑↓ steps".into(),
+                };
+                Some(Spec { title: if chamfer { "Chamfer" } else { "Fillet" }, fields, chips, hint })
             }
             Tool::Revolve if self.draft.points.len() == 2 => {
                 let typing = !self.typed.is_empty() || self.typed_open;
@@ -1089,8 +1123,18 @@ impl KerfApp {
                 Tool::Primitive(p) if p.is_pipe() => self.set_pipe_field(k),
                 // Length comes first once there's a reference point.
                 Tool::Scale => self.set_scale_field(self.scale_ref().is_none() || k == 1),
-                Tool::Polygon => self.set_poly_field(k == 0),
+                Tool::Polygon => self.set_poly_field(k == 1),
+                Tool::Fillet | Tool::Chamfer => self.set_corner_field(k == 1),
                 _ => {}
+            }
+        }
+        if let (Some(_), Tool::Chamfer) = (ev.chip, self.tool) {
+            self.swap_chamfer();
+        }
+        // Reaching for the box keeps the corner under the cursor picked.
+        if ev.hovered && matches!(self.tool, Tool::Fillet | Tool::Chamfer) {
+            if let Some((p, id, at, _)) = &self.corner_preview {
+                self.corner_pinned = Some((*p, *id, *at));
             }
         }
         if let (Some(k), Tool::Polygon) = (ev.chip, self.tool) {
@@ -1791,6 +1835,39 @@ impl KerfApp {
                 }
                 if i.consume_key(Modifiers::NONE, Key::Enter) {
                     actions.push(Box::new(|s| s.move_done()));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
+            // Fillet/Chamfer's input box: typing goes to the active size,
+            // Tab / Shift+Tab switch to a chamfer's Other side (solid edges),
+            // arrows step 0.1 (Shift 1), Backspace edits (on an empty Other
+            // side: back to even), Enter applies, Esc cancels.
+            if matches!(self.tool, Tool::Fillet | Tool::Chamfer) {
+                if i.consume_key(Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                    actions.push(Box::new(|s| s.set_corner_field(!s.corner_field2)));
+                }
+                for (mods, key, up, big) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, true, true),
+                    (Modifiers::SHIFT, Key::ArrowDown, false, true),
+                    (Modifiers::NONE, Key::ArrowUp, true, false),
+                    (Modifiers::NONE, Key::ArrowDown, false, false),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_corner(up, big)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() && s.corner_field2 {
+                            s.chamfer_size2 = None;
+                        }
+                        s.typed_open = s.typed.is_empty();
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| if s.edge_pick.is_some() { s.apply_edges() } else { s.apply_corner() }));
                 }
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
                     actions.push(Box::new(|s| s.cancel_tool()));
@@ -3571,43 +3648,12 @@ impl KerfApp {
                 painter.line_segment([c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], check);
             }
         }
-        // Fillet/Chamfer: the corner under the cursor and the size, on a tag
-        // that can be dragged aside by its grip.
-        let corner_tag = self.corner_preview.as_ref().filter(|c| c.0 == i).and_then(|(_, id, at, result)| {
-            let s = to_screen(*at)?;
-            // While typing, show exactly what's typed ("-" when empty).
-            let editing = self.corner_editing || !self.typed.is_empty();
-            let value = if !editing {
-                format!("{:.2}", self.corner_size())
-            } else if self.typed.is_empty() {
-                "-▏".to_string()
-            } else {
-                format!("{}▏", self.typed)
-            };
-            let prefix = if self.tool == Tool::Chamfer { "" } else { "r " };
-            // Too big: red, with the most the corner can take (rounded down
-            // so the shown value always fits).
-            let max = match (result, self.doc.get(*id).map(|o| &o.kind)) {
-                (Err(_), Some(ObjectKind::Curve { curve })) => kerf_core::curves::corner_max(curve, *at, self.tool == Tool::Chamfer),
-                _ => None,
-            };
-            Some(match max {
-                Some(m) => {
-                    let m = format!("{:.2}", (m * 100.0 + 1e-9).floor() / 100.0);
-                    let m = m.trim_end_matches('0').trim_end_matches('.').to_string();
-                    (s, result.is_ok(), format!("{prefix}{value}  ≤{m}"), Color32::from_rgb(0xFF, 0x8A, 0x8A))
-                }
-                None => (s, result.is_ok(), format!("{prefix}{value}"), Color32::WHITE),
-            })
-        });
-        if let Some((s, ok, text, text_color)) = corner_tag {
-            let ring = if ok { theme::ACCENT } else { theme::ERROR };
-            painter.circle_stroke(s, 7.0, Stroke::new(2.0, ring));
-            if self.size_tag(ui, &painter, i, s, text, text_color) {
-                // Keep this corner picked once the cursor leaves it.
-                if let Some((p, id, at, _)) = &self.corner_preview {
-                    self.corner_pinned = Some((*p, *id, *at));
-                }
+        // Fillet/Chamfer: a ring on the corner under the cursor, red when
+        // the size doesn't fit (the size itself is in the input box).
+        if let Some((_, _, at, result)) = self.corner_preview.as_ref().filter(|c| c.0 == i) {
+            if let Some(s) = to_screen(*at) {
+                let ring = if result.is_ok() { theme::ACCENT } else { theme::ERROR };
+                painter.circle_stroke(s, 7.0, Stroke::new(2.0, ring));
             }
         }
         // Measurement labels.
@@ -3641,29 +3687,6 @@ impl KerfApp {
                 if self.float_text.is_none() {
                     self.float_text = Some((i, text, color));
                 }
-            }
-        }
-        // Solid edges: the size by the last picked edge.
-        if let (Some((_, picked)), None) = (&self.edge_pick, &self.corner_preview) {
-            if let Some(s) = picked.last().and_then(|p| to_screen(*p)) {
-                let editing = self.corner_editing || !self.typed.is_empty();
-                let value = if !editing {
-                    match self.chamfer_second() {
-                        Some(b) => format!("{},{}", trim_num(self.corner_size()), trim_num(b)),
-                        None => format!("{:.2}", self.corner_size()),
-                    }
-                } else if self.typed.is_empty() {
-                    "-▏".to_string()
-                } else {
-                    format!("{}▏", self.typed)
-                };
-                let prefix = if self.tool == Tool::Chamfer { "" } else { "r " };
-                let text = format!("{prefix}{value}");
-                // Keep it inside the view: flip to the left near the right edge.
-                let w = text.chars().count() as f32 * 7.3 + 42.0;
-                let s = if s.x + w > rect.right() - 8.0 { s - vec2(w + 14.0, 0.0) } else { s };
-                let color = if self.edge_preview_bad { Color32::from_rgb(0xFF, 0x8A, 0x8A) } else { Color32::WHITE };
-                self.size_tag(ui, &painter, i, s, text, color);
             }
         }
         // Claude's marks: in every view, violet, lettered.
@@ -4174,7 +4197,7 @@ impl KerfApp {
     /// takes; dragging outward gives 0. Grid snap rounds to 0.1.
     fn corner_drag_size(&self, id: ObjectId, at: DVec3, cursor: DVec3) -> Option<f64> {
         let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| &o.kind) else { return None };
-        let (side, theta, into) = kerf_core::curves::corner_info(curve, at)?;
+        let (_, theta, into) = kerf_core::curves::corner_info(curve, at)?;
         let depth = (cursor - at).dot(into).max(0.0);
         let half = theta / 2.0;
         let size = if self.tool == Tool::Chamfer {
@@ -4184,7 +4207,8 @@ impl KerfApp {
             // The arc's middle sits r/sin(half) - r in from the corner.
             depth * half.sin() / (1.0 - half.sin()).max(1e-9)
         };
-        let max = if self.tool == Tool::Chamfer { side } else { side * half.tan() };
+        // Straight sides: from the shorter side. Curved: the most that works.
+        let max = kerf_core::curves::corner_max(curve, at, self.tool == Tool::Chamfer).unwrap_or(0.0);
         let size = size.min(max);
         let step = if self.snaps.grid { 0.1 } else { 0.01 };
         let snapped = (size / step).round() * step;
@@ -4229,22 +4253,6 @@ impl KerfApp {
             }
         }
         best.map(|(_, id, e)| (id, e))
-    }
-
-    /// The dark size tag beside a corner or edge, with a grip on its left to
-    /// drag it out of the way (it returns after each apply). True while
-    /// it's being dragged.
-    fn size_tag(&mut self, ui: &egui::Ui, painter: &egui::Painter, pane: usize, at: Pos2, text: String, color: Color32) -> bool {
-        // Once dragged it stays put on screen (in that view) until the tool changes.
-        let min = match self.corner_tag_pos {
-            Some((p, pos)) if p == pane => pos,
-            _ => at + vec2(14.0, -34.0),
-        };
-        let (dragged, moved) = self.grip_tag(ui, painter, pane, min, text, color);
-        if dragged {
-            self.corner_tag_pos = Some((pane, moved));
-        }
-        dragged
     }
 
     /// The floating readout of the current tool: `at` is where it would
@@ -4334,6 +4342,7 @@ impl KerfApp {
             self.edge_pick = None;
             self.typed.clear();
             self.corner_editing = false;
+            self.corner_field2 = false;
         }
     }
 
@@ -4488,7 +4497,9 @@ impl KerfApp {
     /// else the last one used.
     fn corner_op(&self) -> kerf_core::curves::CornerOp {
         let stored = if self.tool == Tool::Chamfer { self.chamfer_size } else { self.fillet_size };
-        let size = if self.corner_editing || !self.typed.is_empty() {
+        let size = if self.corner_field2 {
+            stored
+        } else if self.corner_editing || !self.typed.is_empty() {
             // `3,1` (an uneven chamfer): the first number.
             let first = if self.tool == Tool::Chamfer { self.typed.split(',').next().unwrap_or("") } else { self.typed.as_str() };
             first.trim().parse::<f64>().unwrap_or(0.0).max(0.0)
@@ -4508,20 +4519,79 @@ impl KerfApp {
         if self.tool != Tool::Chamfer || self.edge_pick.is_none() {
             return None;
         }
-        if self.corner_editing || !self.typed.is_empty() {
-            self.typed.split_once(',').and_then(|(_, b)| b.trim().parse::<f64>().ok()).filter(|v| *v > 0.0)
-        } else {
-            self.chamfer_size2
+        if self.corner_field2 {
+            // Typing into Other side: what's typed (empty: even).
+            if self.typed.trim().is_empty() && !self.corner_editing {
+                return self.chamfer_size2;
+            }
+            return self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0);
+        }
+        match self.typed.split_once(',') {
+            Some((_, b)) => b.trim().parse::<f64>().ok().filter(|v| *v > 0.0),
+            None => self.chamfer_size2,
         }
     }
 
     /// `3,1` becomes `1,3`; an even chamfer stays as it is.
     fn swap_chamfer(&mut self) {
-        let (Some(b), a) = (self.chamfer_second(), self.corner_size()) else {
-            return self.say("Type two distances like 3,1 for a ramp; Tab swaps them", false);
+        self.commit_corner_typed();
+        let (Some(b), a) = (self.chamfer_size2, self.chamfer_size) else {
+            return self.say("Set Other side for a ramp first; swap then flips which face gets which", false);
         };
-        self.typed = format!("{},{}", trim_num(b), trim_num(a));
-        self.corner_editing = true;
+        self.chamfer_size = b;
+        self.chamfer_size2 = Some(a);
+    }
+
+    /// Fillet/Chamfer: what's typed goes into its field (the size, or a
+    /// chamfer's Other side), and sticks as the size in use.
+    fn commit_corner_typed(&mut self) {
+        let t = std::mem::take(&mut self.typed);
+        let editing = std::mem::replace(&mut self.corner_editing, false);
+        let t = t.trim();
+        if self.corner_field2 {
+            if t.is_empty() {
+                if editing {
+                    self.chamfer_size2 = None;
+                }
+            } else if let Ok(v) = t.parse::<f64>() {
+                self.chamfer_size2 = (v > 0.0).then_some(v);
+            }
+            return;
+        }
+        let (first, second) = match t.split_once(',') {
+            Some((a, b)) => (a, Some(b)),
+            None => (t, None),
+        };
+        if let Ok(v) = first.trim().parse::<f64>() {
+            if v > 0.0 {
+                if self.tool == Tool::Chamfer { self.chamfer_size = v } else { self.fillet_size = v }
+            }
+        }
+        if let Some(b) = second {
+            self.chamfer_size2 = b.trim().parse::<f64>().ok().filter(|v| *v > 0.0);
+        }
+    }
+
+    fn set_corner_field(&mut self, second: bool) {
+        self.commit_corner_typed();
+        self.typed_open = false;
+        self.corner_field2 = second && self.tool == Tool::Chamfer && self.edge_pick.is_some();
+    }
+
+    /// Fillet/Chamfer: arrows step the active size to the next 0.1 (Shift 1).
+    fn step_corner(&mut self, up: bool, big: bool) {
+        let step = if big { 1.0 } else { 0.1 };
+        let cur = if self.corner_field2 { self.chamfer_second().unwrap_or(self.corner_size()) } else { self.corner_size() };
+        self.commit_corner_typed();
+        let next = if up { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+        let next = (next.max(step) * 1e6).round() / 1e6;
+        if self.corner_field2 {
+            self.chamfer_size2 = Some(next);
+        } else if self.tool == Tool::Chamfer {
+            self.chamfer_size = next;
+        } else {
+            self.fillet_size = next;
+        }
     }
 
     fn corner_size(&self) -> f64 {

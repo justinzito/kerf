@@ -777,96 +777,215 @@ pub enum CornerOp {
     Chamfer(f64),
 }
 
-/// Corners a fillet or chamfer can work on: points where two straight
-/// segments meet (including the closing corner of a closed curve).
-pub fn corners(curve: &Curve) -> Vec<DVec3> {
-    let segs = segments(curve);
+/// The direction of travel at a segment's start and end.
+fn start_dir(s: &Seg) -> DVec3 {
+    (s.eval(1e-5) - s.start()).normalize_or_zero()
+}
+
+fn end_dir(s: &Seg) -> DVec3 {
+    (s.end() - s.eval(1.0 - 1e-5)).normalize_or_zero()
+}
+
+/// Where segment `k` starts there's a corner: the direction breaks there
+/// (not a smooth join, and not doubling straight back).
+fn is_corner(segs: &[Seg], k: usize) -> bool {
+    let n = segs.len();
+    let prev = if k == 0 { n - 1 } else { k - 1 };
+    if matches!(segs[prev], Seg::Circle { .. }) || matches!(segs[k], Seg::Circle { .. }) {
+        return false;
+    }
+    let c = end_dir(&segs[prev]).dot(start_dir(&segs[k]));
+    c < (0.5f64).to_radians().cos() && c > -1.0 + 1e-6
+}
+
+fn corner_indices(segs: &[Seg]) -> Vec<usize> {
     let n = segs.len();
     if n < 2 {
         return Vec::new();
     }
-    let range: Vec<usize> = if is_closed(&segs) { (0..n).collect() } else { (1..n).collect() };
-    range
-        .into_iter()
-        .filter(|&k| {
-            let prev = if k == 0 { n - 1 } else { k - 1 };
-            let (Seg::Line { a, b: p }, Seg::Line { b, .. }) = (segs[prev], segs[k]) else { return false };
-            let (u1, u2) = ((a - p).normalize_or_zero(), (b - p).normalize_or_zero());
-            u1.dot(u2) > -1.0 + 1e-6
-        })
-        .map(|k| segs[k].start())
-        .collect()
+    let range: Vec<usize> = if is_closed(segs) { (0..n).collect() } else { (1..n).collect() };
+    range.into_iter().filter(|&k| is_corner(segs, k)).collect()
+}
+
+fn nearest_corner(segs: &[Seg], near: DVec3) -> Option<usize> {
+    corner_indices(segs).into_iter().min_by(|&x, &y| segs[x].start().distance(near).total_cmp(&segs[y].start().distance(near)))
+}
+
+/// Corners a fillet or chamfer can work on: points where the curve's
+/// direction breaks, between any mix of lines, arcs and Bezier pieces
+/// (including the closing corner of a closed curve).
+pub fn corners(curve: &Curve) -> Vec<DVec3> {
+    let segs = segments(curve);
+    corner_indices(&segs).into_iter().map(|k| segs[k].start()).collect()
 }
 
 /// The largest fillet radius (`chamfer` false) or chamfer distance the
-/// corner nearest `near` can take before it runs off the shorter side.
+/// corner nearest `near` can take before it runs off a side.
 pub fn corner_max(curve: &Curve, near: DVec3, chamfer: bool) -> Option<f64> {
-    let (side, theta, _) = corner_info(curve, near)?;
-    Some(if chamfer { side } else { side * (theta / 2.0).tan() })
+    let segs = segments(curve);
+    let k = nearest_corner(&segs, near)?;
+    let n = segs.len();
+    let prev = if k == 0 { n - 1 } else { k - 1 };
+    if let (Seg::Line { .. }, Seg::Line { .. }) = (segs[prev], segs[k]) {
+        let (side, theta, _) = corner_info(curve, near)?;
+        return Some(if chamfer { side } else { side * (theta / 2.0).tan() });
+    }
+    // Curved sides: the largest size that still works, found by halving.
+    let p = segs[k].start();
+    let op = |v: f64| if chamfer { CornerOp::Chamfer(v) } else { CornerOp::Fillet(v) };
+    let reach = segs[prev].sample(0.01).iter().chain(segs[k].sample(0.01).iter()).map(|(_, q)| q.distance(p)).fold(0.0, f64::max);
+    let (mut lo, mut hi) = (0.0, reach * if chamfer { 1.0 } else { 4.0 });
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if modify_corner(curve, p, op(mid)).is_ok() { lo = mid } else { hi = mid }
+    }
+    (lo > 1e-6).then_some(lo)
 }
 
-/// The corner nearest `near`: its shorter side's length, the angle between
-/// its sides (radians), and the unit direction into the corner (halfway
-/// between the sides).
+/// The corner nearest `near`: a length to size against (the shorter
+/// side's), the angle between its sides (radians), and the unit direction
+/// into the corner (halfway between the sides).
 pub fn corner_info(curve: &Curve, near: DVec3) -> Option<(f64, f64, DVec3)> {
     let segs = segments(curve);
+    let k = nearest_corner(&segs, near)?;
     let n = segs.len();
-    let range: Vec<usize> = if is_closed(&segs) { (0..n).collect() } else { (1..n).collect() };
-    let k = range
-        .into_iter()
-        .filter(|&k| {
-            let prev = if k == 0 { n - 1 } else { k - 1 };
-            matches!((segs[prev], segs[k]), (Seg::Line { .. }, Seg::Line { .. }))
-        })
-        .min_by(|&x, &y| segs[x].start().distance(near).total_cmp(&segs[y].start().distance(near)))?;
     let prev = if k == 0 { n - 1 } else { k - 1 };
-    let (Seg::Line { a, b: p }, Seg::Line { b, .. }) = (segs[prev], segs[k]) else { return None };
-    let side = a.distance(p).min(b.distance(p));
-    let (u1, u2) = ((a - p).normalize(), (b - p).normalize());
+    let p = segs[k].start();
+    let side = segs[prev].start().distance(p).min(segs[k].end().distance(p));
+    let (u1, u2) = (-end_dir(&segs[prev]), start_dir(&segs[k]));
     let theta = u1.dot(u2).clamp(-1.0, 1.0).acos();
     Some((side, theta, (u1 + u2).try_normalize()?))
 }
 
-/// Fillet or chamfer the corner of `curve` nearest `near`. Works on corners
-/// between two straight segments.
+/// Fillet or chamfer the corner of `curve` nearest `near`. Between two
+/// straight sides it's exact; with a curved side (arc or Bezier) the
+/// chamfer cuts where a circle of its size around the corner meets each
+/// side, and the fillet's center is where both sides offset inward by the
+/// radius cross.
 pub fn modify_corner(curve: &Curve, near: DVec3, op: CornerOp) -> Result<Curve, String> {
     let mut segs = segments(curve);
     let n = segs.len();
-    let closed = is_closed(&segs);
-    let corners: Vec<usize> = if closed { (0..n).collect() } else { (1..n).collect() };
-    let k = corners
-        .into_iter()
-        .filter(|&k| {
-            let prev = if k == 0 { n - 1 } else { k - 1 };
-            matches!((segs[prev], segs[k]), (Seg::Line { .. }, Seg::Line { .. }))
-        })
-        .min_by(|&x, &y| segs[x].start().distance(near).total_cmp(&segs[y].start().distance(near)))
-        .ok_or("No corner between two straight segments on that curve")?;
+    let k = nearest_corner(&segs, near).ok_or("No corner on that curve (a corner is where its direction breaks)")?;
     let prev = if k == 0 { n - 1 } else { k - 1 };
-    let (Seg::Line { a, b: p }, Seg::Line { b, .. }) = (segs[prev], segs[k]) else { unreachable!() };
-    let (u1, u2) = ((a - p).normalize(), (b - p).normalize());
-    let theta = u1.dot(u2).clamp(-1.0, 1.0).acos();
-    if theta < 1e-3 || std::f64::consts::PI - theta < 1e-3 {
-        return Err("There's no corner there (the sides are in line)".into());
-    }
-    let (t, mid) = match op {
-        CornerOp::Fillet(r) if r > 0.0 => {
-            let t = r / (theta / 2.0).tan();
-            let bis = (u1 + u2).normalize();
-            let center = p + bis * (r / (theta / 2.0).sin());
-            (t, Seg::Arc { start: p + u1 * t, mid: center - bis * r, end: p + u2 * t })
-        }
-        CornerOp::Chamfer(d) if d > 0.0 => (d, Seg::Line { a: p + u1 * d, b: p + u2 * d }),
-        _ => return Err("Size must be positive".into()),
+    let size = match op {
+        CornerOp::Fillet(v) | CornerOp::Chamfer(v) => v,
     };
-    let (la, lb) = (a.distance(p), b.distance(p));
-    if t > la + 1e-9 || t > lb + 1e-9 {
-        return Err(format!("Too big for that corner: it needs {t:.3} along each side, the sides are {la:.3} and {lb:.3}"));
+    if size <= 0.0 {
+        return Err("Size must be positive".into());
     }
-    segs[prev] = Seg::Line { a, b: p + u1 * t };
-    segs[k] = Seg::Line { a: p + u2 * t, b };
-    segs.insert(k, mid);
+    let (sa, sb) = match (segs[prev], segs[k]) {
+        (Seg::Line { a, b: p }, Seg::Line { b, .. }) => {
+            let (u1, u2) = ((a - p).normalize(), (b - p).normalize());
+            let theta = u1.dot(u2).clamp(-1.0, 1.0).acos();
+            if theta < 1e-3 || std::f64::consts::PI - theta < 1e-3 {
+                return Err("There's no corner there (the sides are in line)".into());
+            }
+            let (t, mid) = match op {
+                CornerOp::Fillet(r) => {
+                    let t = r / (theta / 2.0).tan();
+                    let bis = (u1 + u2).normalize();
+                    let center = p + bis * (r / (theta / 2.0).sin());
+                    (t, Seg::Arc { start: p + u1 * t, mid: center - bis * r, end: p + u2 * t })
+                }
+                CornerOp::Chamfer(d) => (d, Seg::Line { a: p + u1 * d, b: p + u2 * d }),
+            };
+            let (la, lb) = (a.distance(p), b.distance(p));
+            if t > la + 1e-9 || t > lb + 1e-9 {
+                return Err(format!("Too big for that corner: it needs {t:.3} along each side, the sides are {la:.3} and {lb:.3}"));
+            }
+            segs[prev] = Seg::Line { a, b: p + u1 * t };
+            segs[k] = Seg::Line { a: p + u2 * t, b };
+            segs.insert(k, mid);
+            return from_segments(segs).ok_or_else(|| "Corner change left nothing".into());
+        }
+        pair => pair,
+    };
+    let p = sb.start();
+    let too_big = || "Too big for that corner (it runs off a side)".to_string();
+    let (ua, ub, mid) = match op {
+        CornerOp::Chamfer(d) => {
+            let ua = at_distance(&sa, p, d, true).ok_or_else(too_big)?;
+            let ub = at_distance(&sb, p, d, false).ok_or_else(too_big)?;
+            (ua, ub, None)
+        }
+        CornerOp::Fillet(r) => {
+            let (u1, u2) = (-end_dir(&sa), start_dir(&sb));
+            let bis = (u1 + u2).try_normalize().ok_or("There's no corner there (the sides double back)")?;
+            let half = u1.dot(u2).clamp(-1.0, 1.0).acos() / 2.0;
+            let toward = p + bis * r;
+            let one = |s: Seg| from_segments(vec![s]).ok_or_else(too_big);
+            let oa = crate::offset::offset(&one(sa)?, r, toward).map_err(|_| too_big())?;
+            let ob = crate::offset::offset(&one(sb)?, r, toward).map_err(|_| too_big())?;
+            let (ga, gb) = (segments(&oa), segments(&ob));
+            // The crossing nearest where a straight corner's center would be.
+            let guess = p + bis * (r / half.sin().max(1e-6));
+            let center = intersections(&ga, &gb)
+                .into_iter()
+                .map(|t| eval_global(&ga, t))
+                .min_by(|x, y| x.distance(guess).total_cmp(&y.distance(guess)))
+                .ok_or_else(too_big)?;
+            // The offsets are fitted (within 0.01): nudge the center until
+            // it's exactly r from both sides.
+            let mut center = center;
+            for _ in 0..30 {
+                let (qa, qb) = (sa.eval(foot(&sa, center)), sb.eval(foot(&sb, center)));
+                let (da, db) = (center.distance(qa), center.distance(qb));
+                if da < 1e-9 || db < 1e-9 {
+                    break;
+                }
+                let step = (center - qa) / da * (r - da) + (center - qb) / db * (r - db);
+                center += step;
+                if step.length() < 1e-10 {
+                    break;
+                }
+            }
+            let ua = foot(&sa, center);
+            let ub = foot(&sb, center);
+            (ua, ub, Some((center, r)))
+        }
+    };
+    if ua <= 1e-6 || ub >= 1.0 - 1e-6 {
+        return Err(too_big());
+    }
+    let (a2, b2) = (sa.sub(0.0, ua), sb.sub(ub, 1.0));
+    let (pa, pb) = (a2.end(), b2.start());
+    let join = match mid {
+        None => Seg::Line { a: pa, b: pb },
+        Some((c, r)) => {
+            let m = ((pa - c) + (pb - c)).try_normalize().ok_or_else(too_big)?;
+            Seg::Arc { start: pa, mid: c + m * r, end: pb }
+        }
+    };
+    segs[prev] = a2;
+    segs[k] = b2;
+    segs.insert(k, join);
     from_segments(segs).ok_or_else(|| "Corner change left nothing".into())
+}
+
+/// The parameter on `s` that's `d` (straight line) from `p`, searching in
+/// from its end (`from_end`) or its start.
+fn at_distance(s: &Seg, p: DVec3, d: f64, from_end: bool) -> Option<f64> {
+    const N: usize = 400;
+    let u_at = |k: usize| if from_end { 1.0 - k as f64 / N as f64 } else { k as f64 / N as f64 };
+    let far = |u: f64| s.eval(u).distance(p) >= d;
+    let k = (1..=N).find(|&k| far(u_at(k)))?;
+    let (mut inside, mut outside) = (u_at(k - 1), u_at(k));
+    for _ in 0..60 {
+        let mid = 0.5 * (inside + outside);
+        if far(mid) { outside = mid } else { inside = mid }
+    }
+    Some(0.5 * (inside + outside))
+}
+
+/// The parameter of the point on `s` closest to `p`, refined past sampling.
+fn foot(s: &Seg, p: DVec3) -> f64 {
+    let u = closest_param(std::slice::from_ref(s), p);
+    let (mut lo, mut hi) = ((u - 0.02).max(0.0), (u + 0.02).min(1.0));
+    for _ in 0..80 {
+        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if s.eval(m1).distance(p) < s.eval(m2).distance(p) { hi = m2 } else { lo = m1 }
+    }
+    0.5 * (lo + hi)
 }
 
 pub fn eval_at(curve: &Curve, t: f64) -> DVec3 {
@@ -889,6 +1008,38 @@ mod tests {
         let pl = Curve::Polyline { points: vec![v(0.0, 0.0), v(2.0, 0.0), v(4.0, 0.0), v(4.0, 3.0)], closed: false };
         assert_eq!(corners(&pl), vec![v(4.0, 0.0)]);
         assert!(corners(&Curve::Circle { center: v(0.0, 0.0), normal: DVec3::Z, radius: 2.0 }).is_empty());
+    }
+
+    #[test]
+    fn corners_between_lines_and_beziers() {
+        // A line into a Bezier hump into a line, joined (a mixed curve).
+        let segs = vec![
+            Seg::Line { a: v(-10.0, 0.0), b: v(0.0, 0.0) },
+            Seg::Cubic { c: [v(0.0, 0.0), v(0.0, 8.0), v(10.0, 8.0), v(10.0, 0.0)] },
+            Seg::Line { a: v(10.0, 0.0), b: v(20.0, 0.0) },
+        ];
+        let c = Curve::PolyCurve { segs: segs.clone() };
+        assert_eq!(corners(&c).len(), 2);
+        // Chamfer: both cut points 1.5 from the corner.
+        let out = modify_corner(&c, v(0.0, 0.0), CornerOp::Chamfer(1.5)).unwrap();
+        let s = segments(&out);
+        let Seg::Line { a, b } = s[1] else { panic!("{s:?}") };
+        assert!((a.distance(v(0.0, 0.0)) - 1.5).abs() < 1e-6 && (b.distance(v(0.0, 0.0)) - 1.5).abs() < 1e-6, "{a} {b}");
+        // Fillet: an arc of radius 1 tangent to both sides.
+        let out = modify_corner(&c, v(0.0, 0.0), CornerOp::Fillet(1.0)).unwrap();
+        let s = segments(&out);
+        let Seg::Arc { start, mid, end } = s[1] else { panic!("{s:?}") };
+        let f = arc_frame(start, mid, end).unwrap();
+        assert!((f.radius - 1.0).abs() < 1e-6, "{}", f.radius);
+        // Tangent: the arc's center is square to the line at its start...
+        assert!((f.center - start).dot(v(1.0, 0.0)).abs() < 1e-3);
+        // ...and to the Bezier's direction where the arc meets it.
+        let t = start_dir(&s[2]);
+        assert!((f.center - end).normalize().dot(t).abs() < 2e-3, "{}", (f.center - end).normalize().dot(t));
+        // Too big says so; the most it takes works.
+        assert!(modify_corner(&c, v(0.0, 0.0), CornerOp::Fillet(50.0)).is_err());
+        let m = corner_max(&c, v(0.0, 0.0), false).unwrap();
+        assert!(m > 1.0 && modify_corner(&c, v(0.0, 0.0), CornerOp::Fillet(m * 0.99)).is_ok());
     }
 
     #[test]
