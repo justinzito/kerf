@@ -112,6 +112,80 @@ impl Prim {
         }
     }
 
+    /// The sizes its input box shows, in the order they're set.
+    pub fn field_labels(self) -> &'static [&'static str] {
+        match self {
+            Prim::Box => &["Width", "Depth", "Height"],
+            Prim::Cylinder | Prim::Cone => &["Radius", "Height"],
+            Prim::TruncatedCone => &["Base r", "Height", "Top r"],
+            Prim::Sphere => &["Radius"],
+            Prim::Torus => &["Ring r", "Tube r"],
+            Prim::Ellipsoid => &["Radius 1", "Radius 2", "Radius 3"],
+            Prim::Pipe | Prim::PipeRound => &[],
+        }
+    }
+
+    /// The field the current step sets (a box's base sets Width and Depth).
+    pub fn step_field(self, d: &Draft) -> usize {
+        let n = d.points.len();
+        match (self, self.stage(d)) {
+            (Prim::Box | Prim::Ellipsoid, Stage::Height) => 2,
+            (_, Stage::Height) => 1,
+            (_, Stage::TopRadius) => 2,
+            (Prim::Torus | Prim::Ellipsoid, _) if n >= 2 => 1,
+            _ => 0,
+        }
+    }
+
+    /// The sizes the placed points have already set, by field.
+    pub fn set_values(self, d: &Draft) -> Vec<Option<f64>> {
+        let p = &d.points;
+        let n = d.plane.unwrap_or(ViewKind::Top).plane_normal().abs();
+        let r0 = (p.len() >= 2).then(|| flat(p[1] - p[0], n).length());
+        match self {
+            Prim::Box => {
+                let (r, u) = d.plane.unwrap_or(ViewKind::Top).plane_axes();
+                let wd = (p.len() >= 2).then(|| (p[1] - p[0]).dot(r).abs());
+                let dd = (p.len() >= 2).then(|| (p[1] - p[0]).dot(u).abs());
+                vec![wd, dd, None]
+            }
+            Prim::Cylinder | Prim::Cone => vec![r0, None],
+            Prim::TruncatedCone => vec![r0, d.height_locked, None],
+            Prim::Sphere => vec![None],
+            Prim::Torus => vec![r0, None],
+            Prim::Ellipsoid => {
+                let r1 = (p.len() >= 3).then(|| {
+                    let v = n.cross(flat(p[1] - p[0], n).normalize_or_zero());
+                    (p[2] - p[0]).dot(v).abs()
+                });
+                vec![r0, r1, None]
+            }
+            Prim::Pipe | Prim::PipeRound => vec![],
+        }
+    }
+
+    /// What the cursor at `q` gives the current step (a box's base: width
+    /// and depth).
+    pub fn live_values(self, d: &Draft, q: DVec3) -> [f64; 2] {
+        let p = &d.points;
+        let Some(&c) = p.first() else { return [0.0; 2] };
+        let plane = d.plane.unwrap_or(ViewKind::Top);
+        let n = plane.plane_normal().abs();
+        let dist = flat(q - c, n).length();
+        match (self, p.len()) {
+            (Prim::Box, 1) => {
+                let (r, u) = plane.plane_axes();
+                [(q - c).dot(r).abs(), (q - c).dot(u).abs()]
+            }
+            (Prim::Torus, 2) => [(dist - flat(p[1] - c, n).length()).abs(), 0.0],
+            (Prim::Ellipsoid, 2) => {
+                let v = n.cross(flat(p[1] - c, n).normalize_or_zero());
+                [(q - c).dot(v).abs(), 0.0]
+            }
+            _ => [dist, 0.0],
+        }
+    }
+
     /// Origin of the height axis: the base's center.
     pub fn base_center(self, d: &Draft) -> Option<DVec3> {
         match (self, d.points.as_slice()) {
@@ -517,4 +591,24 @@ mod pipe_tests {
         assert_eq!(pipe_radii(&c), (1.0, None));
         assert!(matches!(Prim::Pipe.click(&mut c, DVec3::ZERO, ViewKind::Top), Step::Done(Command::Pipe { end_radius: None, .. })));
     }
+    #[test]
+    fn input_box_fields_follow_the_steps() {
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        let mut d = Draft::default();
+        d.plane = Some(ViewKind::Top);
+        d.points = vec![v(0.0, 0.0)];
+        assert_eq!(Prim::Box.field_labels(), &["Width", "Depth", "Height"]);
+        assert_eq!(Prim::Box.step_field(&d), 0);
+        assert_eq!(Prim::Box.live_values(&d, v(4.0, -3.0)), [4.0, 3.0]);
+        d.points.push(v(4.0, -3.0));
+        assert_eq!(Prim::Box.step_field(&d), 2);
+        assert_eq!(Prim::Box.set_values(&d), vec![Some(4.0), Some(3.0), None]);
+        // Torus: ring set, the tube is the cursor's distance past the ring.
+        let mut t = Draft::default();
+        t.plane = Some(ViewKind::Top);
+        t.points = vec![v(0.0, 0.0), v(10.0, 0.0)];
+        assert_eq!(Prim::Torus.step_field(&t), 1);
+        assert!((Prim::Torus.live_values(&t, v(0.0, 12.0))[0] - 2.0).abs() < 1e-12);
+    }
+
 }

@@ -14,11 +14,12 @@ pub struct IconButton {
     strong: bool,
     enabled: bool,
     tip: String,
+    show_tip: bool,
 }
 
 impl IconButton {
     pub fn new(icon: Icon, tip: impl Into<String>) -> Self {
-        Self { icon, size: 32.0, icon_px: 16.0, stroke: 1.6, active: false, strong: false, enabled: true, tip: tip.into() }
+        Self { icon, size: 32.0, icon_px: 16.0, stroke: 1.6, active: false, strong: false, enabled: true, tip: tip.into(), show_tip: true }
     }
 
     /// The 40px left-bar style.
@@ -38,6 +39,12 @@ impl IconButton {
     /// Stronger accent fill (the current tool).
     pub fn strong(mut self, on: bool) -> Self {
         self.strong = on;
+        self
+    }
+
+    /// Show the tooltip on hover (off while a flyout is opening or open).
+    pub fn tip_shown(mut self, on: bool) -> Self {
+        self.show_tip = on;
         self
     }
 
@@ -65,7 +72,7 @@ impl IconButton {
         ui.painter().rect_filled(rect, radius, bg);
         let icon_rect = egui::Rect::from_center_size(rect.center(), vec2(self.icon_px, self.icon_px));
         icons::paint(ui.painter(), icon_rect, self.icon, fg, self.stroke);
-        resp.on_hover_text(self.tip)
+        if self.show_tip { resp.on_hover_text(self.tip) } else { resp }
     }
 }
 

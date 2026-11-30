@@ -233,6 +233,8 @@ pub struct Draft {
     pub factor_set: Option<f64>,
     /// Polar array: how many copies (and `angle`: the turn they span).
     pub count: usize,
+    /// Box primitive: the base's width and depth once set (typed or stepped).
+    pub dims: [Option<f64>; 2],
     /// Move: the live offset from the base point.
     pub move_delta: DVec3,
     /// Move / Offset: the distance once set (typed or stepped); unset, the cursor drives it.
@@ -727,6 +729,25 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
             Ok(c + typed_direction(d, c, cursor, view) * dist)
         }
         Tool::Primitive(p) if d.points.len() == 1 && p != Prim::Box => typed_point(Tool::Circle, d, text, cursor, view),
+        // Torus tube radius: out past the ring by that much.
+        Tool::Primitive(Prim::Torus) if d.points.len() == 2 => {
+            let t: f64 = t.parse().map_err(|_| format!("`{t}` isn't a radius"))?;
+            if t <= 0.0 {
+                return Err("Radius must be positive".into());
+            }
+            let (c, n) = (d.points[0], view.plane_normal().abs());
+            let ring = ((d.points[1] - c) - n * (d.points[1] - c).dot(n)).length();
+            Ok(c + typed_direction(d, c, cursor, view) * (ring + t))
+        }
+        // Truncated cone's top radius.
+        Tool::Primitive(Prim::TruncatedCone) if d.points.len() == 2 && d.height_locked.is_some() => {
+            let t: f64 = t.parse().map_err(|_| format!("`{t}` isn't a radius"))?;
+            if t < 0.0 {
+                return Err("Radius can't be negative".into());
+            }
+            let c = d.points[0];
+            Ok(c + typed_direction(d, c, cursor, view) * t)
+        }
         Tool::Rectangle if d.points.len() == 1 => {
             let wh: Vec<f64> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
             let [w, h] = wh[..] else { return Err("Type width,height (like 40,20)".into()) };
