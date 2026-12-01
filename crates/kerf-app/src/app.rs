@@ -170,6 +170,8 @@ pub struct KerfApp {
     poly_field_sides: bool,
     /// Polygon: the size the cursor gives right now (for the input box).
     poly_live: f64,
+    /// Subtract / intersect: a result in separate pieces stays one object (kept between uses).
+    bool_group: bool,
     /// Primitives: the box base's typing goes to Depth (else Width).
     prim_field2: bool,
     /// Primitives: what the cursor gives the current step (box: width, depth).
@@ -369,6 +371,7 @@ impl KerfApp {
             array_field_angle: false,
             poly_field_sides: false,
             poly_live: 0.0,
+            bool_group: false,
             prim_field2: false,
             prim_live: [0.0; 2],
             scale_on_factor: false,
@@ -1108,6 +1111,15 @@ impl KerfApp {
                     hint: "↑↓ steps".into(),
                 })
             }
+            Tool::Boolean(op) if op != BoolOp::Union => Some(Spec {
+                title: op.name(),
+                fields: vec![],
+                chips: vec![
+                    input_box::Chip { label: "separate", on: !self.bool_group },
+                    input_box::Chip { label: "group", on: self.bool_group },
+                ],
+                hint: "pieces that don't touch".into(),
+            }),
             Tool::Primitive(p) if !p.is_pipe() && !self.draft.points.is_empty() => {
                 let typing = !self.typed.is_empty() || self.typed_open;
                 let labels = p.field_labels();
@@ -1254,6 +1266,9 @@ impl KerfApp {
                 Tool::Fillet | Tool::Chamfer => self.set_corner_field(k == 1),
                 _ => {}
             }
+        }
+        if let (Some(k), Tool::Boolean(_)) = (ev.chip, self.tool) {
+            self.bool_group = k == 1;
         }
         if let (Some(_), Tool::Chamfer) = (ev.chip, self.tool) {
             self.swap_chamfer();
@@ -1880,11 +1895,15 @@ impl KerfApp {
 
     fn explode_selection(&mut self) {
         let mut ids = self.selected_curves();
+        // Arrays and grouped booleans split into their pieces.
         ids.extend(self.selection.iter().copied().filter(|id| {
-            matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Solid { recipe: kerf_core::SolidRecipe::Array { .. } }))
+            matches!(
+                self.doc.get(*id).map(|o| &o.kind),
+                Some(ObjectKind::Solid { recipe: kerf_core::SolidRecipe::Array { .. } | kerf_core::SolidRecipe::Boolean { piece: None, .. } })
+            )
         }));
         if ids.is_empty() {
-            return self.say("Select curves or an array to explode", true);
+            return self.say("Select curves, an array or a group to explode", true);
         }
         if let Some(Outcome::Changed { created, .. }) = self.run(Command::Explode(ids)) {
             self.selection = created.into_iter().collect();
@@ -4314,9 +4333,9 @@ impl KerfApp {
                 return;
             }
             BoolOp::Subtract if d.cutters.is_empty() => return self.say("Pick the solids to cut away", true),
-            BoolOp::Subtract => Command::Boolean { op, targets: d.targets.clone(), tools: d.cutters.clone() },
+            BoolOp::Subtract => Command::Boolean { op, targets: d.targets.clone(), tools: d.cutters.clone(), group: self.bool_group },
             _ if d.targets.len() < 2 => return self.say("Pick at least two solids", true),
-            _ => Command::Boolean { op, targets: d.targets[..1].to_vec(), tools: d.targets[1..].to_vec() },
+            _ => Command::Boolean { op, targets: d.targets[..1].to_vec(), tools: d.targets[1..].to_vec(), group: op == BoolOp::Intersect && self.bool_group },
         };
         self.handle_step(Step::Done(cmd));
     }

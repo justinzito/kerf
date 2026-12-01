@@ -83,7 +83,8 @@ pub enum Command {
     Revolve { ids: Vec<ObjectId>, a: DVec3, b: DVec3, angle: f64 },
     /// Union or intersect `targets` and `tools` together, or cut all the
     /// tools out of each target. Baked: the inputs are removed.
-    Boolean { op: BoolOp, targets: Vec<ObjectId>, tools: Vec<ObjectId> },
+    /// `group`: a result in separate pieces stays one object (else one per piece).
+    Boolean { op: BoolOp, targets: Vec<ObjectId>, tools: Vec<ObjectId>, group: bool },
     /// Break boolean results made of separate solids into one object each.
     Split(Vec<ObjectId>),
     /// Extrude a curve and subtract it from (or `join` it to) solids: the
@@ -234,6 +235,9 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
         }
         "union" | "subtract" | "intersect" => {
             let op = match name.as_str() { "union" => BoolOp::Union, "subtract" => BoolOp::Subtract, _ => BoolOp::Intersect };
+            // `group`: keep a result in separate pieces as one object.
+            let group = args.iter().any(|a| a.eq_ignore_ascii_case("group"));
+            let args: Vec<&str> = args.iter().copied().filter(|a| !a.eq_ignore_ascii_case("group")).collect();
             let ids = |xs: &[&str]| xs.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>();
             let (targets, tools) = match args.iter().position(|a| *a == "/") {
                 Some(k) => (ids(&args[..k])?, ids(&args[k + 1..])?),
@@ -242,7 +246,8 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                     (ids(&args[..1])?, ids(&args[1..])?)
                 }
             };
-            Command::Boolean { op, targets, tools }
+            ensure!(!(group && op == BoolOp::Union), "union doesn't group (join will, later)");
+            Command::Boolean { op, targets, tools, group }
         }
         "pipe" => {
             ensure!(args.len() >= 2, "pipe needs a curve and a radius: pipe <curve> 1 [end radius] [flat|round]");
@@ -632,7 +637,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 _ => Outcome::Changed { created, deleted: vec![] },
             })
         }
-        Command::Boolean { op, targets, tools } => {
+        Command::Boolean { op, targets, tools, group } => {
             ensure!(!targets.is_empty() && !tools.is_empty(), "{} needs at least two solids", op.name().to_lowercase());
             let recipe_of = |id: &ObjectId| match doc.get(*id).map(|o| &o.kind) {
                 Some(ObjectKind::Solid { recipe }) => Ok(recipe.clone()),
@@ -660,11 +665,12 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 results.push((r, if op == BoolOp::Union { "Union".into() } else { "Intersection".into() }));
             }
             // A result that fell apart (a slot cut right through) becomes one
-            // object per separate solid, each keeping the whole history.
+            // object per separate solid, each keeping the whole history;
+            // grouped, it stays one object (Explode splits it later).
             let mut split = Vec::new();
             for (r, name) in results {
                 let pieces = crate::kernel::boolean_pieces(&r).map_err(|e| anyhow!("{} failed: {e}", op.name().to_lowercase()))?;
-                if pieces.len() > 1 {
+                if pieces.len() > 1 && !group {
                     for c in pieces {
                         let SolidRecipe::Boolean { operation, target, tools, .. } = &r else { unreachable!() };
                         let p = SolidRecipe::Boolean { operation: *operation, target: target.clone(), tools: tools.clone(), piece: Some(c) };
@@ -696,7 +702,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             let targets = if targets.is_empty() { overlapping(doc, &tools) } else { targets };
             ensure!(!targets.is_empty(), "the {} doesn't touch any solid; name one: {} {curve} {distance} <solid>", if join { "boss" } else { "cut" }, if join { "boss" } else { "cut" });
             let op = if join { BoolOp::Union } else { BoolOp::Subtract };
-            apply(Command::Boolean { op, targets, tools }, doc)
+            apply(Command::Boolean { op, targets, tools, group: false }, doc)
         }
         Command::CutWith { cutter, targets, what } => {
             crate::kernel::build(&cutter).map_err(|e| anyhow!("couldn't build the {what}: {e}"))?;
@@ -706,7 +712,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 doc.remove(tool);
                 bail!("the {what} doesn't reach any solid (is the point on a surface?)");
             }
-            apply(Command::Boolean { op: BoolOp::Subtract, targets, tools: vec![tool] }, doc)
+            apply(Command::Boolean { op: BoolOp::Subtract, targets, tools: vec![tool], group: false }, doc)
         }
         Command::Scale { ids, center, factor } => {
             ensure!(factor > 1e-9, "the factor must be more than 0");
@@ -858,6 +864,22 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                     created.extend(array.array_copies().into_iter().map(|r| doc.add("Solid", ObjectKind::Solid { recipe: r })));
                     continue;
                 }
+                // A grouped boolean result splits into its pieces.
+                if let Some(ObjectKind::Solid { recipe: r @ SolidRecipe::Boolean { piece: None, .. } }) = doc.get(id).map(|o| o.kind.clone()) {
+                    let pieces = crate::kernel::boolean_pieces(&r).map_err(|e| anyhow!("{e}"))?;
+                    if pieces.len() > 1 {
+                        let name = doc.get(id).map(|o| o.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string()).unwrap_or_default();
+                        let name = if name.is_empty() { "Solid".to_string() } else { name };
+                        doc.remove(id);
+                        deleted.push(id);
+                        let SolidRecipe::Boolean { operation, target, tools, .. } = &r else { unreachable!() };
+                        for c in pieces {
+                            let p = SolidRecipe::Boolean { operation: *operation, target: target.clone(), tools: tools.clone(), piece: Some(c) };
+                            created.push(doc.add(&name, ObjectKind::Solid { recipe: p }));
+                        }
+                        continue;
+                    }
+                }
                 if matches!(doc.get(id).map(|o| &o.kind), Some(ObjectKind::Solid { .. })) {
                     continue;
                 }
@@ -867,7 +889,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                     created.extend(parts.into_iter().map(|c| add_curve(doc, c)));
                 }
             }
-            ensure!(!deleted.is_empty(), "nothing to explode: those are already single pieces (explode splits curves and arrays)");
+            ensure!(!deleted.is_empty(), "nothing to explode: those are already single pieces (explode splits curves, arrays and groups)");
             Ok(Outcome::Changed { created, deleted })
         }
         Command::Extrude { ids, distance } => {
@@ -1120,6 +1142,27 @@ mod tests {
     fn run(doc: &mut Document, s: &str) -> anyhow::Result<Outcome> {
         let c = parse(s, doc)?;
         apply(c, doc)
+    }
+
+    #[test]
+    fn grouped_boolean_stays_one_object() {
+        // A thin box right through a block leaves two halves.
+        let setup = |d: &mut Document| {
+            run(d, "box 0,0 10,10 5").unwrap();
+            run(d, "box 4.5,-1 5.5,11 5").unwrap();
+        };
+        let mut d = Document::new();
+        setup(&mut d);
+        let Outcome::Changed { created, .. } = run(&mut d, "subtract 1 / 2").unwrap() else { panic!() };
+        assert_eq!(created.len(), 2, "separate by default");
+        let mut g = Document::new();
+        setup(&mut g);
+        let Outcome::Changed { created, .. } = run(&mut g, "subtract 1 / 2 group").unwrap() else { panic!() };
+        assert_eq!(created.len(), 1, "grouped");
+        // Explode splits the group.
+        let Outcome::Changed { created, .. } = run(&mut g, &format!("explode {}", created[0])).unwrap() else { panic!() };
+        assert_eq!(created.len(), 2);
+        assert!(run(&mut g, "union 4 5 group").is_err(), "union doesn't group");
     }
 
     #[test]
