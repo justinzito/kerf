@@ -30,6 +30,40 @@ pub fn save_ui_setting(key: &str, value: Value) {
     let _ = std::fs::write(path, serde_json::to_string_pretty(&all).unwrap_or_default());
 }
 
+/// The last session if it ended in a crash: its `state.json`, when that
+/// process is gone and never marked itself closed. None while it's still
+/// running (another copy of Kerf) or after a normal quit.
+pub fn crashed_session() -> Option<Value> {
+    let read = |name: &str| std::fs::read_to_string(dir().join(name)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let state = read("state.json")?;
+    let pid = state["pid"].as_u64()? as u32;
+    if pid == std::process::id() || process_alive(pid) {
+        return None;
+    }
+    if read("closed.json").and_then(|c| c["pid"].as_u64()) == Some(pid as u64) {
+        return None;
+    }
+    Some(state)
+}
+
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A normal quit: the next launch won't treat this session as a crash.
+pub fn mark_closed() {
+    let _ = write_json("closed.json", &serde_json::json!({ "pid": std::process::id(), "at_ms": now_ms() as u64 }));
+}
+
+/// Read a file kept in the live folder.
+pub fn read_json(name: &str) -> Option<Value> {
+    std::fs::read_to_string(dir().join(name)).ok().and_then(|t| serde_json::from_str(&t).ok())
+}
+
 pub fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }

@@ -461,7 +461,8 @@ impl KerfApp {
             shot_last: Instant::now(),
             shot_rev: 0,
         };
-        if let Some(p) = path {
+        let recovered = live::crashed_session().is_some_and(|state| app.recover(&state, path.as_ref()));
+        if let (false, Some(p)) = (recovered, path) {
             if p.exists() {
                 app.open(p);
             } else {
@@ -611,6 +612,87 @@ impl KerfApp {
         }
     }
 
+    /// The views to save with the document: every camera, the layout and
+    /// the active view.
+    fn saved_views(&self) -> serde_json::Value {
+        let layout = match self.layout {
+            Layout::Four => serde_json::json!("four"),
+            Layout::Single(i) => serde_json::json!({ "single": i }),
+        };
+        serde_json::json!({ "cameras": self.cameras, "layout": layout, "active": self.active })
+    }
+
+    /// Take a document's saved views into the app. False when there are
+    /// none (or they don't read), leaving the views as they are.
+    fn load_views(&mut self, v: &serde_json::Value) -> bool {
+        let Ok(cameras) = serde_json::from_value::<[Camera; 4]>(v["cameras"].clone()) else { return false };
+        // Only if each view is the kind it should be.
+        if cameras.iter().zip(ViewKind::ALL).any(|(c, k)| c.kind != k) {
+            return false;
+        }
+        self.cameras = cameras;
+        self.layout = match v["layout"]["single"].as_u64() {
+            Some(i) if i < 4 => Layout::Single(i as usize),
+            _ => Layout::Four,
+        };
+        self.active = v["active"].as_u64().filter(|i| *i < 4).unwrap_or(0) as usize;
+        true
+    }
+
+    /// After a crash: bring back what was on screen (the document with its
+    /// unsaved edits, the markup and the views), keeping a copy of it in
+    /// ~/.kerf. If the last launch crashed right after recovering, start
+    /// empty instead (the copy is still kept), so a document that crashes
+    /// Kerf can't trap it in a loop.
+    fn recover(&mut self, state: &serde_json::Value, launch: Option<&PathBuf>) -> bool {
+        let live_doc = live::dir().join("document.kerf");
+        let Ok(mut doc) = Document::load(&live_doc) else { return false };
+        if doc.objects.is_empty() && doc.annotations.is_null() {
+            return false;
+        }
+        let crashed_path = state["document"]["path"].as_str().map(PathBuf::from);
+        if launch.is_some() && launch != crashed_path.as_ref() {
+            return false;
+        }
+        let stamp = std::process::Command::new("date")
+            .arg("+%Y-%m-%d-%H%M%S")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| (live::now_ms() / 1000).to_string());
+        let backup = live::dir().parent().map(|d| d.join(format!("recovered-{stamp}.kerf")));
+        if let Some(b) = &backup {
+            let _ = std::fs::copy(&live_doc, b);
+        }
+        let shown = backup.as_ref().and_then(|b| b.file_name()).map(|n| format!("~/.kerf/{}", n.to_string_lossy())).unwrap_or_default();
+        // A crash right after the last recovery: don't load it again.
+        let crashed_pid = state["pid"].as_u64();
+        let again = live::read_json("recovering.json").is_some_and(|r| {
+            r["by"].as_u64() == crashed_pid && state["updated_ms"].as_u64().unwrap_or(0).saturating_sub(r["at_ms"].as_u64().unwrap_or(0)) < 60_000
+        });
+        if again {
+            self.say(format!("Crashed right after recovering, so started empty (your work: {shown})"), true);
+            return false;
+        }
+        let _ = live::write_json(
+            "recovering.json",
+            &serde_json::json!({ "from": crashed_pid, "by": std::process::id(), "at_ms": live::now_ms() as u64 }),
+        );
+        let views = std::mem::take(&mut doc.views);
+        self.load_notes(&mut doc);
+        self.doc = doc;
+        self.selection.clear();
+        self.changed();
+        self.dirty = state["document"]["dirty"].as_bool().unwrap_or(true);
+        self.disk_mtime = crashed_path.as_ref().and_then(|p| mtime(p));
+        self.path = crashed_path;
+        self.fit_pending = !self.load_views(&views);
+        self.say(format!("Recovered after a crash (copy: {shown})"), false);
+        true
+    }
+
     /// Markup to write into the document on save.
     fn saved_notes(&self) -> serde_json::Value {
         annotate::Saved {
@@ -638,6 +720,7 @@ impl KerfApp {
     fn open(&mut self, p: PathBuf) {
         match Document::load(&p) {
             Ok(mut doc) => {
+                let views = std::mem::take(&mut doc.views);
                 self.load_notes(&mut doc);
                 self.doc = doc;
                 self.undo.clear();
@@ -648,7 +731,8 @@ impl KerfApp {
                 self.path = Some(p);
                 self.changed();
                 self.dirty = false;
-                self.fit_pending = true;
+                // The views it was saved with, else fit the model.
+                self.fit_pending = !self.load_views(&views);
             }
             Err(e) => self.say(format!("Couldn't open {}: {e:#}", p.display()), true),
         }
@@ -664,6 +748,7 @@ impl KerfApp {
         };
         let mut doc = self.doc.clone();
         doc.annotations = self.saved_notes();
+        doc.views = self.saved_views();
         match doc.save(&path) {
             Ok(()) => {
                 self.disk_mtime = mtime(&path);
@@ -704,6 +789,8 @@ impl KerfApp {
             }
             match Document::load(&path) {
                 Ok(mut doc) => {
+                    // Reloading keeps the views as they are.
+                    doc.views = serde_json::Value::Null;
                     self.load_notes(&mut doc);
                     self.undo.push(Snap::Doc(std::mem::replace(&mut self.doc, doc)));
                     self.redo.clear();
@@ -2500,6 +2587,9 @@ impl KerfApp {
                     self.undo.push(Snap::Doc(std::mem::replace(&mut self.doc, Document::new())));
                     self.load_notes(&mut Document::new());
                     self.path = None;
+                    // A new project starts with the default views.
+                    self.cameras = ViewKind::ALL.map(Camera::new);
+                    self.layout = Layout::Four;
                     self.changed();
                     self.dirty = false;
                 }
@@ -5001,7 +5091,11 @@ impl KerfApp {
         if key != self.live_key && self.live_written.elapsed() > Duration::from_millis(250) {
             let state = self.live_state();
             // The exact document (unsaved edits too) for `kerf inspect` / `kerf try`.
-            if let Ok(doc) = serde_json::to_value(&self.doc) {
+            // With its markup and views too, so a crash can bring it all back.
+            let mut doc = self.doc.clone();
+            doc.annotations = self.saved_notes();
+            doc.views = self.saved_views();
+            if let Ok(doc) = serde_json::to_value(&doc) {
                 let _ = live::write_json("document.kerf", &doc);
             }
             if live::write_json("state.json", &state).is_ok() {
@@ -5635,8 +5729,17 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
 }
 
 impl eframe::App for KerfApp {
+    /// A normal quit: the next launch won't recover this session as a crash.
+    fn on_exit(&mut self) {
+        live::mark_closed();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Closing the window is a normal quit too (not a crash).
+        if ctx.input(|i| i.viewport().close_requested()) {
+            live::mark_closed();
+        }
         // Traffic lights centered in the 44 pt top bar.
         #[cfg(target_os = "macos")]
         crate::macos::place_traffic_lights(frame, TOP_BAR_HEIGHT as f64, 20.0);

@@ -17,6 +17,10 @@ pub struct Document {
     /// CLI edits to the file keep it.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub annotations: serde_json::Value,
+    /// The app's views when the file was saved (cameras, layout), restored
+    /// on opening it. Carried along like `annotations`.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub views: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,7 +250,7 @@ pub const FILE_VERSION: u32 = 1;
 
 impl Document {
     pub fn new() -> Self {
-        Self { version: FILE_VERSION, next_id: 1, objects: Vec::new(), annotations: serde_json::Value::Null }
+        Self { version: FILE_VERSION, next_id: 1, objects: Vec::new(), annotations: serde_json::Value::Null, views: serde_json::Value::Null }
     }
 
     pub fn add(&mut self, prefix: &str, kind: ObjectKind) -> ObjectId {
