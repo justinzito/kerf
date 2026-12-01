@@ -599,6 +599,11 @@ fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             };
             result.filter(|r| sane_finish(&shape, r, &picked, size)).ok_or_else(|| anyhow!("{what} doesn't fit those edges (try smaller)"))
         }
+        SolidRecipe::Group { parts } => {
+            anyhow::ensure!(!parts.is_empty(), "an empty group");
+            let shapes = parts.iter().map(build).collect::<anyhow::Result<Vec<_>>>()?;
+            Ok(Shape::from(Compound::from_shapes(&shapes)))
+        }
         SolidRecipe::Array { count, axis, .. } => {
             anyhow::ensure!(*count >= 1, "an array needs at least one copy");
             anyhow::ensure!(axis.length() > 1e-12, "an array needs an axis");
@@ -1008,6 +1013,7 @@ pub fn tessellate_recipe(recipe: &SolidRecipe) -> anyhow::Result<Tessellation> {
     let hide_smooth = |r: &SolidRecipe| matches!(r, SolidRecipe::Boolean { .. } | SolidRecipe::Pipe { .. });
     let smooth = match recipe {
         SolidRecipe::Array { base, .. } => hide_smooth(base),
+        SolidRecipe::Group { parts } => parts.iter().any(|p| hide_smooth(p) || matches!(p, SolidRecipe::Array { base, .. } if hide_smooth(base))),
         r => hide_smooth(r),
     };
     let mut t = tessellate_with(&shape, 0.01, smooth)?;

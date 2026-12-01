@@ -532,13 +532,31 @@ impl KerfApp {
                     self.say(format!("Deleted {} object(s)", ids.len()), false);
                 }
                 if let Outcome::Changed { created, deleted } = &outcome {
+                    // What was made: curves, solids, and the parts in any groups.
+                    let solid = |id: &ObjectId| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Solid { .. }));
+                    let made_solids = created.iter().filter(|id| solid(id)).count();
+                    let made_curves = created.len() - made_solids;
+                    let grouped: usize = created
+                        .iter()
+                        .filter_map(|id| match self.doc.get(*id).map(|o| &o.kind) {
+                            Some(ObjectKind::Solid { recipe: kerf_core::SolidRecipe::Group { parts } }) => Some(parts.len()),
+                            _ => None,
+                        })
+                        .sum();
+                    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
                     let msg = match (verb, created.len()) {
                         ("Trimmed", 0) => "Trimmed: curve removed (no crossings)".to_string(),
+                        ("Joined", _) if grouped > 0 && made_curves == 0 => format!("Grouped {grouped} solids into one"),
+                        ("Joined", _) if grouped > 0 => {
+                            format!("Grouped {grouped} solids into one; joined curves into {}", plural(made_curves, "curve", "curves"))
+                        }
                         ("Joined", n) => format!("Joined {} curves into {n}", deleted.len()),
                         ("Pasted", n) => format!("Pasted {n} object(s) in place. Drag to move them."),
                         ("Copied", n) => format!("Copied {n} object(s)"),
                         ("Extruded", n) => format!("Extruded {} curve(s) into {n} solid(s)", deleted.len()),
-                        ("Exploded", n) => format!("Exploded into {n} curves"),
+                        ("Exploded", _) if made_curves == 0 => format!("Exploded into {}", plural(made_solids, "solid", "solids")),
+                        ("Exploded", _) if made_solids == 0 => format!("Exploded into {}", plural(made_curves, "curve", "curves")),
+                        ("Exploded", _) => format!("Exploded into {} and {}", plural(made_solids, "solid", "solids"), plural(made_curves, "curve", "curves")),
                         (v, n) => format!("{v}: {n} curve(s) left"),
                     };
                     self.say(msg, false);
@@ -1884,9 +1902,11 @@ impl KerfApp {
     }
 
     fn join_selection(&mut self) {
-        let ids = self.selected_curves();
-        if ids.len() < 2 {
-            return self.say("Select two or more curves to join", true);
+        // Curves join end to end; solids group into one object.
+        let ids: Vec<ObjectId> = self.selection.iter().copied().collect();
+        let solids = ids.iter().filter(|id| matches!(self.doc.get(**id).map(|o| &o.kind), Some(ObjectKind::Solid { .. }))).count();
+        if ids.len() - solids < 2 && solids < 2 {
+            return self.say("Select two or more curves (or solids, to group them) to join", true);
         }
         if let Some(Outcome::Changed { created, .. }) = self.run(Command::Join(ids)) {
             self.selection = created.into_iter().collect();
@@ -1899,7 +1919,7 @@ impl KerfApp {
         ids.extend(self.selection.iter().copied().filter(|id| {
             matches!(
                 self.doc.get(*id).map(|o| &o.kind),
-                Some(ObjectKind::Solid { recipe: kerf_core::SolidRecipe::Array { .. } | kerf_core::SolidRecipe::Boolean { piece: None, .. } })
+                Some(ObjectKind::Solid { recipe: kerf_core::SolidRecipe::Array { .. } | kerf_core::SolidRecipe::Group { .. } | kerf_core::SolidRecipe::Boolean { piece: None, .. } })
             )
         }));
         if ids.is_empty() {

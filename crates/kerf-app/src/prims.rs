@@ -403,7 +403,7 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
             }
         }
         SolidRecipe::Boolean { target, .. } => out.extend(wire(target)),
-        SolidRecipe::Array { .. } => {
+        SolidRecipe::Array { .. } | SolidRecipe::Group { .. } => {
             for copy in recipe.array_copies() {
                 out.extend(wire(&copy));
             }

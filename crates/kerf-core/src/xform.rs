@@ -131,6 +131,7 @@ impl SolidRecipe {
                 edges: edges.iter().map(|p| x.point(*p)).collect(),
                 radius: *radius * x.scale(),
             },
+            SolidRecipe::Group { parts } => SolidRecipe::Group { parts: parts.iter().map(|p| p.transformed(x)).collect() },
             SolidRecipe::Array { base, center, axis, count, angle } => SolidRecipe::Array {
                 base: Box::new(base.transformed(x)),
                 center: x.point(*center),

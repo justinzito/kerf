@@ -463,7 +463,7 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             Command::AddSolid(recipe)
         }
         "join" => {
-            ensure!(args.len() >= 2, "join needs at least two curves: join <id> <id> ...");
+            ensure!(args.len() >= 2, "join needs at least two curves or solids: join <id> <id> ...");
             Command::Join(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
         }
         "explode" => {
@@ -589,6 +589,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Revolve { .. } => "Revolve",
                 SolidRecipe::Pipe { .. } => "Pipe",
                 SolidRecipe::Array { .. } => "Array",
+                SolidRecipe::Group { .. } => "Group",
                 SolidRecipe::Boolean { operation: BoolOp::Union, .. } => "Union",
                 SolidRecipe::Boolean { operation: BoolOp::Intersect, .. } => "Intersection",
                 SolidRecipe::Boolean { .. } | SolidRecipe::Fillet { .. } | SolidRecipe::Chamfer { .. } => "Solid",
@@ -844,14 +845,46 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             Ok(Outcome::Modified(vec![id]))
         }
         Command::Join(ids) => {
-            let curves = ids.iter().map(|id| curve_of(doc, *id).cloned()).collect::<anyhow::Result<Vec<_>>>()?;
-            let joined = crate::curves::join(&curves);
-            ensure!(joined.len() < curves.len(), "nothing to join: none of those curves' ends touch");
-            for id in &ids {
-                doc.remove(*id);
+            // Solids join into one group (a group joined in adds its parts);
+            // curves join end to end.
+            let (solid_ids, curve_ids): (Vec<ObjectId>, Vec<ObjectId>) =
+                ids.iter().partition(|id| matches!(doc.get(**id).map(|o| &o.kind), Some(ObjectKind::Solid { .. })));
+            let mut created = Vec::new();
+            let mut deleted = Vec::new();
+            if solid_ids.len() >= 2 {
+                let mut parts = Vec::new();
+                for id in &solid_ids {
+                    match doc.get(*id).map(|o| &o.kind) {
+                        Some(ObjectKind::Solid { recipe: SolidRecipe::Group { parts: inner } }) => parts.extend(inner.iter().cloned()),
+                        Some(ObjectKind::Solid { recipe }) => parts.push(recipe.clone()),
+                        _ => {}
+                    }
+                }
+                let recipe = SolidRecipe::Group { parts };
+                crate::kernel::build(&recipe).map_err(|e| anyhow!("{e}"))?;
+                for id in &solid_ids {
+                    doc.remove(*id);
+                }
+                deleted.extend(solid_ids.iter().copied());
+                created.push(doc.add("Group", ObjectKind::Solid { recipe }));
+            } else {
+                ensure!(solid_ids.is_empty() || curve_ids.len() >= 2, "join groups two or more solids (one solid has nothing to join)");
             }
-            let created = joined.into_iter().map(|c| add_curve(doc, c)).collect();
-            Ok(Outcome::Changed { created, deleted: ids })
+            if curve_ids.len() >= 2 {
+                let curves = curve_ids.iter().map(|id| curve_of(doc, *id).cloned()).collect::<anyhow::Result<Vec<_>>>()?;
+                let joined = crate::curves::join(&curves);
+                if joined.len() < curves.len() {
+                    for id in &curve_ids {
+                        doc.remove(*id);
+                    }
+                    deleted.extend(curve_ids.iter().copied());
+                    created.extend(joined.into_iter().map(|c| add_curve(doc, c)));
+                } else {
+                    ensure!(!created.is_empty(), "nothing to join: none of those curves' ends touch");
+                }
+            }
+            ensure!(!created.is_empty(), "join needs two or more curves or solids");
+            Ok(Outcome::Changed { created, deleted })
         }
         Command::Explode(ids) => {
             let mut created = Vec::new();
@@ -862,6 +895,19 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                     doc.remove(id);
                     deleted.push(id);
                     created.extend(array.array_copies().into_iter().map(|r| doc.add("Solid", ObjectKind::Solid { recipe: r })));
+                    continue;
+                }
+                // A group splits into its parts (an array in it stays an array).
+                if let Some(ObjectKind::Solid { recipe: SolidRecipe::Group { parts } }) = doc.get(id).map(|o| o.kind.clone()) {
+                    doc.remove(id);
+                    deleted.push(id);
+                    created.extend(parts.into_iter().map(|r| {
+                        let name = match &r {
+                            SolidRecipe::Array { .. } => "Array",
+                            _ => "Solid",
+                        };
+                        doc.add(name, ObjectKind::Solid { recipe: r })
+                    }));
                     continue;
                 }
                 // A grouped boolean result splits into its pieces.
@@ -1142,6 +1188,35 @@ mod tests {
     fn run(doc: &mut Document, s: &str) -> anyhow::Result<Outcome> {
         let c = parse(s, doc)?;
         apply(c, doc)
+    }
+
+    #[test]
+    fn join_groups_solids_and_explode_splits_them() {
+        let mut d = Document::new();
+        run(&mut d, "box 0,0 2,2 2").unwrap(); // 1
+        run(&mut d, "box 5,0 7,2 2").unwrap(); // 2
+        let Outcome::Changed { created, deleted } = run(&mut d, "join 1 2").unwrap() else { panic!() };
+        assert_eq!((created.len(), deleted.len()), (1, 2));
+        let g = created[0];
+        assert!(matches!(&d.get(g).unwrap().kind, ObjectKind::Solid { recipe: SolidRecipe::Group { parts } } if parts.len() == 2));
+        // A group moves as one and cuts as all its parts.
+        run(&mut d, &format!("move {g} 0,0,1")).unwrap();
+        run(&mut d, "box -1,-1,-1 8,3 5").unwrap();
+        let block = d.objects.last().unwrap().id;
+        let Outcome::Changed { created, .. } = run(&mut d, &format!("subtract {block} / {g}")).unwrap() else { panic!() };
+        let ObjectKind::Solid { recipe } = &d.get(created[0]).unwrap().kind else { panic!() };
+        let vol = crate::kernel::build(recipe).unwrap().volume();
+        assert!((vol - (9.0 * 4.0 * 5.0 - 2.0 * 8.0)).abs() < 1e-6, "{vol}");
+        // Joining a group with another solid adds to it; explode gives the parts back.
+        let mut e = Document::new();
+        run(&mut e, "box 0,0 2,2 2").unwrap();
+        run(&mut e, "box 5,0 7,2 2").unwrap();
+        run(&mut e, "box 10,0 12,2 2").unwrap();
+        let Outcome::Changed { created, .. } = run(&mut e, "join 1 2").unwrap() else { panic!() };
+        let Outcome::Changed { created, .. } = run(&mut e, &format!("join {} 3", created[0])).unwrap() else { panic!() };
+        let Outcome::Changed { created, .. } = run(&mut e, &format!("explode {}", created[0])).unwrap() else { panic!() };
+        assert_eq!(created.len(), 3);
+        assert!(run(&mut e, &format!("join {}", created[0])).is_err());
     }
 
     #[test]

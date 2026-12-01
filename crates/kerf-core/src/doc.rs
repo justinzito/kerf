@@ -123,6 +123,9 @@ pub enum SolidRecipe {
         /// Radians: the turn the copies span (2π for all the way around).
         angle: f64,
     },
+    /// Solids joined into one object (Join), each still its own piece.
+    /// Explode splits it again.
+    Group { parts: Vec<SolidRecipe> },
     /// Round edges of a solid (baked, like booleans: the base stays inside).
     /// Edges are points on them; the rebuilt base's nearest edges are used,
     /// so they follow moves, rotations and mirrors.
@@ -193,6 +196,8 @@ impl SolidRecipe {
                 let step = if full { angle / n as f64 } else if n > 1 { angle / (n - 1) as f64 } else { 0.0 };
                 (0..n).map(|k| base.transformed(&crate::xform::Xform::rotation(*center, *axis, step * k as f64))).collect()
             }
+            // A group's parts (arrays inside it count as all their copies).
+            SolidRecipe::Group { parts } => parts.iter().flat_map(|p| p.array_copies()).collect(),
             other => vec![other.clone()],
         }
     }
@@ -233,6 +238,7 @@ impl SolidRecipe {
             SolidRecipe::Pipe { path, radius, end_radius, cap } => {
                 SolidRecipe::Pipe { path: path.translated(d), radius: *radius, end_radius: *end_radius, cap: *cap }
             }
+            SolidRecipe::Group { parts } => SolidRecipe::Group { parts: parts.iter().map(|p| p.translated(d)).collect() },
             SolidRecipe::Array { base, center, axis, count, angle } => {
                 SolidRecipe::Array { base: Box::new(base.translated(d)), center: *center + d, axis: *axis, count: *count, angle: *angle }
             }
