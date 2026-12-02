@@ -653,7 +653,7 @@ pub fn finish(tool: Tool, d: &Draft) -> Step {
             Step::Done(Command::AddCurve(Curve::Bezier { nodes: d.nodes.clone(), closed: false }))
         }
         Tool::Extrude => match &d.extrude {
-            Some(e) if e.distance.abs() > 1e-9 => Step::Done(Command::Extrude { ids: e.ids.clone(), distance: e.distance }),
+            Some(e) if e.distance.abs() > 1e-9 => Step::Done(Command::Extrude { ids: e.ids.clone(), distance: e.distance, back: 0.0 }),
             Some(_) => Step::Invalid("Distance can't be zero".into()),
             None => Step::Continue,
         },

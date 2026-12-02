@@ -67,7 +67,8 @@ use glam::DVec3;
 pub enum Command {
     AddCurve(Curve),
     /// Extrude closed curves together: nested ones become holes.
-    Extrude { ids: Vec<ObjectId>, distance: f64 },
+    /// `back`: also this far the other way (two-sided), 0 for one side.
+    Extrude { ids: Vec<ObjectId>, distance: f64, back: f64 },
     Delete(Vec<ObjectId>),
     Trim { id: ObjectId, near: DVec3 },
     Join(Vec<ObjectId>),
@@ -177,11 +178,21 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             Command::AddCurve(Curve::Bezier { nodes, closed })
         }
         "extrude" | "ext" => {
-            ensure!(args.len() >= 2, "extrude needs curves and a distance: extrude <id|last> [<id> ...] 10");
+            // `extrude 3 20 back 5`: 20 one way and 5 the other.
+            let (args, back) = match args.iter().position(|a| a.eq_ignore_ascii_case("back")) {
+                Some(k) => {
+                    ensure!(k + 2 == args.len(), "back takes one distance at the end: extrude <id> 20 back 5");
+                    let b: f64 = args[k + 1].parse().context("back distance must be a number")?;
+                    ensure!(b >= 0.0, "back distance can't be negative");
+                    (&args[..k], b)
+                }
+                None => (&args[..], 0.0),
+            };
+            ensure!(args.len() >= 2, "extrude needs curves and a distance: extrude <id|last> [<id> ...] 10 [back 5]");
             let distance: f64 = args[args.len() - 1].parse().context("distance must be a number")?;
             ensure!(distance.abs() > 1e-9, "distance can't be zero");
             let ids = args[..args.len() - 1].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
-            Command::Extrude { ids, distance }
+            Command::Extrude { ids, distance, back }
         }
         "trim" => {
             ensure!(args.len() == 2, "trim needs a curve and a point near the piece to remove: trim <id> x,y");
@@ -694,7 +705,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
         Command::Feature { curve, distance, join, targets } => {
             ensure!(distance.abs() > 1e-9, "distance can't be zero");
             curve_of(doc, curve)?;
-            let made = apply(Command::Extrude { ids: vec![curve], distance }, doc)?;
+            let made = apply(Command::Extrude { ids: vec![curve], distance, back: 0.0 }, doc)?;
             let tools: Vec<ObjectId> = match made {
                 Outcome::Created(id) => vec![id],
                 Outcome::Changed { created, .. } => created,
@@ -938,7 +949,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             ensure!(!deleted.is_empty(), "nothing to explode: those are already single pieces (explode splits curves, arrays and groups)");
             Ok(Outcome::Changed { created, deleted })
         }
-        Command::Extrude { ids, distance } => {
+        Command::Extrude { ids, distance, back } => {
             let mut curves = Vec::new();
             for id in &ids {
                 let curve = curve_of(doc, *id)?;
@@ -951,7 +962,15 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             let mut created = Vec::new();
             for (normal, regions) in planes {
                 for r in regions {
-                    let recipe = SolidRecipe::Extrude { profile: r.outer, holes: r.holes, direction: normal * distance };
+                    // Two-sided: start `back` behind the curve, going the whole way.
+                    let dir = normal * distance.signum();
+                    let shift = -dir * back;
+                    let (profile, holes) = if back > 0.0 {
+                        (r.outer.translated(shift), r.holes.iter().map(|h| h.translated(shift)).collect())
+                    } else {
+                        (r.outer, r.holes)
+                    };
+                    let recipe = SolidRecipe::Extrude { profile, holes, direction: dir * (distance.abs() + back) };
                     created.push(doc.add("Solid", ObjectKind::Solid { recipe }));
                 }
             }
@@ -1238,6 +1257,20 @@ mod tests {
         let Outcome::Changed { created, .. } = run(&mut g, &format!("explode {}", created[0])).unwrap() else { panic!() };
         assert_eq!(created.len(), 2);
         assert!(run(&mut g, "union 4 5 group").is_err(), "union doesn't group");
+    }
+
+    #[test]
+    fn two_sided_extrude() {
+        let mut d = Document::new();
+        run(&mut d, "circle 0,0 5").unwrap();
+        let Outcome::Created(id) = run(&mut d, "extrude 1 20 back 5").unwrap() else { panic!() };
+        let ObjectKind::Solid { recipe: SolidRecipe::Extrude { profile: Curve::Circle { center, .. }, direction, .. } } = &d.get(id).unwrap().kind else { panic!() };
+        assert!((center.z + 5.0).abs() < 1e-9 && (direction.z - 25.0).abs() < 1e-9, "{center} {direction}");
+        // Downward: 10 down and 2 up.
+        let Outcome::Created(id) = run(&mut d, "extrude 1 -10 back 2").unwrap() else { panic!() };
+        let ObjectKind::Solid { recipe: SolidRecipe::Extrude { profile: Curve::Circle { center, .. }, direction, .. } } = &d.get(id).unwrap().kind else { panic!() };
+        assert!((center.z - 2.0).abs() < 1e-9 && (direction.z + 12.0).abs() < 1e-9, "{center} {direction}");
+        assert!(run(&mut d, "extrude 1 10 back").is_err());
     }
 
     #[test]
