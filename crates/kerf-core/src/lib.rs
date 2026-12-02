@@ -4,10 +4,12 @@
 
 pub mod command;
 pub mod curves;
+pub mod expr;
 pub mod doc;
 pub mod geom;
 pub mod kernel;
 pub mod offset;
+pub mod wrap;
 pub mod regions;
 pub mod report;
 pub mod xform;

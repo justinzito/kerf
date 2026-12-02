@@ -40,6 +40,7 @@ pub enum Icon {
     Rotate,
     Move,
     Offset,
+    Wrap,
     PrimBox,
     PrimCylinder,
     PrimSphere,
@@ -107,6 +108,8 @@ fn prims(icon: Icon) -> &'static [Prim] {
         Icon::Measure => &[Path("M3 16.5L16.5 3 21 7.5 7.5 21z", false), Path("M7 12.5l2 2M10 9.5l1.5 1.5M13 6.5l2 2M5.5 15l1 1M8.5 12l1 1M11.5 9l1 1", false)],
         // Four arrows out from the middle.
         // A curve and its dashed offset.
+        // A tube with a curve rolled around it.
+        Icon::Wrap => &[Path("M7 5v14M17 5v14", false), Path("M7 5a5 2 0 0 0 10 0a5 2 0 0 0-10 0", false), Path("M7 16c3 1 6-6 10-5", true)],
         Icon::Offset => &[Path("M4 20C4 11 11 4 20 4", false), Path("M9 20C9 14 14 9 20 9", true)],
         Icon::Move => &[Path("M12 3v18M3 12h18", false), Path("M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3", false)],
         Icon::Mirror => &[Path("M12 3v18", true), Path("M8 6c-3 2-3 10 0 12M16 6c3 2 3 10 0 12", false)],

@@ -123,6 +123,17 @@ pub enum SolidRecipe {
         /// Radians: the turn the copies span (2π for all the way around).
         angle: f64,
     },
+    /// A flat closed drawing rolled onto a tube as a cutter (see `wrap`):
+    /// `depth` deep from the outer `radius`, square to the wall.
+    Wrap {
+        profile: Curve,
+        center: DVec3,
+        axis: DVec3,
+        front: DVec3,
+        side: DVec3,
+        radius: f64,
+        depth: f64,
+    },
     /// Solids joined into one object (Join), each still its own piece.
     /// Explode splits it again.
     Group { parts: Vec<SolidRecipe> },
@@ -239,6 +250,15 @@ impl SolidRecipe {
                 SolidRecipe::Pipe { path: path.translated(d), radius: *radius, end_radius: *end_radius, cap: *cap }
             }
             SolidRecipe::Group { parts } => SolidRecipe::Group { parts: parts.iter().map(|p| p.translated(d)).collect() },
+            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth } => SolidRecipe::Wrap {
+                profile: profile.translated(d),
+                center: *center + d,
+                axis: *axis,
+                front: *front,
+                side: *side,
+                radius: *radius,
+                depth: *depth,
+            },
             SolidRecipe::Array { base, center, axis, count, angle } => {
                 SolidRecipe::Array { base: Box::new(base.translated(d)), center: *center + d, axis: *axis, count: *count, angle: *angle }
             }

@@ -599,6 +599,19 @@ fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             };
             result.filter(|r| sane_finish(&shape, r, &picked, size)).ok_or_else(|| anyhow!("{what} doesn't fit those edges (try smaller)"))
         }
+        SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth } => {
+            let f = crate::wrap::Frame { center: *center, axis: *axis, front: *front, side: *side, radius: *radius };
+            anyhow::ensure!(profile.is_closed(), "wrap needs a closed shape to make a solid (or choose curve)");
+            anyhow::ensure!(*depth > 0.0, "the wrap depth must be positive");
+            crate::wrap::check(profile, &f).map_err(|e| anyhow!(e))?;
+            // From a hair outside the surface to `depth` in from it, built
+            // from exact curves on the two cylinders.
+            let outer = radius + (0.02 * radius).max(0.05);
+            let inner = (radius - depth).max(0.02 * radius);
+            let frame = [center.x, center.y, center.z, axis.x, axis.y, axis.z, front.x, front.y, front.z];
+            let segs = crate::wrap::surface_pieces(profile, &f);
+            Shape::try_wrap(&frame, outer, inner, &segs).ok_or_else(|| anyhow!("couldn't build the wrapped solid"))
+        }
         SolidRecipe::Group { parts } => {
             anyhow::ensure!(!parts.is_empty(), "an empty group");
             let shapes = parts.iter().map(build).collect::<anyhow::Result<Vec<_>>>()?;

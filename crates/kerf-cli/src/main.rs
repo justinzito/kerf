@@ -196,6 +196,8 @@ Solids
                                              back: also b the other way)
   revolve <id> ... x,y x,y [angle]    (around the axis through the two points; 360 default)
   pipe <curve> r [end r] [flat|round]
+  wrap <shape> <circle> [depth] [curve]   (roll a flat shape onto the tube the circle stands for:
+                                       across is around, 0 at the front; up stays up)
   box x,y x,y h                       cylinder x,y r h          sphere x,y[,z] r
   cone x,y r h                        tcone x,y base_r top_r h  torus x,y ring_r tube_r
   ellipsoid x,y[,z] rx ry rz

@@ -70,6 +70,10 @@ mod inner {
         /// Kerf: a sweep blending from a start section to an end section. Null on failure.
         pub fn kerf_pipe_sections(spine: &TopoDS_Wire, start: &TopoDS_Wire, end: &TopoDS_Wire, corners: i32) -> UniquePtr<TopoDS_Shape>;
 
+        /// Kerf: a flat drawing rolled onto a cylinder as a solid between two
+        /// radii (see the C++ for the data layout). Null on failure.
+        pub fn kerf_wrap(frame: &[f64], r_out: f64, r_in: f64, segs: &[f64]) -> UniquePtr<TopoDS_Shape>;
+
         type BRepOffsetAPI_MakePipe;
         #[cxx_name = "construct_unique"]
         pub fn BRepOffsetAPI_MakePipe_new(

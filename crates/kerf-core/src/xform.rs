@@ -132,6 +132,15 @@ impl SolidRecipe {
                 radius: *radius * x.scale(),
             },
             SolidRecipe::Group { parts } => SolidRecipe::Group { parts: parts.iter().map(|p| p.transformed(x)).collect() },
+            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth } => SolidRecipe::Wrap {
+                profile: profile.transformed(x),
+                center: x.point(*center),
+                axis: x.dir(*axis),
+                front: x.dir(*front),
+                side: x.dir(*side),
+                radius: *radius * x.scale(),
+                depth: *depth * x.scale(),
+            },
             SolidRecipe::Array { base, center, axis, count, angle } => SolidRecipe::Array {
                 base: Box::new(base.transformed(x)),
                 center: x.point(*center),

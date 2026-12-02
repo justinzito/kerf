@@ -70,6 +70,19 @@ mod inner {
         pub fn Shape(self: Pin<&mut BRepFilletAPI_MakeChamfer>) -> &TopoDS_Shape;
         pub fn Build(self: Pin<&mut BRepFilletAPI_MakeChamfer>, progress: &Message_ProgressRange);
         pub fn IsDone(self: &BRepFilletAPI_MakeChamfer) -> bool;
+
+        /// Kerf: Add/Build that return false when OCC throws, instead of aborting.
+        pub fn kerf_fillet_add(make: Pin<&mut BRepFilletAPI_MakeFillet>, radius: f64, edge: &TopoDS_Edge) -> bool;
+        pub fn kerf_fillet_build(make: Pin<&mut BRepFilletAPI_MakeFillet>) -> bool;
+        pub fn kerf_chamfer_add(make: Pin<&mut BRepFilletAPI_MakeChamfer>, distance: f64, edge: &TopoDS_Edge) -> bool;
+        pub fn kerf_chamfer_add_two(
+            make: Pin<&mut BRepFilletAPI_MakeChamfer>,
+            dis1: f64,
+            dis2: f64,
+            edge: &TopoDS_Edge,
+            face: &TopoDS_Face,
+        ) -> bool;
+        pub fn kerf_chamfer_build(make: Pin<&mut BRepFilletAPI_MakeChamfer>) -> bool;
     }
 }
 

@@ -59,7 +59,7 @@ impl Group {
             Group::Edge => &[Tool::Fillet, Tool::Chamfer],
             Group::Xform => &[Tool::Move, Tool::Scale],
             Group::Turn => &[Tool::Rotate, Tool::Mirror, Tool::Array],
-            Group::Sweep => &[Tool::Extrude, Tool::Revolve],
+            Group::Sweep => &[Tool::Extrude, Tool::Revolve, Tool::Wrap],
             Group::Line => &[Tool::Polyline, Tool::Curve],
             Group::Prim | Group::Bool | Group::Ops => &[],
         }
@@ -166,6 +166,8 @@ pub struct KerfApp {
     /// Polar array: typing goes to the angle (else the count). Tab or a click
     /// on the tag's field switches.
     array_field_angle: bool,
+    /// Wrap: make the rolled curve instead of a solid (kept between uses).
+    wrap_curve: bool,
     /// Polygon's input box: typing goes to Sides (else Size).
     poly_field_sides: bool,
     /// Polygon: the size the cursor gives right now (for the input box).
@@ -370,6 +372,7 @@ impl KerfApp {
             array_angle: std::f64::consts::TAU,
             array_field_angle: false,
             poly_field_sides: false,
+            wrap_curve: false,
             poly_live: 0.0,
             bool_group: false,
             prim_field2: false,
@@ -913,6 +916,25 @@ impl KerfApp {
                 self.start_pipe(*one);
             }
         }
+        if tool == Tool::Wrap {
+            // A selected curve is the shape; a selected circle besides it the tube.
+            let curves: Vec<ObjectId> = self
+                .selection
+                .iter()
+                .copied()
+                .filter(|id| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { .. })))
+                .collect();
+            let is_circle = |s: &Self, id: &ObjectId| matches!(s.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { curve: kerf_core::Curve::Circle { .. } }));
+            match curves.as_slice() {
+                [one] => self.wrap_pick(*one),
+                [a, b] => {
+                    let (shape, circle) = if is_circle(self, b) { (*a, *b) } else { (*b, *a) };
+                    self.wrap_pick(shape);
+                    self.wrap_pick(circle);
+                }
+                _ => {}
+            }
+        }
         if tool == Tool::Offset {
             // One selected curve skips the pick step.
             let curves: Vec<ObjectId> = self
@@ -951,6 +973,52 @@ impl KerfApp {
         self.selection = [id].into_iter().collect();
     }
 
+    /// Wrap: the shape first, then the circle the tube sits on.
+    fn wrap_pick(&mut self, id: ObjectId) {
+        let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| &o.kind) else {
+            return self.say("Wrap works with curves: a flat shape, then a circle", true);
+        };
+        let curve = curve.clone();
+        if self.draft.targets.is_empty() {
+            self.draft.targets = vec![id];
+            self.draft.profiles = vec![curve];
+            self.selection = [id].into_iter().collect();
+        } else if self.draft.cutters.is_empty() {
+            let kerf_core::Curve::Circle { radius, .. } = curve else {
+                return self.say("Pick a circle: the tube's outline (center, axis and radius)", true);
+            };
+            if id == self.draft.targets[0] {
+                return self.say("Pick the circle the tube sits on, not the shape", true);
+            }
+            self.draft.cutters = vec![id];
+            self.draft.profiles.push(curve);
+            self.selection.insert(id);
+            if self.draft.dist_set.is_none() {
+                self.draft.offset_dist = radius / 4.0;
+            }
+        }
+    }
+
+    fn wrap_depth(&self) -> f64 {
+        self.typed.trim().num().ok().filter(|v| *v > 0.0).or(self.draft.dist_set).unwrap_or(self.draft.offset_dist)
+    }
+
+    fn step_wrap(&mut self, by: f64) {
+        let cur = self.wrap_depth();
+        self.typed.clear();
+        let step = by.abs();
+        let next = if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+        self.draft.dist_set = Some(next.max(step));
+    }
+
+    fn wrap_done(&mut self) {
+        let (Some(&shape), Some(&circle)) = (self.draft.targets.first(), self.draft.cutters.first()) else { return };
+        let depth = self.wrap_depth();
+        self.typed.clear();
+        let as_curve = self.wrap_curve;
+        self.handle_step(Step::Done(Command::Wrap { shape, circle, depth: Some(depth), as_curve }));
+    }
+
     fn start_offset(&mut self, id: ObjectId) {
         let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| &o.kind) else { return };
         self.draft.targets = vec![id];
@@ -961,7 +1029,7 @@ impl KerfApp {
 
     /// Offset: the distance typed, else the one set, else none (the cursor).
     fn offset_dist(&self) -> Option<f64> {
-        self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0).or(self.draft.dist_set)
+        self.typed.trim().num().ok().filter(|v| *v > 0.0).or(self.draft.dist_set)
     }
 
     /// Offset: rebuild the live result for this distance and side.
@@ -999,7 +1067,7 @@ impl KerfApp {
     /// Pipe: set the next radius (typed, or the live one) and maybe finish.
     fn pipe_click(&mut self, view: ViewKind) {
         let Tool::Primitive(prim) = self.tool else { return };
-        if let Ok(v) = self.typed.trim().parse::<f64>() {
+        if let Ok(v) = self.typed.trim().num() {
             self.draft.height = v;
         }
         self.check_pipe();
@@ -1138,6 +1206,18 @@ impl KerfApp {
                 ],
                 hint: "pieces that don't touch".into(),
             }),
+            Tool::Rectangle if self.draft.points.len() == 1 => {
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let k = self.prim_field2 as usize;
+                let num = |v: f64| trim_num((v * 1000.0).round() / 1000.0);
+                let field = |i: usize, label: &'static str| Field {
+                    label,
+                    value: if typing && i == k { format!("{}▏", self.typed) } else { num(self.draft.dims[i].unwrap_or(self.prim_live[i])) },
+                    active: i == k,
+                    bad: false,
+                };
+                Some(Spec { title: "Rectangle", fields: vec![field(0, "Width"), field(1, "Height")], chips: vec![], hint: "Tab switches · 2*pi*10 works".into() })
+            }
             Tool::Primitive(p) if !p.is_pipe() && !self.draft.points.is_empty() => {
                 let typing = !self.typed.is_empty() || self.typed_open;
                 let labels = p.field_labels();
@@ -1212,6 +1292,16 @@ impl KerfApp {
                 let value = if typing { format!("{}▏", self.typed) } else { trim_num((d * 1000.0).round() / 1000.0) };
                 Some(Spec { title: "Extrude", fields: vec![Field { label: "Distance", value, active: true, bad: false }], chips: vec![], hint: "↑↓ steps".into() })
             }
+            Tool::Wrap if !self.draft.cutters.is_empty() => {
+                let typing = !self.typed.is_empty() || self.typed_open;
+                let value = if typing { format!("{}▏", self.typed) } else { trim_num((self.wrap_depth() * 1000.0).round() / 1000.0) };
+                Some(Spec {
+                    title: "Wrap",
+                    fields: vec![Field { label: "Depth", value, active: !self.wrap_curve, bad: false }],
+                    chips: vec![input_box::Chip { label: "solid", on: !self.wrap_curve }, input_box::Chip { label: "curve", on: self.wrap_curve }],
+                    hint: "↑↓ steps".into(),
+                })
+            }
             Tool::Offset if !self.draft.targets.is_empty() => {
                 let typing = !self.typed.is_empty() || self.typed_open;
                 let value = if typing { format!("{}▏", self.typed) } else { trim_num((self.draft.offset_dist * 1000.0).round() / 1000.0) };
@@ -1281,9 +1371,13 @@ impl KerfApp {
                 Tool::Scale => self.set_scale_field(self.scale_ref().is_none() || k == 1),
                 Tool::Polygon => self.set_poly_field(k == 1),
                 Tool::Primitive(p) if !p.is_pipe() => self.set_prim_field(k == 1),
+                Tool::Rectangle => self.set_prim_field(k == 1),
                 Tool::Fillet | Tool::Chamfer => self.set_corner_field(k == 1),
                 _ => {}
             }
+        }
+        if let (Some(k), Tool::Wrap) = (ev.chip, self.tool) {
+            self.wrap_curve = k == 1;
         }
         if let (Some(k), Tool::Boolean(_)) = (ev.chip, self.tool) {
             self.bool_group = k == 1;
@@ -1386,7 +1480,7 @@ impl KerfApp {
     /// it) before moving off it.
     fn commit_pipe_field(&mut self) {
         let f = self.draft.pipe_field;
-        if let Some(v) = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 1e-9) {
+        if let Some(v) = self.typed.trim().num().ok().filter(|v| *v > 1e-9) {
             self.draft.pipe_r[f] = Some(v);
         } else if self.draft.pipe_r[f].is_none() && self.draft.height > 1e-9 {
             self.draft.pipe_r[f] = Some(self.draft.height);
@@ -1420,7 +1514,7 @@ impl KerfApp {
     /// Rotate: arrows step the angle to the next multiple of `by` degrees.
     /// Move: the distance typed, else the one set, else none (the cursor).
     fn move_dist(&self) -> Option<f64> {
-        self.typed.trim().parse::<f64>().ok().or(self.draft.dist_set)
+        self.typed.trim().num().ok().or(self.draft.dist_set)
     }
 
     /// Move: arrows step the distance to the next whole step.
@@ -1458,7 +1552,7 @@ impl KerfApp {
                 self.poly_sides = n.clamp(3, 64);
                 self.draft.sides = self.poly_sides;
             }
-        } else if let Ok(v) = t.trim().parse::<f64>() {
+        } else if let Ok(v) = t.trim().num() {
             if v > 0.0 {
                 self.draft.dist_set = Some(v);
             }
@@ -1487,7 +1581,7 @@ impl KerfApp {
             self.draft.sides = self.poly_sides;
             return;
         }
-        let cur = self.typed.trim().parse::<f64>().ok().or(self.draft.dist_set).unwrap_or(self.poly_live);
+        let cur = self.typed.trim().num().ok().or(self.draft.dist_set).unwrap_or(self.poly_live);
         self.typed.clear();
         let step = if big { 5.0 } else { 0.5 };
         let next = if up { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
@@ -1510,7 +1604,7 @@ impl KerfApp {
     /// Extrude: arrows step the distance to the next whole step (never 0).
     fn step_extrude(&mut self, by: f64) {
         let Some(e) = &self.draft.extrude else { return };
-        let cur = self.typed.trim().parse::<f64>().ok().or(self.draft.dist_set).unwrap_or(e.distance);
+        let cur = self.typed.trim().num().ok().or(self.draft.dist_set).unwrap_or(e.distance);
         self.typed.clear();
         let step = by.abs();
         let mut next = if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
@@ -1525,7 +1619,7 @@ impl KerfApp {
 
     /// Extrude: make the solid at the typed, set or live distance.
     fn extrude_done(&mut self) {
-        let typed = self.typed.trim().parse::<f64>().ok().filter(|v| v.abs() > 1e-9);
+        let typed = self.typed.trim().num().ok().filter(|v| v.abs() > 1e-9);
         let d = typed.or(self.draft.dist_set);
         if let (Some(d), Some(e)) = (d, self.draft.extrude.as_mut()) {
             e.distance = d;
@@ -1566,9 +1660,8 @@ impl KerfApp {
     /// Primitives: the current step's value as text (typed, or set by the
     /// arrows); a box's base is `width,depth`. None: the cursor drives it.
     fn prim_text(&self) -> Option<String> {
-        let Tool::Primitive(p) = self.tool else { return None };
         let typed = self.typed.trim();
-        if p == Prim::Box && self.draft.points.len() == 1 {
+        if self.wd_base() {
             // `40,20` typed: both at once.
             if typed.contains(',') {
                 return Some(typed.to_string());
@@ -1576,7 +1669,7 @@ impl KerfApp {
             let k = self.prim_field2 as usize;
             let get = |f: usize| {
                 if f == k && !typed.is_empty() {
-                    typed.parse::<f64>().ok().map(f64::abs)
+                    typed.num().ok().map(f64::abs)
                 } else {
                     self.draft.dims[f]
                 }
@@ -1587,6 +1680,7 @@ impl KerfApp {
             }
             return Some(format!("{},{}", w.unwrap_or(self.prim_live[0]), d.unwrap_or(self.prim_live[1])));
         }
+        let Tool::Primitive(_) = self.tool else { return None };
         if !typed.is_empty() {
             return Some(typed.to_string());
         }
@@ -1595,13 +1689,13 @@ impl KerfApp {
 
     /// Primitives: a box base's typing goes into Width or Depth.
     fn commit_prim_typed(&mut self) {
-        if !(self.tool == Tool::Primitive(Prim::Box) && self.draft.points.len() == 1) {
+        if !self.wd_base() {
             return;
         }
         let t = std::mem::take(&mut self.typed);
         if let Some((w, d)) = t.split_once(',') {
-            self.draft.dims = [w.trim().parse::<f64>().ok().map(f64::abs), d.trim().parse::<f64>().ok().map(f64::abs)];
-        } else if let Ok(v) = t.trim().parse::<f64>() {
+            self.draft.dims = [w.trim().num().ok().map(f64::abs), d.trim().num().ok().map(f64::abs)];
+        } else if let Ok(v) = t.trim().num() {
             if v.abs() > 1e-9 {
                 self.draft.dims[self.prim_field2 as usize] = Some(v.abs());
             }
@@ -1611,17 +1705,19 @@ impl KerfApp {
     fn set_prim_field(&mut self, second: bool) {
         self.commit_prim_typed();
         self.typed_open = false;
-        self.prim_field2 = second && self.tool == Tool::Primitive(Prim::Box) && self.draft.points.len() == 1;
+        self.prim_field2 = second && self.wd_base();
     }
 
     /// Primitives: arrows step the current size by 1 (Shift 10); a height
     /// can go negative (it skips 0), sizes stay positive.
     fn step_prim(&mut self, up: bool, big: bool) {
-        let Tool::Primitive(p) = self.tool else { return };
-        let height = p.stage(&self.draft) == Stage::Height;
-        let base = p == Prim::Box && self.draft.points.len() == 1;
+        let base = self.wd_base();
+        let height = matches!(self.tool, Tool::Primitive(p) if p.stage(&self.draft) == Stage::Height);
+        if !base && !matches!(self.tool, Tool::Primitive(_)) {
+            return;
+        }
         let k = self.prim_field2 as usize;
-        let typed = self.typed.trim().parse::<f64>().ok();
+        let typed = self.typed.trim().num().ok();
         let cur = if base {
             typed.or(self.draft.dims[k]).unwrap_or(self.prim_live[k])
         } else if height {
@@ -1649,14 +1745,30 @@ impl KerfApp {
 
     /// Primitives: place the current step (Enter), like a click.
     fn prim_place(&mut self) {
-        let Tool::Primitive(p) = self.tool else { return };
         self.commit_prim_typed();
-        if p.stage(&self.draft) == Stage::Height {
-            if let Some(v) = self.prim_text().and_then(|t| t.parse::<f64>().ok()).filter(|v| v.abs() > 1e-9) {
+        if let Tool::Primitive(p) = self.tool {
+            if p.stage(&self.draft) != Stage::Height {
+                return self.place_at_typed();
+            }
+            if let Some(v) = self.prim_text().and_then(|t| t.num().ok()).filter(|v| v.abs() > 1e-9) {
                 self.draft.height = v;
             }
         }
-        let at = self.typed_target().or(self.cursor.map(|c| c.1)).or_else(|| p.base_center(&self.draft));
+        self.place_at_typed();
+    }
+
+    /// A rectangle's (or a box's) base being sized: Width and Depth fields.
+    fn wd_base(&self) -> bool {
+        self.draft.points.len() == 1 && matches!(self.tool, Tool::Rectangle | Tool::Primitive(Prim::Box))
+    }
+
+    /// Place the next point where what's typed puts it (else the cursor).
+    fn place_at_typed(&mut self) {
+        let base = match self.tool {
+            Tool::Primitive(p) => p.base_center(&self.draft),
+            _ => None,
+        };
+        let at = self.typed_target().or(self.cursor.map(|c| c.1)).or(base);
         let view = self.cameras[self.active].kind;
         if let Some(q) = at {
             let step = tools::add_point(self.tool, &mut self.draft, q, view, 0.0);
@@ -1682,7 +1794,7 @@ impl KerfApp {
     /// Enter: make the pipe with what's set (the end follows the start if unset).
     fn pipe_enter(&mut self) {
         let Tool::Primitive(prim) = self.tool else { return };
-        if let Ok(v) = self.typed.trim().parse::<f64>() {
+        if let Ok(v) = self.typed.trim().num() {
             self.draft.height = v;
         } else if self.draft.pipe_field == 1 && self.draft.pipe_r[1].is_none() {
             // An end radius never set: the same as the start.
@@ -1711,7 +1823,7 @@ impl KerfApp {
     fn point_placed(&mut self) {
         self.draft_redo.clear();
         self.typed_open = false;
-        if matches!(self.tool, Tool::Primitive(p) if !p.is_pipe()) {
+        if matches!(self.tool, Tool::Primitive(p) if !p.is_pipe()) || self.tool == Tool::Rectangle {
             self.draft.dist_set = None;
             self.draft.dims = [None; 2];
             self.prim_field2 = false;
@@ -1723,8 +1835,9 @@ impl KerfApp {
         let n = self.draft.points.len();
         match self.tool {
             Tool::Array | Tool::Scale => n >= 1,
-            Tool::Move | Tool::Polygon => n == 1,
+            Tool::Move | Tool::Polygon | Tool::Rectangle => n == 1,
             Tool::Offset => !self.draft.targets.is_empty(),
+            Tool::Wrap => !self.draft.cutters.is_empty(),
             Tool::Rotate | Tool::Revolve => n == 2,
             Tool::Primitive(p) if p.is_pipe() => !self.draft.targets.is_empty(),
             Tool::Primitive(_) => !self.draft.points.is_empty(),
@@ -1745,6 +1858,7 @@ impl KerfApp {
             Tool::Scale => !self.draft.points.is_empty(),
             Tool::Move => self.draft.points.len() == 1,
             Tool::Offset => !self.draft.targets.is_empty(),
+            Tool::Wrap => !self.draft.cutters.is_empty(),
             Tool::Array => !self.draft.points.is_empty(),
             Tool::Polygon | Tool::Ellipse => !self.draft.points.is_empty(),
             Tool::Fillet | Tool::Chamfer => true,
@@ -1763,6 +1877,10 @@ impl KerfApp {
             } else {
                 format!("{}", self.draft.dist_set?)
             };
+            return tools::typed_point(self.tool, &self.draft, &text, self.cursor.map(|c| c.1), self.cameras[self.active].kind).ok();
+        }
+        if self.tool == Tool::Rectangle && self.draft.points.len() == 1 {
+            let text = self.prim_text()?;
             return tools::typed_point(self.tool, &self.draft, &text, self.cursor.map(|c| c.1), self.cameras[self.active].kind).ok();
         }
         if let Tool::Primitive(p) = self.tool {
@@ -1810,7 +1928,7 @@ impl KerfApp {
                 // Annotate stay on for repeated use. A failed command keeps
                 // the tool so you can try again.
                 let one_shot =
-                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Polygon | Tool::Ellipse | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale | Tool::Move | Tool::Offset);
+                    matches!(self.tool, Tool::Polyline | Tool::Circle | Tool::Rectangle | Tool::Curve | Tool::Polygon | Tool::Ellipse | Tool::Extrude | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Scale | Tool::Move | Tool::Offset | Tool::Wrap);
                 if let (Tool::Array, Some(outcome)) = (self.tool, &outcome) {
                     // The originals stay selected, with any curve copies added.
                     if let Outcome::Changed { created, .. } = outcome {
@@ -1841,7 +1959,7 @@ impl KerfApp {
         let lower = t.to_ascii_lowercase();
         // Typed input for the active tool.
         if self.tool != Tool::Select {
-            if let Ok(v) = t.parse::<f64>() {
+            if let Ok(v) = t.num() {
                 if let Some(step) = tools::typed_number(self.tool, &mut self.draft, v) {
                     self.handle_step(step);
                     return;
@@ -2007,10 +2125,14 @@ impl KerfApp {
             if takes_typing {
                 for e in &i.events {
                     if let egui::Event::Text(t) = e {
+                        // Values can be calculations (2*pi*10); once a value is
+                        // started, letters continue it (pi) instead of opening
+                        // the command box.
                         let ok = |c: char| {
                             c.is_ascii_digit()
-                                || matches!(c, '.' | '-' | ',')
-                                || (angle_input && (c.is_ascii_alphabetic() || matches!(c, '/' | '*' | '+' | 'π' | '°')))
+                                || matches!(c, '.' | '-' | ',' | '+' | '*' | '/' | '(' | ')' | 'π' | ' ')
+                                || ((angle_input || has_typed) && c.is_ascii_alphabetic())
+                                || (angle_input && c == '°')
                         };
                         if !t.is_empty() && t.chars().all(ok) {
                             let t = t.clone();
@@ -2126,7 +2248,7 @@ impl KerfApp {
             // (a box's base: Tab switches Width / Depth), arrows step it 1
             // (Shift 10), Backspace edits (on an empty field: back to the
             // cursor), Enter places the step, Esc cancels.
-            if matches!(self.tool, Tool::Primitive(p) if !p.is_pipe()) && !self.draft.points.is_empty() {
+            if (matches!(self.tool, Tool::Primitive(p) if !p.is_pipe()) && !self.draft.points.is_empty()) || (self.tool == Tool::Rectangle && self.draft.points.len() == 1) {
                 if i.consume_key(Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Tab) {
                     actions.push(Box::new(|s| s.set_prim_field(!s.prim_field2)));
                 }
@@ -2144,7 +2266,7 @@ impl KerfApp {
                     actions.push(Box::new(|s| {
                         if s.typed.pop().is_none() {
                             let k = s.prim_field2 as usize;
-                            if s.tool == Tool::Primitive(Prim::Box) && s.draft.points.len() == 1 {
+                            if s.wd_base() {
                                 s.draft.dims[k] = None;
                             } else {
                                 s.draft.dist_set = None;
@@ -2283,6 +2405,35 @@ impl KerfApp {
                         let at = s.cursor.map(|c| c.1);
                         s.poly_place(at);
                     }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Box::new(|s| s.cancel_tool()));
+                }
+            }
+            // Wrap's input box (the depth): typing sets it, arrows step 0.5
+            // (Shift 5), Backspace edits, Enter wraps, Esc cancels.
+            if self.tool == Tool::Wrap && !self.draft.cutters.is_empty() {
+                i.consume_key(Modifiers::SHIFT, Key::Tab);
+                i.consume_key(Modifiers::NONE, Key::Tab);
+                for (mods, key, by) in [
+                    (Modifiers::SHIFT, Key::ArrowUp, 5.0),
+                    (Modifiers::SHIFT, Key::ArrowDown, -5.0),
+                    (Modifiers::NONE, Key::ArrowUp, 0.5),
+                    (Modifiers::NONE, Key::ArrowDown, -0.5),
+                ] {
+                    if i.consume_key(mods, key) {
+                        actions.push(Box::new(move |s| s.step_wrap(by)));
+                    }
+                }
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    actions.push(Box::new(|s| {
+                        if s.typed.pop().is_none() {
+                            s.draft.dist_set = None;
+                        }
+                    }));
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    actions.push(Box::new(|s| s.wrap_done()));
                 }
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
                     actions.push(Box::new(|s| s.cancel_tool()));
@@ -2559,7 +2710,7 @@ impl KerfApp {
             // No single-letter shortcuts: typing a letter starts a command
             // in the command box (unless the active field takes letters, like
             // an angle's pi/2), so `rot` + Enter is Rotate.
-            if !(takes_typing && angle_input) {
+            if !(takes_typing && (angle_input || has_typed)) {
                 for e in &i.events {
                     if let egui::Event::Text(t) = e {
                         if t.chars().next().is_some_and(|c| c.is_alphabetic()) {
@@ -3301,7 +3452,7 @@ impl KerfApp {
                         let pts = path.sample(0.01);
                         let field = self.draft.pipe_field;
                         let anchor = if field == 0 { pts.first().copied() } else { pts.last().copied() };
-                        let typed = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 1e-9);
+                        let typed = self.typed.trim().num().ok().filter(|v| *v > 1e-9);
                         if let Some(v) = typed {
                             self.draft.height = v;
                         } else if let Some(set) = self.draft.pipe_r[field] {
@@ -3321,10 +3472,16 @@ impl KerfApp {
                         self.prim_live = p.live_values(&self.draft, q);
                     }
                 }
+                if let (Tool::Rectangle, Some(q), 1) = (self.tool, cursor_point, self.draft.points.len()) {
+                    // Same as a box's base: width and depth along the view's axes.
+                    let mut d = self.draft.clone();
+                    d.plane.get_or_insert(cam.kind);
+                    self.prim_live = Prim::Box.live_values(&d, q);
+                }
                 if let Tool::Primitive(p) = self.tool {
                     if p.stage(&self.draft) == Stage::Height {
                         let n = self.draft.plane.unwrap_or(cam.kind).plane_normal().abs();
-                        let typed = self.prim_text().and_then(|t| t.trim().parse::<f64>().ok()).filter(|v| v.abs() > 1e-9);
+                        let typed = self.prim_text().and_then(|t| t.trim().num().ok()).filter(|v| v.abs() > 1e-9);
                         if let Some(v) = typed {
                             self.draft.height = v;
                         } else if let Some(o) = p.base_center(&self.draft) {
@@ -3367,7 +3524,7 @@ impl KerfApp {
                     }
                     self.corner_preview = near.or(self.corner_pinned.filter(|c| c.0 == i)).map(|(p, id, at)| self.corner_result(p, id, at));
                 }
-                let typed_distance = self.typed.trim().parse::<f64>().ok().filter(|v| v.abs() > 1e-9);
+                let typed_distance = self.typed.trim().num().ok().filter(|v| v.abs() > 1e-9);
                 let set_distance = self.draft.dist_set;
                 if let Some(e) = self.draft.extrude.as_mut() {
                     if let Some(v) = typed_distance.or(set_distance) {
@@ -3483,6 +3640,15 @@ impl KerfApp {
                 Tool::Move if self.draft.points.len() == 1 => self.move_done(),
                 Tool::Revolve if self.draft.points.len() == 2 => self.revolve_done(),
                 Tool::Polygon if self.draft.points.len() == 1 => self.poly_place(cursor_point),
+                Tool::Wrap => {
+                    if self.draft.cutters.is_empty() {
+                        if let Some(id) = tools::pick(&cam, size, px, &self.doc, &mut self.cache) {
+                            self.wrap_pick(id);
+                        }
+                    } else {
+                        self.wrap_done();
+                    }
+                }
                 Tool::Offset => {
                     if self.draft.targets.is_empty() {
                         match tools::pick(&cam, size, px, &self.doc, &mut self.cache) {
@@ -3874,11 +4040,11 @@ impl KerfApp {
                         }
                     }
                     let height_step = matches!(self.tool, Tool::Primitive(p) if p.stage(&self.draft) == Stage::Height);
-                    if (matches!(self.tool, Tool::Scale | Tool::Move | Tool::Polygon) && !self.draft.points.is_empty()) || self.tool == Tool::Offset {
+                    if (matches!(self.tool, Tool::Scale | Tool::Move | Tool::Polygon) && !self.draft.points.is_empty()) || matches!(self.tool, Tool::Offset | Tool::Wrap) {
                         // Its values are in the input box.
                     } else if let (Tool::Primitive(_), false) = (self.tool, self.draft.targets.is_empty()) {
                         // Pipe: its values are in the input box.
-                    } else if matches!(self.tool, Tool::Primitive(_)) && !self.draft.points.is_empty() {
+                    } else if (matches!(self.tool, Tool::Primitive(_)) && !self.draft.points.is_empty()) || (self.tool == Tool::Rectangle && self.draft.points.len() == 1) {
                         // Its sizes are in the input box.
                     } else if self.tool == Tool::Array && !self.draft.points.is_empty() {
                         // Its values are in the input box.
@@ -4678,7 +4844,7 @@ impl KerfApp {
     /// the cursor's distance from the base over the reference's.
     fn scale_factor(&self, cursor: Option<DVec3>) -> f64 {
         let d = &self.draft;
-        let typed = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0);
+        let typed = self.typed.trim().num().ok().filter(|v| *v > 0.0);
         let on_length = d.points.len() >= 2 && !self.scale_on_factor;
         match (d.points.as_slice(), typed) {
             ([c, r, ..], Some(len)) if on_length => len / c.distance(*r).max(1e-12),
@@ -4700,7 +4866,7 @@ impl KerfApp {
 
     /// Keep what's typed in the active scale field as the set factor.
     fn commit_scale_field(&mut self) {
-        if self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0).is_some() {
+        if self.typed.trim().num().ok().filter(|v| *v > 0.0).is_some() {
             self.draft.factor_set = Some(self.scale_factor(None));
         }
         self.typed.clear();
@@ -4734,7 +4900,7 @@ impl KerfApp {
     /// Apply the typed factor (after the base) or length (after the reference).
     fn scale_typed(&mut self) {
         let f = self.scale_factor(None);
-        let typed = self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0).is_some();
+        let typed = self.typed.trim().num().ok().filter(|v| *v > 0.0).is_some();
         if !typed && self.draft.factor_set.is_none() && self.draft.points.len() < 2 {
             return self.say("Type a factor above 0, or click a reference point", true);
         }
@@ -4829,7 +4995,7 @@ impl KerfApp {
         } else if self.corner_editing || !self.typed.is_empty() {
             // `3,1` (an uneven chamfer): the first number.
             let first = if self.tool == Tool::Chamfer { self.typed.split(',').next().unwrap_or("") } else { self.typed.as_str() };
-            first.trim().parse::<f64>().unwrap_or(0.0).max(0.0)
+            first.trim().num().unwrap_or(0.0).max(0.0)
         } else {
             stored
         };
@@ -4851,10 +5017,10 @@ impl KerfApp {
             if self.typed.trim().is_empty() && !self.corner_editing {
                 return self.chamfer_size2;
             }
-            return self.typed.trim().parse::<f64>().ok().filter(|v| *v > 0.0);
+            return self.typed.trim().num().ok().filter(|v| *v > 0.0);
         }
         match self.typed.split_once(',') {
-            Some((_, b)) => b.trim().parse::<f64>().ok().filter(|v| *v > 0.0),
+            Some((_, b)) => b.trim().num().ok().filter(|v| *v > 0.0),
             None => self.chamfer_size2,
         }
     }
@@ -4880,7 +5046,7 @@ impl KerfApp {
                 if editing {
                     self.chamfer_size2 = None;
                 }
-            } else if let Ok(v) = t.parse::<f64>() {
+            } else if let Ok(v) = t.num() {
                 self.chamfer_size2 = (v > 0.0).then_some(v);
             }
             return;
@@ -4889,13 +5055,13 @@ impl KerfApp {
             Some((a, b)) => (a, Some(b)),
             None => (t, None),
         };
-        if let Ok(v) = first.trim().parse::<f64>() {
+        if let Ok(v) = first.trim().num() {
             if v > 0.0 {
                 if self.tool == Tool::Chamfer { self.chamfer_size = v } else { self.fillet_size = v }
             }
         }
         if let Some(b) = second {
-            self.chamfer_size2 = b.trim().parse::<f64>().ok().filter(|v| *v > 0.0);
+            self.chamfer_size2 = b.trim().num().ok().filter(|v| *v > 0.0);
         }
     }
 
@@ -5688,6 +5854,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("recess", "Torx or hex drive socket", "recess torx T6 x,y,z depth | recess hex 2.5 x,y,z depth", None),
             e("fillet", "round a corner or solid edges", "fillet <id> r x,y | x,y,z …", Some(Tool::Fillet)),
             e("chamfer", "cut a corner or solid edges back", "chamfer <id> d x,y | x,y,z …", Some(Tool::Chamfer)),
+            e("wrap", "roll a flat shape onto a tube (solid or curve)", "wrap <shape> <circle> [depth] [curve]", Some(Tool::Wrap)),
             e("offset", "copy a curve at a distance", "offset <curve> d x,y[,z]", Some(Tool::Offset)),
             e("move", "move objects", "move <ids> dx,dy[,dz]", Some(Tool::Move)),
             e("copy", "copy objects with an offset", "copy <ids> dx,dy[,dz]", None),
@@ -5902,6 +6069,17 @@ fn measure_label(painter: &egui::Painter, at: Pos2, text: &str, placed: &mut Vec
 }
 
 /// A size without trailing zeros: 3, 1.5, 0.25.
+/// Typed values allow arithmetic (`2*pi*10`): see kerf_core::expr.
+trait Num {
+    fn num(&self) -> Result<f64, String>;
+}
+
+impl Num for str {
+    fn num(&self) -> Result<f64, String> {
+        kerf_core::expr::eval(self)
+    }
+}
+
 fn trim_num(v: f64) -> String {
     let t = format!("{v:.3}");
     t.trim_end_matches('0').trim_end_matches('.').to_string()

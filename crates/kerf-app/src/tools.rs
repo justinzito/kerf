@@ -47,6 +47,8 @@ pub enum Tool {
     Move,
     /// A copy of a curve at a distance, on the cursor's side.
     Offset,
+    /// A flat shape rolled onto a tube (picked by its circle) as a cutter.
+    Wrap,
 }
 
 impl Tool {
@@ -75,6 +77,7 @@ impl Tool {
             Tool::Array => "Polar array",
             Tool::Move => "Move",
             Tool::Offset => "Offset",
+            Tool::Wrap => "Wrap",
             Tool::Polygon => "Polygon",
             Tool::Ellipse => "Ellipse",
             Tool::Measure => "Measure",
@@ -100,6 +103,7 @@ impl Tool {
             Tool::Array => Icon::PolarArray,
             Tool::Move => Icon::Move,
             Tool::Offset => Icon::Offset,
+            Tool::Wrap => Icon::Wrap,
             Tool::Polygon => Icon::Polygon,
             Tool::Ellipse => Icon::Ellipse,
             Tool::Measure => Icon::Measure,
@@ -289,6 +293,9 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Type a factor (1.5 = 150%) and click or Enter, or click a reference point",
             _ => "Move to scale, or type the reference's new length (or Tab to the factor). Click or Enter scales, Esc cancels",
         },
+        Tool::Wrap if d.targets.is_empty() => "Pick the flat shape to wrap: the tube unrolled (across goes around, 0 at the front; up stays up)",
+        Tool::Wrap if d.cutters.is_empty() => "Pick the circle the tube sits on (it gives the center, axis and radius)",
+        Tool::Wrap => "Depth is from the outside in; solid or curve. ↑↓ steps 0.5 (Shift 5). Click or Enter wraps, Esc cancels",
         Tool::Offset if d.targets.is_empty() => "Pick the curve to offset (or select it first)",
         Tool::Offset => "Move to the side and distance you want, or type a distance (the cursor picks the side). ↑↓ steps 0.5 (Shift 5). Click or Enter makes it, Esc cancels",
         Tool::Move => match n {
@@ -515,7 +522,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure | Tool::Array | Tool::Move | Tool::Offset => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure | Tool::Array | Tool::Move | Tool::Offset | Tool::Wrap => {}
     }
     Step::Continue
 }
@@ -640,7 +647,7 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
     match tool {
         Tool::Polyline | Tool::Curve if t.contains(',') => command::parse_point(t).map_err(|e| e.to_string()),
         Tool::Polyline | Tool::Curve => {
-            let len: f64 = t.parse().map_err(|_| format!("`{t}` isn't a length"))?;
+            let len: f64 = kerf_core::expr::eval(t).map_err(|_| format!("`{t}` isn't a length"))?;
             if len <= 0.0 {
                 return Err("Length must be positive".into());
             }
@@ -648,7 +655,7 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
             Ok(last + typed_direction(d, last, cursor, view) * len)
         }
         Tool::Circle if d.points.len() == 1 => {
-            let r: f64 = t.parse().map_err(|_| format!("`{t}` isn't a radius"))?;
+            let r: f64 = kerf_core::expr::eval(t).map_err(|_| format!("`{t}` isn't a radius"))?;
             if r <= 0.0 {
                 return Err("Radius must be positive".into());
             }
@@ -659,7 +666,7 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
         Tool::Ellipse if d.points.len() == 1 => typed_point(Tool::Circle, d, text, cursor, view),
         Tool::Primitive(Prim::Ellipsoid) | Tool::Ellipse if d.points.len() == 2 => {
             // Second radius: square to the first axis, on the cursor's side.
-            let b: f64 = t.parse().map_err(|_| format!("`{t}` isn't a radius"))?;
+            let b: f64 = kerf_core::expr::eval(t).map_err(|_| format!("`{t}` isn't a radius"))?;
             if b <= 0.0 {
                 return Err("Radius must be positive".into());
             }
@@ -671,7 +678,7 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
         }
         Tool::Polygon if d.points.len() == 1 => {
             // The cursor point that gives this size in the current mode.
-            let s: f64 = t.parse().map_err(|_| format!("`{t}` isn't a size"))?;
+            let s: f64 = kerf_core::expr::eval(t).map_err(|_| format!("`{t}` isn't a size"))?;
             if s <= 0.0 {
                 return Err("Size must be positive".into());
             }
@@ -685,7 +692,7 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
         Tool::Primitive(p) if d.points.len() == 1 && p != Prim::Box => typed_point(Tool::Circle, d, text, cursor, view),
         // Torus tube radius: out past the ring by that much.
         Tool::Primitive(Prim::Torus) if d.points.len() == 2 => {
-            let t: f64 = t.parse().map_err(|_| format!("`{t}` isn't a radius"))?;
+            let t: f64 = kerf_core::expr::eval(t).map_err(|_| format!("`{t}` isn't a radius"))?;
             if t <= 0.0 {
                 return Err("Radius must be positive".into());
             }
@@ -695,7 +702,7 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
         }
         // Truncated cone's top radius.
         Tool::Primitive(Prim::TruncatedCone) if d.points.len() == 2 && d.height_locked.is_some() => {
-            let t: f64 = t.parse().map_err(|_| format!("`{t}` isn't a radius"))?;
+            let t: f64 = kerf_core::expr::eval(t).map_err(|_| format!("`{t}` isn't a radius"))?;
             if t < 0.0 {
                 return Err("Radius can't be negative".into());
             }
@@ -703,7 +710,7 @@ pub fn typed_point(tool: Tool, d: &Draft, text: &str, cursor: Option<DVec3>, vie
             Ok(c + typed_direction(d, c, cursor, view) * t)
         }
         Tool::Rectangle if d.points.len() == 1 => {
-            let wh: Vec<f64> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let wh: Vec<f64> = t.split(',').filter_map(|v| kerf_core::expr::eval(v).ok()).collect();
             let [w, h] = wh[..] else { return Err("Type width,height (like 40,20)".into()) };
             let a = d.points[0];
             let (r, u) = view.plane_axes();
@@ -850,6 +857,11 @@ pub fn rotation_angle(center: DVec3, reference: DVec3, target: DVec3, axis: DVec
 pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> {
     if tool == Tool::Offset {
         return d.offset_live.iter().map(|c| c.sample(0.01)).collect();
+    }
+    // Wrap: the shape's outline rolled onto the tube.
+    if let (Tool::Wrap, [shape, Curve::Circle { center, normal, radius }]) = (tool, d.profiles.as_slice()) {
+        let Some(f) = kerf_core::wrap::frame_for_circle(*center, *normal, *radius) else { return vec![] };
+        return vec![shape.sample(0.02).into_iter().map(|p| f.map(p, *radius)).collect()];
     }
     if tool == Tool::Revolve {
         let mut out = Vec::new();

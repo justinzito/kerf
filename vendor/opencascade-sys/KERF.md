@@ -15,3 +15,7 @@ Changes:
   `kerf_boolean_many` also takes a fuzzy value and glue (`BOPAlgo_GlueShift`).
 - `kerf_pipe_sections` (C++): `MakePipeShell` blending a start section to an end section.
 - `geom_api`: `GeomAPI_ProjectPointOnSurf::NbPoints` (check before `LowerDistanceParameters`, which throws).
+- `kerf_wrap` (C++): a flat drawing as exact 2D Bezier pieces on two `Geom_CylindricalSurface`s (outer and inner radius), `BuildCurves3d`, ruled `ThruSections` into a solid; exceptions caught.
+  A drawing exactly once around is split at its middle in its own plane (`BRepAlgoAPI_Common` with two rectangles), each half wrapped, then fused and `UnifySameDomain`ed into a ring; otherwise its left and right edges coincide and the solid touches itself (won't mesh).
+- `kerf_fillet_add/build`, `kerf_chamfer_add/add_two/build` (C++): `Add`/`Build` with exceptions caught (return false). An OCC exception through a plain cxx call aborts the app.
+- `build.rs`: also `rerun-if-changed=include`, so edits to the C++ helpers rebuild.

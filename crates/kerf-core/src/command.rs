@@ -110,6 +110,10 @@ pub enum Command {
     AddSolid(SolidRecipe),
     /// A pipe along a curve (the curve is kept).
     Pipe { id: ObjectId, radius: f64, end_radius: Option<f64>, cap: crate::doc::PipeCap },
+    /// A flat shape rolled onto the tube a circle stands for: a cutter
+    /// `depth` deep (default a quarter of the radius), or with `as_curve`
+    /// the rolled curve itself. The shape is kept.
+    Wrap { shape: ObjectId, circle: ObjectId, depth: Option<f64>, as_curve: bool },
     /// A copy of a curve `distance` away, on the side `toward` is on (the curve is kept).
     Offset { id: ObjectId, distance: f64, toward: DVec3 },
 }
@@ -125,7 +129,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "offset", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "offset", "wrap", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -275,6 +279,20 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             ensure!(!radii.is_empty() && radii.len() <= 2, "pipe takes a radius, and for an open curve an end radius");
             ensure!(radii.iter().all(|r| *r > 0.0), "radius must be positive");
             Command::Pipe { id, radius: radii[0], end_radius: radii.get(1).copied(), cap }
+        }
+        "wrap" => {
+            // wrap <shape> <circle> [depth] [curve]
+            let as_curve = args.last().is_some_and(|a| a.eq_ignore_ascii_case("curve"));
+            let args: Vec<&str> = args.iter().copied().filter(|a| !a.eq_ignore_ascii_case("curve")).collect();
+            ensure!(args.len() == 2 || args.len() == 3, "wrap needs a flat shape and a circle: wrap <shape> <circle> [depth] [curve]");
+            let shape = parse_id(args[0], doc)?;
+            let circle = parse_id(args[1], doc)?;
+            let depth = match args.get(2) {
+                Some(d) => Some(d.parse::<f64>().context("depth must be a number")?),
+                None => None,
+            };
+            ensure!(depth.is_none_or(|d| d > 0.0), "depth must be positive");
+            Command::Wrap { shape, circle, depth, as_curve }
         }
         "offset" => {
             ensure!(args.len() == 3, "offset needs a curve, a distance and a point on the side to go: offset <curve> 2 x,y[,z]");
@@ -494,6 +512,29 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
 pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
     match cmd {
         Command::AddCurve(curve) => Ok(Outcome::Created(add_curve(doc, curve))),
+        Command::Wrap { shape, circle, depth, as_curve } => {
+            let profile = curve_of(doc, shape)?.clone();
+            let Curve::Circle { center, normal, radius } = *curve_of(doc, circle)? else {
+                bail!("object {circle} isn't a circle; wrap rolls onto the tube a circle stands for")
+            };
+            let f = crate::wrap::frame_for_circle(center, normal, radius).ok_or_else(|| anyhow!("that circle has no size"))?;
+            crate::wrap::check(&profile, &f).map_err(|e| anyhow!(e))?;
+            if as_curve {
+                let c = crate::wrap::wrap_curve(&profile, &f, radius).ok_or_else(|| anyhow!("couldn't roll that curve"))?;
+                return Ok(Outcome::Created(add_curve(doc, c)));
+            }
+            let recipe = SolidRecipe::Wrap {
+                profile,
+                center: f.center,
+                axis: f.axis,
+                front: f.front,
+                side: f.side,
+                radius,
+                depth: depth.unwrap_or(radius / 4.0),
+            };
+            crate::kernel::build(&recipe).map_err(|e| anyhow!("{e}"))?;
+            Ok(Outcome::Created(doc.add("Wrap", ObjectKind::Solid { recipe })))
+        }
         Command::Offset { id, distance, toward } => {
             let curve = curve_of(doc, id)?.clone();
             let out = crate::offset::offset(&curve, distance, toward).map_err(|e| anyhow!(e))?;
@@ -601,6 +642,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Pipe { .. } => "Pipe",
                 SolidRecipe::Array { .. } => "Array",
                 SolidRecipe::Group { .. } => "Group",
+                SolidRecipe::Wrap { .. } => "Wrap",
                 SolidRecipe::Boolean { operation: BoolOp::Union, .. } => "Union",
                 SolidRecipe::Boolean { operation: BoolOp::Intersect, .. } => "Intersection",
                 SolidRecipe::Boolean { .. } | SolidRecipe::Fillet { .. } | SolidRecipe::Chamfer { .. } => "Solid",
@@ -1257,6 +1299,59 @@ mod tests {
         let Outcome::Changed { created, .. } = run(&mut g, &format!("explode {}", created[0])).unwrap() else { panic!() };
         assert_eq!(created.len(), 2);
         assert!(run(&mut g, "union 4 5 group").is_err(), "union doesn't group");
+    }
+
+    fn solid(d: &Document, id: ObjectId) -> &SolidRecipe {
+        match &d.get(id).unwrap().kind {
+            ObjectKind::Solid { recipe } => recipe,
+            _ => panic!("{id} isn't a solid"),
+        }
+    }
+
+    #[test]
+    fn wrap_cuts_a_window_through_a_tube_wall() {
+        let mut d = Document::new();
+        run(&mut d, "cylinder 0,0 20 40").unwrap(); // 1
+        run(&mut d, "cylinder 0,0,-1 18 42").unwrap(); // 2
+        run(&mut d, "subtract 1 / 2").unwrap(); // 3
+        run(&mut d, "circle 0,0 20").unwrap(); // 4
+        // 20 across (1 radian at r 20) by 20 up, drawn in the Front plane.
+        run(&mut d, "polyline -10,0,10 10,0,10 10,0,30 -10,0,30 close").unwrap(); // 5
+        let before = crate::kernel::build(solid(&d, 3)).unwrap().volume();
+        let Outcome::Created(w) = run(&mut d, "wrap 5 4 5").unwrap() else { panic!() };
+        let Outcome::Changed { created, .. } = run(&mut d, &format!("subtract 3 / {w}")).unwrap() else { panic!() };
+        assert_eq!(created.len(), 1);
+        let after = crate::kernel::build(solid(&d, created[0])).unwrap().volume();
+        // The window: 1 radian of the wall (r 18 to 20) by 20 tall.
+        let window = 1.0 * (20.0f64.powi(2) - 18.0f64.powi(2)) / 2.0 * 20.0;
+        assert!((before - after - window).abs() < 0.5, "{}", before - after);
+        // The rolled outline comes out as a curve too.
+        let Outcome::Created(c) = run(&mut d, "wrap 5 4 curve").unwrap() else { panic!() };
+        assert!(matches!(d.get(c).unwrap().kind, ObjectKind::Curve { .. }));
+        assert!(run(&mut d, "polyline -100,0,0 100,0,0 100,0,5 -100,0,5 close").is_ok());
+        let wide = d.objects.last().unwrap().id;
+        assert!(run(&mut d, &format!("wrap {wide} 4")).is_err(), "wider than once around");
+    }
+
+    #[test]
+    fn wrap_exactly_once_around_makes_a_clean_ring() {
+        let mut d = Document::new();
+        run(&mut d, "circle 0,0 10").unwrap(); // 1
+        // Exactly once around (r 10), 20 tall, with a V notch 10 deep in the top.
+        let (l, r) = (-10.0, -10.0 + std::f64::consts::TAU * 10.0);
+        let m = (l + r) / 2.0;
+        run(&mut d, &format!("polyline {l},0,0 {r},0,0 {r},0,20 {},0,20 {m},0,10 {},0,20 {l},0,20 close", m + 10.0, m - 10.0)).unwrap(); // 2
+        let Outcome::Created(w) = run(&mut d, "wrap 2 1").unwrap() else { panic!() };
+        // The left and right edges meet: still one solid, and it meshes.
+        let recipe = solid(&d, w);
+        let t = crate::kernel::tessellate_recipe(recipe).unwrap();
+        assert!(!t.indices.is_empty());
+        // Volume: the drawing's area in (angle, height) times (R^2 - r^2) / 2,
+        // between r 10.2 (just outside) and 7.5 (depth 2.5).
+        let area = std::f64::consts::TAU * 20.0 - 0.5 * 2.0 * 10.0;
+        let want = area * (10.2f64.powi(2) - 7.5f64.powi(2)) / 2.0;
+        let got = crate::kernel::build(recipe).unwrap().volume();
+        assert!((got - want).abs() < 0.5, "{got} vs {want}");
     }
 
     #[test]

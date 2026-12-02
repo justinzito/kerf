@@ -22,3 +22,51 @@ BRepFilletAPI_MakeFillet2d_add_chamfer_angle(BRepFilletAPI_MakeFillet2d &make_fi
                                              const Standard_Real angle) {
   return std::unique_ptr<TopoDS_Edge>(new TopoDS_Edge(make_fillet.AddChamfer(edge, vertex, dist, angle)));
 }
+
+// Kerf: Add/Build that report OCC's exceptions as false instead of
+// aborting the app (an uncaught C++ exception through cxx terminates).
+inline bool kerf_fillet_add(BRepFilletAPI_MakeFillet &make, Standard_Real radius, const TopoDS_Edge &edge) {
+  try {
+    make.Add(radius, edge);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool kerf_fillet_build(BRepFilletAPI_MakeFillet &make) {
+  try {
+    make.Build();
+    return make.IsDone();
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool kerf_chamfer_add(BRepFilletAPI_MakeChamfer &make, Standard_Real dist, const TopoDS_Edge &edge) {
+  try {
+    make.Add(dist, edge);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool kerf_chamfer_add_two(BRepFilletAPI_MakeChamfer &make, Standard_Real d1, Standard_Real d2,
+                                 const TopoDS_Edge &edge, const TopoDS_Face &face) {
+  try {
+    make.Add(d1, d2, edge, face);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool kerf_chamfer_build(BRepFilletAPI_MakeChamfer &make) {
+  try {
+    make.Build();
+    return make.IsDone();
+  } catch (...) {
+    return false;
+  }
+}

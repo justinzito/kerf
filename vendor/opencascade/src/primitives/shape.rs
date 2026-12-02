@@ -523,8 +523,28 @@ impl Shape {
     pub fn try_fillet_edges<T: AsRef<Edge>>(&self, radius: f64, edges: impl IntoIterator<Item = T>) -> Option<Self> {
         let mut make = ffi::b_rep_fillet_api::BRepFilletAPI_MakeFillet_new(&self.inner);
         for edge in edges.into_iter() {
-            make.pin_mut().add_edge(radius, &edge.as_ref().inner);
+            if !ffi::b_rep_fillet_api::kerf_fillet_add(make.pin_mut(), radius, &edge.as_ref().inner) {
+                return None;
+            }
         }
+        ffi::b_rep_fillet_api::kerf_fillet_build(make.pin_mut()).then(|| Self::from_shape(make.pin_mut().Shape()))
+    }
+
+    /// Kerf: a flat drawing rolled onto a cylinder as a solid between two
+    /// radii (`kerf_wrap`), or None.
+    pub fn try_wrap(frame: &[f64; 9], r_out: f64, r_in: f64, segs: &[f64]) -> Option<Self> {
+        let shape = ffi::b_rep_offset_api::kerf_wrap(frame, r_out, r_in, segs);
+        (!shape.is_null()).then(|| Self::from_shape(&shape))
+    }
+
+    /// Kerf: a solid lofted through these closed wires (in order), or None
+    /// if OCC can't build it, instead of reading a result that isn't there.
+    pub fn try_loft<T: AsRef<Wire>>(wires: impl IntoIterator<Item = T>) -> Option<Self> {
+        let mut make = ffi::b_rep_offset_api::BRepOffsetAPI_ThruSections_new(true);
+        for wire in wires.into_iter() {
+            make.pin_mut().AddWire(&wire.as_ref().inner);
+        }
+        make.pin_mut().CheckCompatibility(true);
         make.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
         make.IsDone().then(|| Self::from_shape(make.pin_mut().Shape()))
     }
@@ -533,10 +553,11 @@ impl Shape {
     pub fn try_chamfer_edges<T: AsRef<Edge>>(&self, distance: f64, edges: impl IntoIterator<Item = T>) -> Option<Self> {
         let mut make = ffi::b_rep_fillet_api::BRepFilletAPI_MakeChamfer_new(&self.inner);
         for edge in edges.into_iter() {
-            make.pin_mut().add_edge(distance, &edge.as_ref().inner);
+            if !ffi::b_rep_fillet_api::kerf_chamfer_add(make.pin_mut(), distance, &edge.as_ref().inner) {
+                return None;
+            }
         }
-        make.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
-        make.IsDone().then(|| Self::from_shape(make.pin_mut().Shape()))
+        ffi::b_rep_fillet_api::kerf_chamfer_build(make.pin_mut()).then(|| Self::from_shape(make.pin_mut().Shape()))
     }
 
     /// Kerf: forget meshes stored on the shape (they're shared with any
@@ -576,10 +597,11 @@ impl Shape {
     pub fn try_chamfer_two_distances(&self, d1: f64, d2: f64, edges: &[(&Edge, &Face)]) -> Option<Self> {
         let mut make = ffi::b_rep_fillet_api::BRepFilletAPI_MakeChamfer_new(&self.inner);
         for (edge, face) in edges {
-            make.pin_mut().add_edge_two_distances(d1, d2, &edge.inner, &face.inner);
+            if !ffi::b_rep_fillet_api::kerf_chamfer_add_two(make.pin_mut(), d1, d2, &edge.inner, &face.inner) {
+                return None;
+            }
         }
-        make.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
-        make.IsDone().then(|| Self::from_shape(make.pin_mut().Shape()))
+        ffi::b_rep_fillet_api::kerf_chamfer_build(make.pin_mut()).then(|| Self::from_shape(make.pin_mut().Shape()))
     }
 
     /// Performs fillet of `radius` on all edges of the shape
