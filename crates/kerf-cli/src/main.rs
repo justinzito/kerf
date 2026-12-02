@@ -166,16 +166,60 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Try { commands, cam, show, file, .. } => try_commands(commands, cam, show, file)?,
         Cmd::Send { commands } => send(commands)?,
-        Cmd::Commands => {
-            println!(
-                "line x,y x,y\npolyline x,y x,y ... [close]\nrect x,y x,y\ncircle x,y r\narc start through end\nbezier x,y x,y>hx,hy ... [close]  (>out handle, <in handle; one mirrors)\n\
-                 trim <id> x,y   (removes the piece near x,y)\nmove <id> ... dx,dy   copy <id> ... dx,dy   grip <id> <index> x,y\nfillet <id> radius x,y   chamfer <id> distance x,y   (corner nearest x,y)\njoin <id> <id> ...\nexplode <id> ...\n\
-                 extrude <id|last> distance\ndelete <id> ...\n\npoints: x,y (z=0) or x,y,z"
-            );
-        }
+        Cmd::Commands => println!("{COMMANDS_HELP}"),
     }
     Ok(())
 }
+
+/// `kerf commands`: the command grammar (kept in step with kerf_core::command::parse).
+const COMMANDS_HELP: &str = "\
+Curves
+  line x,y x,y
+  polyline x,y x,y ... [close]
+  rect x,y x,y                        (opposite corners)
+  circle x,y r
+  arc x,y x,y x,y                     (start, a point on it, end)
+  bezier x,y x,y>hx,hy ... [close]    (>out handle, <in handle; one mirrors)
+  polygon x,y sides size [flats|side] (size is center-to-corner unless flats/side)
+  ellipse x,y rx ry [angle]
+  offset <curve> d x,y[,z]            (copy d away, on the side x,y is on)
+
+Editing curves
+  trim <curve> x,y                    (removes the piece near x,y)
+  join <id> <id> ...                  (curves end to end; solids into one group)
+  explode <id> ...                    (curves into pieces; arrays and groups into solids)
+  fillet <curve> r x,y                chamfer <curve> d x,y      (corner nearest x,y)
+  grip <curve> <index> x,y            (move a control point)
+
+Solids
+  extrude <id|last> [<id> ...] d [back b]   (closed curves; inner ones become holes;
+                                             back: also b the other way)
+  revolve <id> ... x,y x,y [angle]    (around the axis through the two points; 360 default)
+  pipe <curve> r [end r] [flat|round]
+  box x,y x,y h                       cylinder x,y r h          sphere x,y[,z] r
+  cone x,y r h                        tcone x,y base_r top_r h  torus x,y ring_r tube_r
+  ellipsoid x,y[,z] rx ry rz
+
+Booleans and features
+  union <id> <id> ...
+  subtract <id> ... / <id> ... [group]   (targets / cutters)
+  intersect <id> ... / <id> ... [group]  (group: pieces that don't touch stay one object)
+  split <id> ...                      (a boolean in separate pieces into one object each)
+  cut <curve> -d [<solid> ...]        boss <curve> d [<solid> ...]  (extrude and subtract / join)
+  hole x,y,z dia depth [-z|x|...] [<solid>]
+  recess torx T6 x,y,z depth  |  recess hex 2.5 x,y,z depth
+  fillet <solid> r x,y,z ...          chamfer <solid> d[,d2] x,y,z ...   (edges near the points)
+
+Moving and copying
+  move <id> ... dx,dy[,dz]            copy <id> ... dx,dy[,dz]
+  rotate <id> ... x,y angle [x|y|z]   (degrees, or 1.5rad / pi/2)
+  mirror <id> ... x,y x,y [delete] [x|y|z]
+  scale <id> ... x,y factor
+  array <id> ... x,y count [angle] [x|y|z]   (polar, around the axis through x,y)
+  delete <id> ...
+
+Points: x,y (z = 0) or x,y,z. Ids: a number, or last.
+In one `run` / `send` / `try`: $1, $2 ... are the objects made earlier in it, $last the latest.";
 
 fn live_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
