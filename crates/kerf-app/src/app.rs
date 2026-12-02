@@ -1867,7 +1867,9 @@ impl KerfApp {
         match lower.as_str() {
             "undo" => return self.undo(),
             "redo" => return self.redo(),
-            "zoom" | "zoom extents" | "ze" => {
+            "join" => return self.join_selection(),
+            "explode" => return self.explode_selection(),
+            "zoom" | "zoom extents" | "ze" | "fit" => {
                 self.fit_pending = true;
                 return;
             }
@@ -2554,24 +2556,21 @@ impl KerfApp {
             if self.tool == Tool::Mirror && i.consume_key(Modifiers::NONE, Key::Tab) {
                 actions.push(Box::new(|s| s.draft.mirror_delete = !s.draft.mirror_delete));
             }
-            if i.consume_key(Modifiers::NONE, Key::J) {
-                actions.push(Box::new(|s| s.join_selection()));
-            }
-            if i.consume_key(Modifiers::NONE, Key::X) {
-                actions.push(Box::new(|s| s.explode_selection()));
-            }
-            if i.consume_key(Modifiers::NONE, Key::F) {
-                actions.push(Box::new(|s| s.fit_pending = true));
-            }
-            // L for Line also opens Polyline (Rhino habit).
-            if i.consume_key(Modifiers::NONE, Key::L) {
-                actions.push(Box::new(|s| s.set_tool(Tool::Polyline)));
-            }
-            for tool in Tool::ALL {
-                let key = tool.shortcut().and_then(|c| Key::from_name(&c.to_string()));
-                if let Some(key) = key {
-                    if i.consume_key(Modifiers::NONE, key) {
-                        actions.push(Box::new(move |s| s.set_tool(tool)));
+            // No single-letter shortcuts: typing a letter starts a command
+            // in the command box (unless the active field takes letters, like
+            // an angle's pi/2), so `rot` + Enter is Rotate.
+            if !(takes_typing && angle_input) {
+                for e in &i.events {
+                    if let egui::Event::Text(t) = e {
+                        if t.chars().next().is_some_and(|c| c.is_alphabetic()) {
+                            let t = t.clone();
+                            actions.push(Box::new(move |s| {
+                                s.command_text = t;
+                                s.focus_command = true;
+                                s.suggest_index = 0;
+                            }));
+                            break;
+                        }
                     }
                 }
             }
@@ -2868,7 +2867,7 @@ impl KerfApp {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add_space(8.0);
             let tool_btn = |s: &mut Self, ui: &mut egui::Ui, tool: Tool| {
-                let tip = format!("{}  {}", tool.name(), tool.shortcut().unwrap_or(' '));
+                let tip = tool.name().to_string();
                 if IconButton::new(tool.icon(), tip).tool().strong(s.tool == tool).show(ui).clicked() {
                     s.set_tool(tool);
                 }
@@ -4161,8 +4160,7 @@ impl KerfApp {
         // No tooltip while the mouse is down (the menu may be about to open) or the menu is up.
         let show_tip = self.prim_menu.is_none() && !ui.input(|i| i.pointer.primary_down());
         if let (Group::Ops, Some(t)) = (group, self.ops_tool) {
-            let key = t.shortcut().map(|c| format!("  {c}")).unwrap_or_default();
-            let tip = format!("{}{key}\nHold or right-click for Trim, Offset, Join, Explode", t.name());
+            let tip = format!("{}\nHold or right-click for Trim, Offset, Join, Explode", t.name());
             let resp = IconButton::new(t.icon(), tip).tool().tip_shown(show_tip).strong(self.tool == t).show(ui);
             if self.flyout_press(ui, &resp, group) {
                 self.set_tool(t);
@@ -4171,9 +4169,9 @@ impl KerfApp {
         }
         if group == Group::Ops {
             let (icon, tip) = if self.ops_explode {
-                (Icon::Explode, "Explode selected curves or arrays  X\nHold or right-click for Trim, Offset, Join")
+                (Icon::Explode, "Explode the selection (curves, arrays, groups)\nHold or right-click for Trim, Offset, Join")
             } else {
-                (Icon::Join, "Join selected curves  J\nHold or right-click for Trim, Offset, Explode")
+                (Icon::Join, "Join the selection (curves end to end; solids into a group)\nHold or right-click for Trim, Offset, Explode")
             };
             let resp = IconButton::new(icon, tip).tool().tip_shown(show_tip).show(ui);
             if self.flyout_press(ui, &resp, group) {
@@ -4186,8 +4184,7 @@ impl KerfApp {
             Group::Bool => (Tool::Boolean(self.bool_op), matches!(self.tool, Tool::Boolean(_))),
             g => (self.group_pick[g.index()], g.tools().contains(&self.tool)),
         };
-        let key = tool.shortcut().map(|c| format!("  {c}")).unwrap_or_default();
-        let tip = format!("{}{key}\nHold or right-click for more", tool.name());
+        let tip = format!("{}\nHold or right-click for more", tool.name());
         let resp = IconButton::new(tool.icon(), tip).tool().tip_shown(show_tip).strong(on).show(ui);
         if self.flyout_press(ui, &resp, group) {
             self.set_tool(tool);
@@ -4248,7 +4245,7 @@ impl KerfApp {
                 BoolOp::ALL.iter().position(|o| *o == self.bool_op).unwrap_or(0),
             ),
             Group::Ops => (
-                vec![(Icon::Trim, "Trim  T"), (Icon::Offset, "Offset"), (Icon::Join, "Join  J"), (Icon::Explode, "Explode  X")],
+                vec![(Icon::Trim, "Trim"), (Icon::Offset, "Offset"), (Icon::Join, "Join"), (Icon::Explode, "Explode")],
                 match self.ops_tool {
                     Some(Tool::Trim) => 0,
                     Some(_) => 1,
@@ -4949,7 +4946,7 @@ impl KerfApp {
     /// Annotate toggle, shape, color and clear, in the top bar.
     fn annotation_bar(&mut self, ui: &mut egui::Ui) {
         // The pencil opens (or puts away) the floating Marks palette.
-        let resp = IconButton::new(Icon::Pencil, "Annotate  N").strong(self.marks_palette).show(ui);
+        let resp = IconButton::new(Icon::Pencil, "Annotate").strong(self.marks_palette).show(ui);
         self.palette_at = Some(resp.rect.center_bottom());
         if resp.clicked() {
             if self.marks_palette {
@@ -5670,8 +5667,8 @@ fn command_entries() -> &'static [CommandEntry] {
             e("ellipsoid", "ellipsoid primitive", "ellipsoid x,y[,z] rx ry rz", Some(Tool::Primitive(Prim::Ellipsoid))),
             e("bezier", "smooth curve (pen)", "bezier x,y x,y>hx,hy … [close]", Some(Tool::Curve)),
             e("trim", "cut a curve back to where others cross it", "trim <curve> x,y (piece to remove)", Some(Tool::Trim)),
-            e("join", "chain curves whose ends touch", "join <id> <id> …", None),
-            e("explode", "break a curve into its pieces", "explode <id>", None),
+            e("join", "join the selection: curves end to end, solids into a group", "", None),
+            e("explode", "break the selection into pieces (curves, arrays, groups)", "", None),
             e("extrude", "pull a closed curve into a solid", "extrude <id|last> distance", Some(Tool::Extrude)),
             e("revolve", "spin a curve around an axis", "revolve <ids> x,y x,y [angle]", Some(Tool::Revolve)),
             e("box", "box primitive", "box x,y x,y height", Some(Tool::Primitive(Prim::Box))),
@@ -5706,6 +5703,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("undo", "undo the last change", "", None),
             e("redo", "redo", "", None),
             e("zoom", "zoom to fit everything", "", None),
+            e("fit", "zoom to fit everything", "", None),
             e("save", "save the file", "", None),
         ]
     })

@@ -50,31 +50,6 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 22] = [
-        Tool::Select,
-        Tool::Polyline,
-        Tool::Curve,
-        Tool::Rectangle,
-        Tool::Circle,
-        Tool::Trim,
-        Tool::Extrude,
-        Tool::Annotate,
-        Tool::Primitive(Prim::Box),
-        Tool::Rotate,
-        Tool::Revolve,
-        Tool::Mirror,
-        Tool::Boolean(BoolOp::Union),
-        Tool::Fillet,
-        Tool::Chamfer,
-        Tool::Scale,
-        Tool::Polygon,
-        Tool::Ellipse,
-        Tool::Measure,
-        Tool::Array,
-        Tool::Move,
-        Tool::Offset,
-    ];
-
     /// Tools that pick existing objects instead of placing new points.
     pub fn picks(self) -> bool {
         matches!(self, Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer)
@@ -132,27 +107,6 @@ impl Tool {
             Tool::Fillet => Icon::Fillet,
             Tool::Chamfer => Icon::Chamfer,
         }
-    }
-
-    pub fn shortcut(self) -> Option<char> {
-        Some(match self {
-            Tool::Select => 'V',
-            Tool::Polyline => 'P',
-            Tool::Circle => 'C',
-            Tool::Rectangle => 'R',
-            Tool::Curve => 'B',
-            Tool::Trim => 'T',
-            Tool::Extrude => 'E',
-            Tool::Annotate => 'N',
-            Tool::Primitive(_) => 'G',
-            Tool::Rotate => 'O',
-            Tool::Revolve => 'W',
-            Tool::Mirror => 'M',
-            Tool::Boolean(_) => 'U',
-            Tool::Scale => 'S',
-            Tool::Measure => 'D',
-            Tool::Fillet | Tool::Chamfer | Tool::Polygon | Tool::Ellipse | Tool::Array | Tool::Move | Tool::Offset => return None,
-        })
     }
 }
 
