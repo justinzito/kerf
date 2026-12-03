@@ -132,7 +132,8 @@ impl SolidRecipe {
                 radius: *radius * x.scale(),
             },
             SolidRecipe::Group { parts } => SolidRecipe::Group { parts: parts.iter().map(|p| p.transformed(x)).collect() },
-            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle } => SolidRecipe::Wrap {
+            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle, left } => SolidRecipe::Wrap {
+                left: left.map(|l| l * x.scale()),
                 // Measured from `front` toward `side`, which move with it.
                 angle: *angle,
                 profile: profile.transformed(x),
@@ -142,6 +143,16 @@ impl SolidRecipe {
                 side: x.dir(*side),
                 radius: *radius * x.scale(),
                 depth: *depth * x.scale(),
+            },
+            SolidRecipe::WrapOutline { profile, outline, axis, front, across, depth, shift, left } => SolidRecipe::WrapOutline {
+                left: left.map(|l| l * x.scale()),
+                profile: profile.transformed(x),
+                outline: outline.transformed(x),
+                axis: x.dir(*axis),
+                front: x.dir(*front),
+                across: x.dir(*across),
+                depth: *depth * x.scale(),
+                shift: *shift,
             },
             SolidRecipe::Array { base, center, axis, count, angle } => SolidRecipe::Array {
                 base: Box::new(base.transformed(x)),
@@ -181,6 +192,10 @@ impl ObjectKind {
 pub fn parse_angle(s: &str) -> anyhow::Result<f64> {
     let t = s.trim().to_ascii_lowercase().replace(' ', "");
     let num = |v: &str| -> anyhow::Result<f64> { v.parse::<f64>().with_context(|| format!("`{s}` is not an angle")) };
+    // A percentage of a full turn: 25% is a quarter turn.
+    if let Some(v) = t.strip_suffix('%') {
+        return Ok(num(v)? / 100.0 * std::f64::consts::TAU);
+    }
     if let Some(v) = t.strip_suffix("rad") {
         return num(v);
     }

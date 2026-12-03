@@ -599,8 +599,13 @@ fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             };
             result.filter(|r| sane_finish(&shape, r, &picked, size)).ok_or_else(|| anyhow!("{what} doesn't fit those edges (try smaller)"))
         }
-        SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle } => {
-            let f = crate::wrap::Frame { center: *center, axis: *axis, front: *front, side: *side, radius: *radius, start: 0.0, across: *side }.starting_at(profile).turned(*angle);
+        SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle, left } => {
+            let f = crate::wrap::Frame { center: *center, axis: *axis, front: *front, side: *side, radius: *radius, start: 0.0, across: *side };
+            let f = match left {
+                Some(l) => crate::wrap::Frame { start: *l, ..f },
+                None => f.starting_at(profile),
+            }
+            .turned(*angle);
             anyhow::ensure!(profile.is_closed(), "wrap needs a closed shape to make a solid (or choose curve)");
             anyhow::ensure!(*depth > 0.0, "the wrap depth must be positive");
             crate::wrap::check(profile, &f).map_err(|e| anyhow!(e))?;
@@ -617,6 +622,17 @@ fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
                 crate::wrap::flip_angles(&mut segs);
             }
             Shape::try_wrap(&frame, outer, inner, &segs).ok_or_else(|| anyhow!("couldn't build the wrapped solid"))
+        }
+        SolidRecipe::WrapOutline { profile, outline, axis, front, across, depth, shift, left } => {
+            anyhow::ensure!(profile.is_closed(), "wrap needs a closed shape to make a solid (or choose curve)");
+            anyhow::ensure!(*depth > 0.0, "the wrap depth must be positive");
+            let o = crate::wrap::Outline::new(outline, *axis, *front, *across, *shift).map_err(|e| anyhow!(e))?;
+            let f = o.drawing_frame(*across, *left, profile);
+            crate::wrap::check_outline(profile, &f, o.perimeter()).map_err(|e| anyhow!(e))?;
+            let segs = crate::wrap::surface_pieces(profile, &f);
+            let (lo, hi) = crate::wrap::span(profile, &f);
+            let walls = o.walls(lo, hi, *depth);
+            Shape::try_wrap_walls(&walls, &segs).ok_or_else(|| anyhow!("couldn't build the wrapped solid"))
         }
         SolidRecipe::Group { parts } => {
             anyhow::ensure!(!parts.is_empty(), "an empty group");

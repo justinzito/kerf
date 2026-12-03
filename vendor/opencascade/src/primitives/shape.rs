@@ -537,6 +537,13 @@ impl Shape {
         (!shape.is_null()).then(|| Self::from_shape(&shape))
     }
 
+    /// Kerf: a flat drawing wrapped onto a tube of flat and curved walls
+    /// (`kerf_wrap_walls`), or None.
+    pub fn try_wrap_walls(walls: &[f64], segs: &[f64]) -> Option<Self> {
+        let shape = ffi::b_rep_offset_api::kerf_wrap_walls(walls, segs);
+        (!shape.is_null()).then(|| Self::from_shape(&shape))
+    }
+
     /// Kerf: a solid lofted through these closed wires (in order), or None
     /// if OCC can't build it, instead of reading a result that isn't there.
     pub fn try_loft<T: AsRef<Wire>>(wires: impl IntoIterator<Item = T>) -> Option<Self> {

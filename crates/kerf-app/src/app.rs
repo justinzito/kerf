@@ -923,22 +923,29 @@ impl KerfApp {
             }
         }
         if tool == Tool::Wrap {
-            // A selected curve is the shape; a selected circle besides it the tube.
+            // Selected curves: the tube is a circle, else the one lying
+            // flattest; the rest are shapes to wrap together.
             let curves: Vec<ObjectId> = self
                 .selection
                 .iter()
                 .copied()
                 .filter(|id| matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { .. })))
                 .collect();
-            let is_circle = |s: &Self, id: &ObjectId| matches!(s.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { curve: kerf_core::Curve::Circle { .. } }));
-            match curves.as_slice() {
-                [one] => self.wrap_pick(*one),
-                [a, b] => {
-                    let (shape, circle) = if is_circle(self, b) { (*a, *b) } else { (*b, *a) };
-                    self.wrap_pick(shape);
-                    self.wrap_pick(circle);
-                }
-                _ => {}
+            // Which of two is the tube: a circle, else the one lying flattest
+            // (outlines are usually drawn on the Top plane, drawings standing up).
+            let tubeness = |s: &Self, id: &ObjectId| match s.doc.get(*id).map(|o| &o.kind) {
+                Some(ObjectKind::Curve { curve: kerf_core::Curve::Circle { .. } }) => 2.0,
+                Some(ObjectKind::Curve { curve }) => curve.plane_normal().map_or(0.0, |n| n.z.abs()),
+                _ => 0.0,
+            };
+            // Shapes first, likeliest tube last: picking them in that order,
+            // curves in the first one's plane become shapes, and one standing
+            // square to them (or a circle) the tube. All in one plane: all
+            // shapes, and a click picks the tube.
+            let mut order = curves.clone();
+            order.sort_by(|a, b| tubeness(self, a).total_cmp(&tubeness(self, b)));
+            for id in order {
+                self.wrap_pick(id);
             }
         }
         if tool == Tool::Offset {
@@ -979,10 +986,12 @@ impl KerfApp {
         self.selection = [id].into_iter().collect();
     }
 
-    /// Wrap: the shape first, then the circle the tube sits on.
+    /// Wrap: the shapes first (curves in the drawing's plane; one around
+    /// all the others is a frame), then the tube's outline (a circle, or
+    /// any flat closed curve of lines and arcs, standing square to them).
     fn wrap_pick(&mut self, id: ObjectId) {
         let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| &o.kind) else {
-            return self.say("Wrap works with curves: a flat shape, then a circle", true);
+            return self.say("Wrap works with curves: flat shapes, then the tube's outline", true);
         };
         let curve = curve.clone();
         if self.draft.targets.is_empty() {
@@ -990,12 +999,57 @@ impl KerfApp {
             self.draft.profiles = vec![curve];
             self.selection = [id].into_iter().collect();
         } else if self.draft.cutters.is_empty() {
-            let kerf_core::Curve::Circle { radius, .. } = curve else {
-                return self.say("Pick a circle: the tube's outline (center, axis and radius)", true);
-            };
-            if id == self.draft.targets[0] {
-                return self.say("Pick the circle the tube sits on, not the shape", true);
+            // In the drawing's plane: another shape (or off again); else the tube.
+            let drawing = self.draft.profiles[0].plane_normal();
+            let same_plane = !matches!(curve, kerf_core::Curve::Circle { .. })
+                && match (drawing, curve.plane_normal()) {
+                    (Some(a), Some(b)) => a.cross(b).length() < 1e-6,
+                    _ => true,
+                };
+            if let Some(k) = self.draft.targets.iter().position(|t| *t == id) {
+                if self.draft.targets.len() > 1 {
+                    self.draft.targets.remove(k);
+                    self.draft.profiles.remove(k);
+                    self.selection.remove(&id);
+                }
+                return;
             }
+            if same_plane {
+                self.draft.targets.push(id);
+                self.draft.profiles.push(curve);
+                self.selection.insert(id);
+                let n = self.draft.targets.len();
+                return self.say(format!("{n} shapes; pick more, or the tube's outline"), false);
+            }
+            self.wrap_outline(id);
+        }
+    }
+
+    /// Wrap: `id` is the tube's outline.
+    fn wrap_outline(&mut self, id: ObjectId) {
+        let Some(ObjectKind::Curve { curve }) = self.doc.get(id).map(|o| &o.kind) else { return };
+        let curve = curve.clone();
+        if self.draft.targets.is_empty() || !self.draft.cutters.is_empty() {
+            return;
+        }
+        {
+            // A circle's radius, or an outline's equivalent (perimeter / 2π).
+            let radius = match &curve {
+                kerf_core::Curve::Circle { radius, .. } => *radius,
+                c => {
+                    use kerf_core::wrap;
+                    let o = wrap::outline_axis(c)
+                        .ok_or_else(|| "The outline must be a flat closed curve".to_string())
+                        .and_then(|axis| {
+                            let f0 = wrap::frame_for_circle(DVec3::ZERO, axis, 1.0).ok_or("no plane")?;
+                            wrap::Outline::new(c, axis, f0.front, f0.side, 0.0)
+                        });
+                    match o {
+                        Ok(o) => o.perimeter() / std::f64::consts::TAU,
+                        Err(e) => return self.say(e, true),
+                    }
+                }
+            };
             self.draft.cutters = vec![id];
             self.draft.profiles.push(curve);
             self.selection.insert(id);
@@ -1016,8 +1070,20 @@ impl KerfApp {
     /// Where the drawing's left edge lands (radians from the front): typed,
     /// else set, else 0.
     fn wrap_angle(&self) -> f64 {
-        let typed = if self.wrap_field_angle && !self.typed.trim().is_empty() { kerf_core::xform::parse_angle(&self.typed).ok() } else { None };
+        let t = self.typed.trim();
+        let typed = if self.wrap_field_angle && !t.is_empty() {
+            // On an outline the field is a percentage of the way around.
+            let pct = self.wrap_on_outline() && !t.ends_with('%') && !t.ends_with('°');
+            kerf_core::xform::parse_angle(&if pct { format!("{t}%") } else { t.to_string() }).ok()
+        } else {
+            None
+        };
         typed.unwrap_or(self.wrap_angle_set)
+    }
+
+    /// Wrapping onto an outline that isn't a circle (Start is a percentage).
+    fn wrap_on_outline(&self) -> bool {
+        !self.draft.cutters.is_empty() && self.draft.profiles.last().is_some_and(|c| !matches!(c, kerf_core::Curve::Circle { .. }))
     }
 
     /// Keep what's typed in the active field before switching or stepping.
@@ -1042,7 +1108,12 @@ impl KerfApp {
     fn step_wrap(&mut self, by: f64) {
         self.commit_wrap_typed();
         let next = |cur: f64, step: f64| if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
-        if self.wrap_field_angle {
+        if self.wrap_field_angle && self.wrap_on_outline() {
+            // 5% (Shift 25%) of the way around.
+            let step = if by.abs() >= 5.0 { 25.0 } else { 5.0 };
+            let pct = self.wrap_angle_set / std::f64::consts::TAU * 100.0;
+            self.wrap_angle_set = next(pct, step).clamp(-100.0, 100.0) / 100.0 * std::f64::consts::TAU;
+        } else if self.wrap_field_angle {
             let step = if by.abs() >= 5.0 { 90.0 } else { 15.0 };
             self.wrap_angle_set = next(self.wrap_angle_set.to_degrees(), step).clamp(-360.0, 360.0).to_radians();
         } else {
@@ -1052,12 +1123,15 @@ impl KerfApp {
     }
 
     fn wrap_done(&mut self) {
-        let (Some(&shape), Some(&circle)) = (self.draft.targets.first(), self.draft.cutters.first()) else { return };
+        let (shapes, Some(&circle)) = (self.draft.targets.clone(), self.draft.cutters.first()) else { return };
+        if shapes.is_empty() {
+            return;
+        }
         let depth = self.wrap_depth();
         let angle = self.wrap_angle();
         self.typed.clear();
         let as_curve = self.wrap_curve;
-        self.handle_step(Step::Done(Command::Wrap { shape, circle, depth: Some(depth), as_curve, angle }));
+        self.handle_step(Step::Done(Command::Wrap { shapes, circle, depth: Some(depth), as_curve, angle }));
     }
 
     fn start_offset(&mut self, id: ObjectId) {
@@ -1336,18 +1410,21 @@ impl KerfApp {
             Tool::Wrap if !self.draft.cutters.is_empty() => {
                 let typing = !self.typed.is_empty() || self.typed_open;
                 let depth = if typing && !self.wrap_field_angle { format!("{}▏", self.typed) } else { trim_num((self.wrap_depth() * 1000.0).round() / 1000.0) };
-                let angle = if typing && self.wrap_field_angle { format!("{}▏°", self.typed) } else { format!("{}°", trim_num((self.wrap_angle_set.to_degrees() * 1000.0).round() / 1000.0)) };
+                let outline = self.wrap_on_outline();
+                let unit = if outline { "%" } else { "°" };
+                let shown = if outline { self.wrap_angle_set / std::f64::consts::TAU * 100.0 } else { self.wrap_angle_set.to_degrees() };
+                let angle = if typing && self.wrap_field_angle { format!("{}▏{unit}", self.typed) } else { format!("{}{unit}", trim_num((shown * 1000.0).round() / 1000.0)) };
                 let mut fields = vec![];
                 // The rolled curve has no depth.
                 if !self.wrap_curve {
                     fields.push(Field { label: "Depth", value: depth, active: !self.wrap_field_angle, bad: false });
                 }
-                fields.push(Field { label: "Angle", value: angle, active: self.wrap_field_angle || self.wrap_curve, bad: false });
+                fields.push(Field { label: if outline { "Start" } else { "Angle" }, value: angle, active: self.wrap_field_angle || self.wrap_curve, bad: false });
                 Some(Spec {
                     title: "Wrap",
                     fields,
                     chips: vec![input_box::Chip { label: "solid", on: !self.wrap_curve }, input_box::Chip { label: "curve", on: self.wrap_curve }],
-                    hint: "Angle: where the left edge lands, 0° at the front · Tab switches".into(),
+                    hint: if outline { "Start: how far around the left edge lands, 0% at the front · Tab switches".into() } else { "Angle: where the left edge lands, 0° at the front · Tab switches".into() },
                 })
             }
             Tool::Offset if !self.draft.targets.is_empty() => {
@@ -5913,7 +5990,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("recess", "Torx or hex drive socket", "recess torx T6 x,y,z depth | recess hex 2.5 x,y,z depth", None),
             e("fillet", "round a corner or solid edges", "fillet <id> r x,y | x,y,z …", Some(Tool::Fillet)),
             e("chamfer", "cut a corner or solid edges back", "chamfer <id> d x,y | x,y,z …", Some(Tool::Chamfer)),
-            e("wrap", "roll a flat shape onto a tube (solid or curve)", "wrap <shape> <circle> [depth] [at <deg>] [curve]", Some(Tool::Wrap)),
+            e("wrap", "roll a flat shape onto a tube (solid or curve)", "wrap <shape> [...] [/] <outline> [depth] [at <deg|%>] [curve]", Some(Tool::Wrap)),
             e("offset", "copy a curve at a distance", "offset <curve> d x,y[,z]", Some(Tool::Offset)),
             e("move", "move objects", "move <ids> dx,dy[,dz]", Some(Tool::Move)),
             e("copy", "copy objects with an offset", "copy <ids> dx,dy[,dz]", None),

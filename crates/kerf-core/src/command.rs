@@ -113,7 +113,9 @@ pub enum Command {
     /// A flat shape rolled onto the tube a circle stands for: a cutter
     /// `depth` deep (default a quarter of the radius), or with `as_curve`
     /// the rolled curve itself. The shape is kept.
-    Wrap { shape: ObjectId, circle: ObjectId, depth: Option<f64>, as_curve: bool, angle: f64 },
+    /// Shapes wrapped together (one left edge, or a frame's), onto `circle`
+    /// (a circle or any flat closed outline).
+    Wrap { shapes: Vec<ObjectId>, circle: ObjectId, depth: Option<f64>, as_curve: bool, angle: f64 },
     /// A copy of a curve `distance` away, on the side `toward` is on (the curve is kept).
     Offset { id: ObjectId, distance: f64, toward: DVec3 },
 }
@@ -281,7 +283,8 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             Command::Pipe { id, radius: radii[0], end_radius: radii.get(1).copied(), cap }
         }
         "wrap" => {
-            // wrap <shape> <circle> [depth] [at <degrees>] [curve]
+            // wrap <shape> <circle> [depth] [at <degrees>] [curve], or with
+            // several shapes: wrap <shape> ... / <outline> [depth] ...
             let as_curve = args.iter().any(|a| a.eq_ignore_ascii_case("curve"));
             let mut args: Vec<&str> = args.iter().copied().filter(|a| !a.eq_ignore_ascii_case("curve")).collect();
             let mut angle = 0.0;
@@ -290,15 +293,27 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 angle = crate::xform::parse_angle(v)?;
                 args.drain(k..k + 2);
             }
-            ensure!(args.len() == 2 || args.len() == 3, "wrap needs a flat shape and a circle: wrap <shape> <circle> [depth] [at <degrees>] [curve]");
-            let shape = parse_id(args[0], doc)?;
-            let circle = parse_id(args[1], doc)?;
-            let depth = match args.get(2) {
+            let (shapes, args) = match args.iter().position(|a| *a == "/") {
+                Some(k) => {
+                    let shapes = args[..k].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+                    (shapes, args[k + 1..].to_vec())
+                }
+                None => {
+                    ensure!(!args.is_empty(), "wrap needs a flat shape and an outline");
+                    (vec![parse_id(args[0], doc)?], args[1..].to_vec())
+                }
+            };
+            ensure!(
+                !shapes.is_empty() && (args.len() == 1 || args.len() == 2),
+                "wrap needs flat shapes and an outline: wrap <shape> <outline> [depth] [at <deg|%>] [curve], or wrap <shape> ... / <outline> ..."
+            );
+            let circle = parse_id(args[0], doc)?;
+            let depth = match args.get(1) {
                 Some(d) => Some(d.parse::<f64>().context("depth must be a number")?),
                 None => None,
             };
             ensure!(depth.is_none_or(|d| d > 0.0), "depth must be positive");
-            Command::Wrap { shape, circle, depth, as_curve, angle }
+            Command::Wrap { shapes, circle, depth, as_curve, angle }
         }
         "offset" => {
             ensure!(args.len() == 3, "offset needs a curve, a distance and a point on the side to go: offset <curve> 2 x,y[,z]");
@@ -518,27 +533,84 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
 pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
     match cmd {
         Command::AddCurve(curve) => Ok(Outcome::Created(add_curve(doc, curve))),
-        Command::Wrap { shape, circle, depth, as_curve, angle } => {
-            let profile = curve_of(doc, shape)?.clone();
-            let Curve::Circle { center, normal, radius } = *curve_of(doc, circle)? else {
-                bail!("object {circle} isn't a circle; wrap rolls onto the tube a circle stands for")
+        Command::Wrap { shapes, circle, depth, as_curve, angle } => {
+            ensure!(!shapes.is_empty(), "wrap needs a flat shape");
+            let all: Vec<Curve> = shapes.iter().map(|id| curve_of(doc, *id).cloned()).collect::<anyhow::Result<_>>()?;
+            let outline = curve_of(doc, circle)?.clone();
+            ensure!(!shapes.contains(&circle), "the outline can't also be a shape to wrap");
+            // A shape around all the others is a frame: its left edge is 0
+            // and its width is once around; it isn't wrapped itself.
+            let frame = crate::wrap::find_frame(&all);
+            let wrapped: Vec<Curve> = all.iter().enumerate().filter(|(i, _)| Some(*i) != frame).map(|(_, c)| c.clone()).collect();
+            let reference: Vec<&Curve> = match frame {
+                Some(i) => vec![&all[i]],
+                None => all.iter().collect(),
             };
-            let f = crate::wrap::frame_for_circle(center, normal, radius).ok_or_else(|| anyhow!("that circle has no size"))?;
-            crate::wrap::check(&profile, &f).map_err(|e| anyhow!(e))?;
-            if as_curve {
-                let f = f.starting_at(&profile).turned(angle);
-                let c = crate::wrap::wrap_curve(&profile, &f, radius).ok_or_else(|| anyhow!("couldn't roll that curve"))?;
-                return Ok(Outcome::Created(add_curve(doc, c)));
+            // One shape alone keeps its own left edge (stored as none).
+            let shared = all.len() > 1;
+            let mut recipes = Vec::new();
+            let mut curves = Vec::new();
+            if let Curve::Circle { center, normal, radius } = outline {
+                let f0 = crate::wrap::frame_for_circle(center, normal, radius).ok_or_else(|| anyhow!("that circle has no size"))?;
+                let left = crate::wrap::left_edge(&reference, f0.center, f0.side);
+                let f = crate::wrap::Frame { start: left, ..f0 };
+                crate::wrap::check_set(&reference, &f, std::f64::consts::TAU, radius).map_err(|e| anyhow!(e))?;
+                for profile in wrapped {
+                    if as_curve {
+                        let f = f.turned(angle);
+                        curves.push(crate::wrap::wrap_curve(&profile, &f, radius).ok_or_else(|| anyhow!("couldn't roll that curve"))?);
+                        continue;
+                    }
+                    recipes.push(SolidRecipe::Wrap {
+                        profile,
+                        center: f0.center,
+                        axis: f0.axis,
+                        front: f0.front,
+                        side: f0.side,
+                        radius,
+                        depth: depth.unwrap_or(radius / 4.0),
+                        angle,
+                        left: shared.then_some(left),
+                    });
+                }
+            } else {
+                // Any other closed flat outline: the tube is it run along its normal.
+                let axis = crate::wrap::outline_axis(&outline).ok_or_else(|| anyhow!("object {circle} isn't a flat closed outline to wrap onto"))?;
+                let f0 = crate::wrap::frame_for_circle(DVec3::ZERO, axis, 1.0).ok_or_else(|| anyhow!("that outline has no plane"))?;
+                let o = crate::wrap::Outline::new(&outline, axis, f0.front, f0.side, angle / std::f64::consts::TAU).map_err(|e| anyhow!(e))?;
+                let left = crate::wrap::left_edge(&reference, o.centroid, f0.side);
+                let f = o.drawing_frame(f0.side, Some(left), &all[0]);
+                crate::wrap::check_set(&reference, &f, o.perimeter(), 1.0).map_err(|e| anyhow!(e))?;
+                for profile in wrapped {
+                    if as_curve {
+                        curves.push(
+                            crate::wrap::wrap_curve_with(&profile, &|p| o.map(f.angle(p), (p - o.centroid).dot(axis), 0.0))
+                                .ok_or_else(|| anyhow!("couldn't roll that curve"))?,
+                        );
+                        continue;
+                    }
+                    recipes.push(SolidRecipe::WrapOutline {
+                        profile,
+                        outline: outline.clone(),
+                        axis,
+                        front: f0.front,
+                        across: f0.side,
+                        depth: depth.unwrap_or(o.perimeter() / std::f64::consts::TAU / 4.0),
+                        shift: angle / std::f64::consts::TAU,
+                        left: shared.then_some(left),
+                    });
+                }
             }
-            let recipe = SolidRecipe::Wrap {
-                profile,
-                center: f.center,
-                axis: f.axis,
-                front: f.front,
-                side: f.side,
-                radius,
-                depth: depth.unwrap_or(radius / 4.0),
-                angle,
+            if as_curve {
+                let created: Vec<ObjectId> = curves.into_iter().map(|c| add_curve(doc, c)).collect();
+                return Ok(match created.as_slice() {
+                    [one] => Outcome::Created(*one),
+                    _ => Outcome::Changed { created, deleted: vec![] },
+                });
+            }
+            let recipe = match recipes.len() {
+                1 => recipes.pop().unwrap(),
+                _ => SolidRecipe::Group { parts: recipes },
             };
             crate::kernel::build(&recipe).map_err(|e| anyhow!("{e}"))?;
             Ok(Outcome::Created(doc.add("Wrap", ObjectKind::Solid { recipe })))
@@ -648,6 +720,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Ellipsoid { .. } => "Ellipsoid",
                 SolidRecipe::Revolve { .. } => "Revolve",
                 SolidRecipe::Pipe { .. } => "Pipe",
+                SolidRecipe::WrapOutline { .. } => "Wrap",
                 SolidRecipe::Array { .. } => "Array",
                 SolidRecipe::Group { .. } => "Group",
                 SolidRecipe::Wrap { .. } => "Wrap",
@@ -1384,6 +1457,84 @@ mod tests {
         let Outcome::Created(k) = run(&mut d, "wrap 2 1 at 180 curve").unwrap() else { panic!() };
         let ObjectKind::Curve { curve } = &d.get(k).unwrap().kind else { panic!() };
         assert!(curve.sample(0.01).iter().all(|p| p.y > 9.0), "the back");
+    }
+
+    #[test]
+    fn wrap_onto_a_rounded_rectangle() {
+        use std::f64::consts::PI;
+        let vol = |d: &Document, id| crate::kernel::build(solid(d, id)).unwrap().volume();
+        let mut d = Document::new();
+        // 40 x 20 on the Top plane, corners r 5: perimeter 2*30 + 2*10 + 2*pi*5.
+        run(&mut d, "rect -20,-10 20,10").unwrap(); // 1
+        for c in ["-20,-10", "20,-10", "20,10", "-20,10"] {
+            let id = d.objects.last().unwrap().id;
+            run(&mut d, &format!("fillet {id} 5 {c}")).unwrap();
+        }
+        let outline = d.objects.last().unwrap().id;
+        let per = 80.0 + 10.0 * PI;
+        // A 10 x 10 square drawn anywhere in the Front plane: its left edge
+        // lands at 0, the middle of the front side (0,-10), running toward +x.
+        run(&mut d, "polyline 100,0,5 110,0,5 110,0,15 100,0,15 close").unwrap();
+        let sq = d.objects.last().unwrap().id;
+        let Outcome::Created(a) = run(&mut d, &format!("wrap {sq} {outline} 2")).unwrap() else { panic!() };
+        assert!((vol(&d, a) - 200.0).abs() < 0.01, "{}", vol(&d, a));
+        let t = crate::kernel::tessellate_recipe(solid(&d, a)).unwrap();
+        let mid = |i: usize| (t.min[i] + t.max[i]) as f64 / 2.0;
+        assert!((mid(0) - 5.0).abs() < 1e-3 && (mid(1) + 9.0).abs() < 1e-3 && (mid(2) - 10.0).abs() < 1e-3, "{:?} {:?}", t.min, t.max);
+        // 20 wide, shifted 10 along: 5 on the front side, the corner, then
+        // the rest on the right side.
+        run(&mut d, "polyline 0,0,5 20,0,5 20,0,15 0,0,15 close").unwrap();
+        let wide = d.objects.last().unwrap().id;
+        let Outcome::Created(b) = run(&mut d, &format!("wrap {wide} {outline} 2 at {}%", 1000.0 / per)).unwrap() else { panic!() };
+        let arc = 2.5 * PI;
+        let want = 5.0 * 10.0 * 2.0 + (PI / 2.0) / 2.0 * (25.0 - 9.0) * 10.0 + (15.0 - arc) * 10.0 * 2.0;
+        assert!((vol(&d, b) - want).abs() < 0.05, "{} vs {want}", vol(&d, b));
+        crate::kernel::tessellate_recipe(solid(&d, b)).unwrap();
+        // Once around: a band, the outline's ring 2 deep (P*d - pi*d^2) x 10.
+        run(&mut d, &format!("polyline 0,0,0 {per},0,0 {per},0,10 0,0,10 close")).unwrap();
+        let band = d.objects.last().unwrap().id;
+        let Outcome::Created(c) = run(&mut d, &format!("wrap {band} {outline} 2")).unwrap() else { panic!() };
+        let want = (per * 2.0 - PI * 4.0) * 10.0;
+        assert!((vol(&d, c) - want).abs() < 0.05, "{} vs {want}", vol(&d, c));
+        crate::kernel::tessellate_recipe(solid(&d, c)).unwrap();
+        // Too wide is refused; the curve option lands on the wall.
+        run(&mut d, &format!("polyline 0,0,0 {},0,0 {},0,10 0,0,10 close", per + 1.0, per + 1.0)).unwrap();
+        let over = d.objects.last().unwrap().id;
+        assert!(run(&mut d, &format!("wrap {over} {outline}")).is_err());
+        let Outcome::Created(k) = run(&mut d, &format!("wrap {sq} {outline} curve")).unwrap() else { panic!() };
+        let ObjectKind::Curve { curve } = &d.get(k).unwrap().kind else { panic!() };
+        assert!(curve.sample(0.01).iter().all(|p| (p.y + 10.0).abs() < 1e-6 && p.x > -1e-6 && p.x < 10.0 + 1e-6), "on the front side");
+    }
+
+    #[test]
+    fn wrap_several_shapes_with_a_frame() {
+        let mut d = Document::new();
+        run(&mut d, "rect -10,-10 10,10").unwrap(); // 1: 80 around
+        run(&mut d, "polyline 0,0,0 80,0,0 80,0,20 0,0,20 close").unwrap(); // 2: the frame
+        run(&mut d, "polyline 4,0,10 6,0,10 6,0,12 4,0,12 close").unwrap(); // 3: at 4..6
+        run(&mut d, "polyline 24,0,10 26,0,10 26,0,12 24,0,12 close").unwrap(); // 4: at 24..26
+        let Outcome::Created(w) = run(&mut d, "wrap 2 3 4 / 1 1").unwrap() else { panic!() };
+        // Two 2 x 2 x 1 pieces; the frame isn't wrapped.
+        let SolidRecipe::Group { parts } = solid(&d, w) else { panic!("a group") };
+        assert_eq!(parts.len(), 2);
+        assert!((crate::kernel::build(solid(&d, w)).unwrap().volume() - 8.0).abs() < 1e-6);
+        // Placed from the frame's left edge: 5 along is the front face, 25
+        // along is 15 up the right face.
+        let Outcome::Changed { created, .. } = run(&mut d, "wrap 2 3 4 / 1 curve").unwrap() else { panic!() };
+        let mid = |d: &Document, id| {
+            let ObjectKind::Curve { curve } = &d.get(id).unwrap().kind else { panic!() };
+            let p = curve.sample(0.01);
+            p.iter().fold(DVec3::ZERO, |a, b| a + *b) / p.len() as f64
+        };
+        assert!(mid(&d, created[0]).distance(DVec3::new(5.0, -10.0, 11.0)) < 0.2, "{}", mid(&d, created[0]));
+        assert!(mid(&d, created[1]).distance(DVec3::new(10.0, 5.0, 11.0)) < 0.2, "{}", mid(&d, created[1]));
+        // Without the frame the leftmost shape's edge is 0.
+        let Outcome::Changed { created, .. } = run(&mut d, "wrap 3 4 / 1 curve").unwrap() else { panic!() };
+        assert!(mid(&d, created[0]).distance(DVec3::new(1.0, -10.0, 11.0)) < 0.2, "{}", mid(&d, created[0]));
+        // A frame wider than once around is refused.
+        run(&mut d, "polyline 0,0,0 81,0,0 81,0,20 0,0,20 close").unwrap();
+        let wide = d.objects.last().unwrap().id;
+        assert!(run(&mut d, &format!("wrap {wide} 3 / 1")).is_err());
     }
 
     #[test]

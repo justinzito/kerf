@@ -74,6 +74,10 @@ mod inner {
         /// radii (see the C++ for the data layout). Null on failure.
         pub fn kerf_wrap(frame: &[f64], r_out: f64, r_in: f64, segs: &[f64]) -> UniquePtr<TopoDS_Shape>;
 
+        /// Kerf: a flat drawing wrapped onto a tube made of flat and curved
+        /// walls (see the C++ for the data layout). Null on failure.
+        pub fn kerf_wrap_walls(walls: &[f64], segs: &[f64]) -> UniquePtr<TopoDS_Shape>;
+
         type BRepOffsetAPI_MakePipe;
         #[cxx_name = "construct_unique"]
         pub fn BRepOffsetAPI_MakePipe_new(

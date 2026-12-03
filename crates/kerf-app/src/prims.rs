@@ -404,9 +404,20 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
         }
         SolidRecipe::Boolean { target, .. } => out.extend(wire(target)),
         // The rolled outline on the tube's surface.
-        SolidRecipe::Wrap { profile, center, axis, front, side, radius, angle, .. } => {
-            let f = kerf_core::wrap::Frame { center: *center, axis: *axis, front: *front, side: *side, radius: *radius, start: 0.0, across: *side }.starting_at(profile).turned(*angle);
+        SolidRecipe::Wrap { profile, center, axis, front, side, radius, angle, left, .. } => {
+            let f = kerf_core::wrap::Frame { center: *center, axis: *axis, front: *front, side: *side, radius: *radius, start: 0.0, across: *side };
+            let f = match left {
+                Some(l) => kerf_core::wrap::Frame { start: *l, ..f },
+                None => f.starting_at(profile),
+            }
+            .turned(*angle);
             out.push(profile.sample(0.05).into_iter().map(|p| f.map(p, *radius)).collect());
+        }
+        SolidRecipe::WrapOutline { profile, outline, axis, front, across, shift, left, .. } => {
+            if let Ok(o) = kerf_core::wrap::Outline::new(outline, *axis, *front, *across, *shift) {
+                let f = o.drawing_frame(*across, *left, profile);
+                out.push(profile.sample(0.05).into_iter().map(|p| o.map(f.angle(p), (p - o.centroid).dot(*axis), 0.0)).collect());
+            }
         }
         SolidRecipe::Array { .. } | SolidRecipe::Group { .. } => {
             for copy in recipe.array_copies() {

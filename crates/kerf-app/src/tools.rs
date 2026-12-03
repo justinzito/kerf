@@ -295,9 +295,9 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Type a factor (1.5 = 150%) and click or Enter, or click a reference point",
             _ => "Move to scale, or type the reference's new length (or Tab to the factor). Click or Enter scales, Esc cancels",
         },
-        Tool::Wrap if d.targets.is_empty() => "Pick the flat shape to wrap: the tube unrolled (across goes around from its left edge at the front; up stays up)",
-        Tool::Wrap if d.cutters.is_empty() => "Pick the circle the tube sits on (it gives the center, axis and radius)",
-        Tool::Wrap => "Depth is from the outside in; Angle is where the left edge lands (0° the front). ↑↓ steps (Shift more). Click or Enter wraps, Esc cancels",
+        Tool::Wrap if d.targets.is_empty() => "Pick the flat shapes to wrap: the tube unrolled (across goes around from the left edge at the front; up stays up). A shape around all the others is a frame: its left edge is 0",
+        Tool::Wrap if d.cutters.is_empty() => "Pick more shapes in the drawing's plane (again to drop one), or the tube's outline: a circle, or any flat closed curve of lines and arcs",
+        Tool::Wrap => "Depth is from the wall in. The line shows where the left edge lands, the tick where 0 is (the front); Angle or Start % moves it. ↑↓ steps (Shift more). Click or Enter wraps, Esc cancels",
         Tool::Offset if d.targets.is_empty() => "Pick the curve to offset (or select it first)",
         Tool::Offset => "Move to the side and distance you want, or type a distance (the cursor picks the side). ↑↓ steps 0.5 (Shift 5). Click or Enter makes it, Esc cancels",
         Tool::Move => match n {
@@ -856,14 +856,72 @@ pub fn rotation_angle(center: DVec3, reference: DVec3, target: DVec3, axis: DVec
     n.dot(a.cross(b)).atan2(a.dot(b))
 }
 
+/// Wrap's preview (see `preview`) of `shapes` (a frame among them is a
+/// guide: its left edge is 0 and it isn't wrapped); `turn` is the start as
+/// a turn (radians; on an outline, that fraction of the way around).
+fn wrap_preview(shapes: &[Curve], outline: &Curve, turn: f64) -> Option<Vec<Vec<DVec3>>> {
+    use kerf_core::wrap;
+    let frame = wrap::find_frame(shapes);
+    let reference: Vec<&Curve> = match frame {
+        Some(i) => vec![&shapes[i]],
+        None => shapes.iter().collect(),
+    };
+    let wrapped: Vec<&Curve> = shapes.iter().enumerate().filter(|(i, _)| Some(*i) != frame).map(|(_, c)| c).collect();
+    // Where each shape lands, where 0 and the start are (point, the way it
+    // runs, outward), the tube's axis, its size and the drawing's frame.
+    let (rolled, zero, start, axis, size, f): (Vec<Vec<DVec3>>, _, _, _, _, _) = match *outline {
+        Curve::Circle { center, normal, radius } => {
+            let f0 = wrap::frame_for_circle(center, normal, radius)?;
+            let left = wrap::left_edge(&reference, f0.center, f0.side);
+            let f = wrap::Frame { start: left, ..f0 }.turned(turn);
+            let rolled = wrapped.iter().map(|c| c.sample(0.02).into_iter().map(|p| f.map(p, radius)).collect()).collect();
+            let zero = (center + f0.front * radius, f0.side, f0.front);
+            let start = (center + f.front * radius, f.side, f.front);
+            (rolled, zero, start, f.axis, radius, f)
+        }
+        _ => {
+            let axis = wrap::outline_axis(outline)?;
+            let f0 = wrap::frame_for_circle(DVec3::ZERO, axis, 1.0)?;
+            let o = wrap::Outline::new(outline, axis, f0.front, f0.side, turn / std::f64::consts::TAU).ok()?;
+            let left = wrap::left_edge(&reference, o.centroid, f0.side);
+            let f = o.drawing_frame(f0.side, Some(left), &shapes[0]);
+            let rolled = wrapped.iter().map(|c| c.sample(0.02).into_iter().map(|p| o.map(f.angle(p), (p - o.centroid).dot(axis), 0.0)).collect()).collect();
+            let at = |s: f64| {
+                let (p, dir) = o.point(s);
+                (p, dir, dir.cross(o.turn))
+            };
+            (rolled, at(o.zero), at(o.start), axis, o.perimeter() / std::f64::consts::TAU, f)
+        }
+    };
+    // Heights the drawing spans, relative to the outline's plane.
+    let hs: Vec<f64> = reference.iter().flat_map(|c| c.sample(0.05)).map(|p| (p - f.center).dot(axis)).collect();
+    let (lo, hi) = hs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), h| (a.min(*h), b.max(*h)));
+    let plane = |p: DVec3| p - axis * (p - f.center).dot(axis);
+    let m = size * 0.12;
+    let (sp, sdir, sout) = start;
+    let sp = plane(sp) + sout * (m * 0.15);
+    let mid = sp + axis * ((lo + hi) / 2.0);
+    let mut out = rolled;
+    out.push(vec![sp + axis * lo, sp + axis * hi]);
+    out.push(vec![mid, mid + sdir * m]);
+    out.push(vec![mid + sdir * m - sdir * (m * 0.35) + sout * (m * 0.25), mid + sdir * m, mid + sdir * m - sdir * (m * 0.35) - sout * (m * 0.25)]);
+    let (zp, _, zout) = zero;
+    let zp = plane(zp) + axis * lo;
+    out.push(vec![zp, zp + zout * (m * 0.6)]);
+    Some(out)
+}
+
 pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> {
     if tool == Tool::Offset {
         return d.offset_live.iter().map(|c| c.sample(0.01)).collect();
     }
-    // Wrap: the shape's outline rolled onto the tube.
-    if let (Tool::Wrap, [shape, Curve::Circle { center, normal, radius }]) = (tool, d.profiles.as_slice()) {
-        let Some(f) = kerf_core::wrap::frame_for_circle(*center, *normal, *radius).map(|f| f.starting_at(shape).turned(d.wrap_turn)) else { return vec![] };
-        return vec![shape.sample(0.02).into_iter().map(|p| f.map(p, *radius)).collect()];
+    // Wrap: the shape's outline rolled onto the tube, a line up the wall
+    // where its left edge lands with an arrow the way it runs, and a tick
+    // at 0.
+    if tool == Tool::Wrap && !d.cutters.is_empty() {
+        if let Some((outline, shapes)) = d.profiles.split_last() {
+            return wrap_preview(shapes, outline, d.wrap_turn).unwrap_or_default();
+        }
     }
     if tool == Tool::Revolve {
         let mut out = Vec::new();

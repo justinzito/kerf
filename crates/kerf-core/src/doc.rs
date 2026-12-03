@@ -137,6 +137,30 @@ pub enum SolidRecipe {
         /// edge lands (0: the front).
         #[serde(default)]
         angle: f64,
+        /// A left edge shared with shapes wrapped together (across from
+        /// `center`); none: the profile's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<f64>,
+    },
+    /// A flat closed drawing wrapped onto the tube a closed outline (lines
+    /// and arcs) stands for: the outline run along `axis`. Across the
+    /// drawing is distance along the outline from 0 (where a line from its
+    /// middle toward `front` last crosses it) plus `shift` of the way
+    /// around, going counter-clockwise about `front × across`; `depth` in
+    /// from the wall, square to it.
+    WrapOutline {
+        profile: Curve,
+        outline: Curve,
+        axis: DVec3,
+        front: DVec3,
+        across: DVec3,
+        depth: f64,
+        /// Fraction of the way around past 0 where the drawing's left edge lands.
+        shift: f64,
+        /// A left edge shared with shapes wrapped together (across from the
+        /// outline's middle); none: the profile's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<f64>,
     },
     /// Solids joined into one object (Join), each still its own piece.
     /// Explode splits it again.
@@ -254,8 +278,9 @@ impl SolidRecipe {
                 SolidRecipe::Pipe { path: path.translated(d), radius: *radius, end_radius: *end_radius, cap: *cap }
             }
             SolidRecipe::Group { parts } => SolidRecipe::Group { parts: parts.iter().map(|p| p.translated(d)).collect() },
-            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle } => SolidRecipe::Wrap {
+            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle, left } => SolidRecipe::Wrap {
                 angle: *angle,
+                left: *left,
                 profile: profile.translated(d),
                 center: *center + d,
                 axis: *axis,
@@ -263,6 +288,16 @@ impl SolidRecipe {
                 side: *side,
                 radius: *radius,
                 depth: *depth,
+            },
+            SolidRecipe::WrapOutline { profile, outline, axis, front, across, depth, shift, left } => SolidRecipe::WrapOutline {
+                left: *left,
+                profile: profile.translated(d),
+                outline: outline.translated(d),
+                axis: *axis,
+                front: *front,
+                across: *across,
+                depth: *depth,
+                shift: *shift,
             },
             SolidRecipe::Array { base, center, axis, count, angle } => {
                 SolidRecipe::Array { base: Box::new(base.translated(d)), center: *center + d, axis: *axis, count: *count, angle: *angle }

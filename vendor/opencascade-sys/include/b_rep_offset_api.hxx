@@ -29,14 +29,16 @@
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <gp_Pln.hxx>
+#include <Geom_Plane.hxx>
+#include <Geom2dConvert.hxx>
+#include <Geom2d_BSplineCurve.hxx>
 #include <vector>
 #include <rust/cxx.h>
 
 // Kerf: lofts a closed loop of 2D curves (angle, height) on the two cylinders.
-inline TopoDS_Shape kerf_wrap_loop(const gp_Ax3 &ax, double r_out, double r_in,
-                                   const std::vector<Handle(Geom2d_Curve)> &curves) {
-  auto wire_at = [&](double r) -> TopoDS_Wire {
-    Handle(Geom_CylindricalSurface) surf = new Geom_CylindricalSurface(ax, r);
+inline TopoDS_Shape kerf_loft_on(const Handle(Geom_Surface) &outer, const Handle(Geom_Surface) &inner,
+                                 const std::vector<Handle(Geom2d_Curve)> &curves) {
+  auto wire_at = [&](const Handle(Geom_Surface) &surf) -> TopoDS_Wire {
     BRepBuilderAPI_MakeWire mw;
     for (const auto &c : curves) {
       BRepBuilderAPI_MakeEdge me(c, surf);
@@ -49,12 +51,121 @@ inline TopoDS_Shape kerf_wrap_loop(const gp_Ax3 &ax, double r_out, double r_in,
     return w;
   };
   BRepOffsetAPI_ThruSections loft(Standard_True, Standard_True);
-  loft.AddWire(wire_at(r_out));
-  loft.AddWire(wire_at(r_in));
+  loft.AddWire(wire_at(outer));
+  loft.AddWire(wire_at(inner));
   loft.CheckCompatibility(Standard_False);
   loft.Build();
   if (!loft.IsDone()) throw Standard_Failure("loft");
   return loft.Shape();
+}
+
+inline TopoDS_Shape kerf_wrap_loop(const gp_Ax3 &ax, double r_out, double r_in,
+                                   const std::vector<Handle(Geom2d_Curve)> &curves) {
+  return kerf_loft_on(new Geom_CylindricalSurface(ax, r_out), new Geom_CylindricalSurface(ax, r_in), curves);
+}
+
+// Kerf: the flat drawing (`segs` as in kerf_wrap, in (along, up)) as a
+// face in the XY plane, and its extent.
+inline TopoDS_Face kerf_flat_face(rust::Slice<const double> segs, double &lo, double &hi, double &bot, double &top) {
+  lo = 1e300, hi = -1e300, bot = 1e300, top = -1e300;
+  BRepBuilderAPI_MakeWire mw;
+  size_t i = 0;
+  while (i < segs.size()) {
+    int deg = (int)segs[i++];
+    if (deg < 1 || i + 2 * (deg + 1) > segs.size()) throw Standard_Failure("bad wrap data");
+    TColgp_Array1OfPnt poles(1, deg + 1);
+    for (int k = 0; k <= deg; k++) {
+      poles.SetValue(k + 1, gp_Pnt(segs[i], segs[i + 1], 0.0));
+      lo = std::min(lo, segs[i]);
+      hi = std::max(hi, segs[i]);
+      bot = std::min(bot, segs[i + 1]);
+      top = std::max(top, segs[i + 1]);
+      i += 2;
+    }
+    mw.Add(BRepBuilderAPI_MakeEdge(Handle(Geom_Curve)(new Geom_BezierCurve(poles))).Edge());
+    if (!mw.IsDone()) throw Standard_Failure("wire");
+  }
+  return BRepBuilderAPI_MakeFace(mw.Wire(), Standard_True).Face();
+}
+
+// Kerf: a flat drawing wrapped onto a tube whose outline is lines and arcs.
+// `walls`: 16 numbers per wall the drawing touches (see Outline::walls in
+// kerf-core): kind (0 flat, 1 curved), its range a..b along the drawing,
+// then for a flat wall origin, along, up, inward, depth; for a curved wall
+// the cylinder's center, x direction, axis, outer and inner radius, the
+// angle at a, and up's sign. `segs`: the drawing in (along, up). The
+// drawing is cut into strips at the walls' ends; each strip goes exactly
+// onto its wall (a plane or a cylinder) and is lofted in to the inner wall;
+// the strips are fused. Null if OCC can't.
+inline std::unique_ptr<TopoDS_Shape> kerf_wrap_walls(rust::Slice<const double> walls, rust::Slice<const double> segs) {
+  try {
+    if (walls.size() % 16 != 0 || walls.empty()) return nullptr;
+    double lo, hi, bot, top;
+    TopoDS_Face face = kerf_flat_face(segs, lo, hi, bot, top);
+    gp_Pln plane(gp::XOY());
+    double pad = 1.0 + (top - bot);
+    std::vector<TopoDS_Shape> parts;
+    for (size_t w = 0; w < walls.size(); w += 16) {
+      const double *v = &walls[w];
+      int kind = (int)v[0];
+      double a = v[1], b = v[2];
+      gp_Pnt o(v[3], v[4], v[5]);
+      gp_Dir x(v[6], v[7], v[8]), up(v[9], v[10], v[11]);
+      Handle(Geom_Surface) outer, inner;
+      // (along, up) -> the wall's own surface parameters.
+      double su = 1.0, du = 0.0, sv = 1.0;
+      if (kind == 0) {
+        gp_Dir n = x.Crossed(up);
+        gp_Vec in(v[12], v[13], v[14]);
+        outer = new Geom_Plane(gp_Ax3(o, n, x));
+        inner = new Geom_Plane(gp_Ax3(o.Translated(in * v[15]), n, x));
+        du = -a;
+      } else {
+        gp_Ax3 ax(o, up, x);
+        outer = new Geom_CylindricalSurface(ax, v[12]);
+        inner = new Geom_CylindricalSurface(ax, v[13]);
+        su = 1.0 / v[12];
+        du = -a / v[12] + v[14];
+        sv = v[15];
+      }
+      TopoDS_Face rect = BRepBuilderAPI_MakeFace(plane, a, b, bot - pad, top + pad).Face();
+      BRepAlgoAPI_Common common(face, rect);
+      if (!common.IsDone()) return nullptr;
+      for (TopExp_Explorer fx(common.Shape(), TopAbs_FACE); fx.More(); fx.Next()) {
+        TopoDS_Face f = TopoDS::Face(fx.Current());
+        std::vector<Handle(Geom2d_Curve)> part;
+        for (BRepTools_WireExplorer wx(BRepTools::OuterWire(f), f); wx.More(); wx.Next()) {
+          double f0, f1;
+          Handle(Geom_Curve) c3 = BRep_Tool::Curve(wx.Current(), f0, f1);
+          if (c3.IsNull()) continue;
+          Handle(Geom2d_Curve) c2 = new Geom2d_TrimmedCurve(GeomAPI::To2d(c3, plane), f0, f1);
+          Handle(Geom2d_BSplineCurve) bs = Geom2dConvert::CurveToBSplineCurve(c2);
+          for (int k = 1; k <= bs->NbPoles(); k++) {
+            gp_Pnt2d q = bs->Pole(k);
+            bs->SetPole(k, gp_Pnt2d(q.X() * su + du, q.Y() * sv));
+          }
+          if (wx.Current().Orientation() == TopAbs_REVERSED) bs->Reverse();
+          part.push_back(bs);
+        }
+        parts.push_back(kerf_loft_on(outer, inner, part));
+      }
+    }
+    if (parts.empty()) return nullptr;
+    if (parts.size() == 1) return std::unique_ptr<TopoDS_Shape>(new TopoDS_Shape(parts[0]));
+    TopTools_ListOfShape args, tools;
+    args.Append(parts[0]);
+    for (size_t k = 1; k < parts.size(); k++) tools.Append(parts[k]);
+    BRepAlgoAPI_Fuse fuse;
+    fuse.SetArguments(args);
+    fuse.SetTools(tools);
+    fuse.Build();
+    if (!fuse.IsDone()) return nullptr;
+    ShapeUpgrade_UnifySameDomain unify(fuse.Shape(), Standard_True, Standard_True, Standard_False);
+    unify.Build();
+    return std::unique_ptr<TopoDS_Shape>(new TopoDS_Shape(unify.Shape()));
+  } catch (...) {
+    return nullptr;
+  }
 }
 
 // Kerf: a flat drawing rolled onto a cylinder, as the solid between radii
