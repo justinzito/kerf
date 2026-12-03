@@ -133,6 +133,10 @@ pub enum SolidRecipe {
         side: DVec3,
         radius: f64,
         depth: f64,
+        /// Radians around the axis from `front` where the drawing's left
+        /// edge lands (0: the front).
+        #[serde(default)]
+        angle: f64,
     },
     /// Solids joined into one object (Join), each still its own piece.
     /// Explode splits it again.
@@ -250,7 +254,8 @@ impl SolidRecipe {
                 SolidRecipe::Pipe { path: path.translated(d), radius: *radius, end_radius: *end_radius, cap: *cap }
             }
             SolidRecipe::Group { parts } => SolidRecipe::Group { parts: parts.iter().map(|p| p.translated(d)).collect() },
-            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth } => SolidRecipe::Wrap {
+            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle } => SolidRecipe::Wrap {
+                angle: *angle,
                 profile: profile.translated(d),
                 center: *center + d,
                 axis: *axis,

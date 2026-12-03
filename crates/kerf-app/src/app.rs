@@ -168,6 +168,10 @@ pub struct KerfApp {
     array_field_angle: bool,
     /// Wrap: make the rolled curve instead of a solid (kept between uses).
     wrap_curve: bool,
+    /// Wrap's input box: typing goes to Angle (else Depth), and the angle
+    /// set (radians; 0: the left edge at the front).
+    wrap_field_angle: bool,
+    wrap_angle_set: f64,
     /// Polygon's input box: typing goes to Sides (else Size).
     poly_field_sides: bool,
     /// Polygon: the size the cursor gives right now (for the input box).
@@ -373,6 +377,8 @@ impl KerfApp {
             array_field_angle: false,
             poly_field_sides: false,
             wrap_curve: false,
+            wrap_field_angle: false,
+            wrap_angle_set: 0.0,
             poly_live: 0.0,
             bool_group: false,
             prim_field2: false,
@@ -993,6 +999,9 @@ impl KerfApp {
             self.draft.cutters = vec![id];
             self.draft.profiles.push(curve);
             self.selection.insert(id);
+            self.wrap_field_angle = false;
+            self.wrap_angle_set = 0.0;
+            self.draft.wrap_turn = 0.0;
             if self.draft.dist_set.is_none() {
                 self.draft.offset_dist = radius / 4.0;
             }
@@ -1000,23 +1009,55 @@ impl KerfApp {
     }
 
     fn wrap_depth(&self) -> f64 {
-        self.typed.trim().num().ok().filter(|v| *v > 0.0).or(self.draft.dist_set).unwrap_or(self.draft.offset_dist)
+        let typed = if self.wrap_field_angle { None } else { self.typed.trim().num().ok().filter(|v| *v > 0.0) };
+        typed.or(self.draft.dist_set).unwrap_or(self.draft.offset_dist)
     }
 
-    fn step_wrap(&mut self, by: f64) {
-        let cur = self.wrap_depth();
+    /// Where the drawing's left edge lands (radians from the front): typed,
+    /// else set, else 0.
+    fn wrap_angle(&self) -> f64 {
+        let typed = if self.wrap_field_angle && !self.typed.trim().is_empty() { kerf_core::xform::parse_angle(&self.typed).ok() } else { None };
+        typed.unwrap_or(self.wrap_angle_set)
+    }
+
+    /// Keep what's typed in the active field before switching or stepping.
+    fn commit_wrap_typed(&mut self) {
+        if !self.typed.trim().is_empty() {
+            if self.wrap_field_angle {
+                self.wrap_angle_set = self.wrap_angle();
+            } else {
+                self.draft.dist_set = Some(self.wrap_depth());
+            }
+        }
         self.typed.clear();
-        let step = by.abs();
-        let next = if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
-        self.draft.dist_set = Some(next.max(step));
+    }
+
+    fn set_wrap_field(&mut self, angle: bool) {
+        self.commit_wrap_typed();
+        self.typed_open = false;
+        self.wrap_field_angle = angle;
+    }
+
+    /// Arrows: depth by 0.5 (Shift 5), angle by 15° (Shift 90°).
+    fn step_wrap(&mut self, by: f64) {
+        self.commit_wrap_typed();
+        let next = |cur: f64, step: f64| if by > 0.0 { ((cur / step + 1e-9).floor() + 1.0) * step } else { ((cur / step - 1e-9).ceil() - 1.0) * step };
+        if self.wrap_field_angle {
+            let step = if by.abs() >= 5.0 { 90.0 } else { 15.0 };
+            self.wrap_angle_set = next(self.wrap_angle_set.to_degrees(), step).clamp(-360.0, 360.0).to_radians();
+        } else {
+            let step = by.abs();
+            self.draft.dist_set = Some(next(self.wrap_depth(), step).max(step));
+        }
     }
 
     fn wrap_done(&mut self) {
         let (Some(&shape), Some(&circle)) = (self.draft.targets.first(), self.draft.cutters.first()) else { return };
         let depth = self.wrap_depth();
+        let angle = self.wrap_angle();
         self.typed.clear();
         let as_curve = self.wrap_curve;
-        self.handle_step(Step::Done(Command::Wrap { shape, circle, depth: Some(depth), as_curve }));
+        self.handle_step(Step::Done(Command::Wrap { shape, circle, depth: Some(depth), as_curve, angle }));
     }
 
     fn start_offset(&mut self, id: ObjectId) {
@@ -1294,12 +1335,19 @@ impl KerfApp {
             }
             Tool::Wrap if !self.draft.cutters.is_empty() => {
                 let typing = !self.typed.is_empty() || self.typed_open;
-                let value = if typing { format!("{}▏", self.typed) } else { trim_num((self.wrap_depth() * 1000.0).round() / 1000.0) };
+                let depth = if typing && !self.wrap_field_angle { format!("{}▏", self.typed) } else { trim_num((self.wrap_depth() * 1000.0).round() / 1000.0) };
+                let angle = if typing && self.wrap_field_angle { format!("{}▏°", self.typed) } else { format!("{}°", trim_num((self.wrap_angle_set.to_degrees() * 1000.0).round() / 1000.0)) };
+                let mut fields = vec![];
+                // The rolled curve has no depth.
+                if !self.wrap_curve {
+                    fields.push(Field { label: "Depth", value: depth, active: !self.wrap_field_angle, bad: false });
+                }
+                fields.push(Field { label: "Angle", value: angle, active: self.wrap_field_angle || self.wrap_curve, bad: false });
                 Some(Spec {
                     title: "Wrap",
-                    fields: vec![Field { label: "Depth", value, active: !self.wrap_curve, bad: false }],
+                    fields,
                     chips: vec![input_box::Chip { label: "solid", on: !self.wrap_curve }, input_box::Chip { label: "curve", on: self.wrap_curve }],
-                    hint: "↑↓ steps".into(),
+                    hint: "Angle: where the left edge lands, 0° at the front · Tab switches".into(),
                 })
             }
             Tool::Offset if !self.draft.targets.is_empty() => {
@@ -1373,11 +1421,15 @@ impl KerfApp {
                 Tool::Primitive(p) if !p.is_pipe() => self.set_prim_field(k == 1),
                 Tool::Rectangle => self.set_prim_field(k == 1),
                 Tool::Fillet | Tool::Chamfer => self.set_corner_field(k == 1),
+                Tool::Wrap => self.set_wrap_field(k == 1 || self.wrap_curve),
                 _ => {}
             }
         }
         if let (Some(k), Tool::Wrap) = (ev.chip, self.tool) {
+            self.commit_wrap_typed();
             self.wrap_curve = k == 1;
+            // The curve has no depth: its one field is the angle.
+            self.wrap_field_angle = self.wrap_curve || self.wrap_field_angle;
         }
         if let (Some(k), Tool::Boolean(_)) = (ev.chip, self.tool) {
             self.bool_group = k == 1;
@@ -2076,7 +2128,7 @@ impl KerfApp {
             self.typed_open = false;
         }
         // Rotate/Revolve angles can be words: pi/2, 1.5rad, 90deg.
-        let angle_input = (matches!(self.tool, Tool::Rotate | Tool::Revolve) || (self.tool == Tool::Array && self.array_field_angle)) && takes_typing;
+        let angle_input = (matches!(self.tool, Tool::Rotate | Tool::Revolve) || (self.tool == Tool::Array && self.array_field_angle) || (self.tool == Tool::Wrap && self.wrap_field_angle)) && takes_typing;
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
         let mut actions: Vec<Box<dyn FnOnce(&mut Self)>> = Vec::new();
@@ -2413,8 +2465,11 @@ impl KerfApp {
             // Wrap's input box (the depth): typing sets it, arrows step 0.5
             // (Shift 5), Backspace edits, Enter wraps, Esc cancels.
             if self.tool == Tool::Wrap && !self.draft.cutters.is_empty() {
-                i.consume_key(Modifiers::SHIFT, Key::Tab);
-                i.consume_key(Modifiers::NONE, Key::Tab);
+                if i.consume_key(Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                    actions.push(Box::new(|s| s.set_wrap_field(!s.wrap_field_angle || s.wrap_curve)));
+                }
+                // The preview follows the angle as it's typed.
+                actions.push(Box::new(|s| s.draft.wrap_turn = s.wrap_angle()));
                 for (mods, key, by) in [
                     (Modifiers::SHIFT, Key::ArrowUp, 5.0),
                     (Modifiers::SHIFT, Key::ArrowDown, -5.0),
@@ -2428,7 +2483,11 @@ impl KerfApp {
                 if i.consume_key(Modifiers::NONE, Key::Backspace) {
                     actions.push(Box::new(|s| {
                         if s.typed.pop().is_none() {
-                            s.draft.dist_set = None;
+                            if s.wrap_field_angle {
+                                s.wrap_angle_set = 0.0;
+                            } else {
+                                s.draft.dist_set = None;
+                            }
                         }
                     }));
                 }
@@ -5854,7 +5913,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("recess", "Torx or hex drive socket", "recess torx T6 x,y,z depth | recess hex 2.5 x,y,z depth", None),
             e("fillet", "round a corner or solid edges", "fillet <id> r x,y | x,y,z …", Some(Tool::Fillet)),
             e("chamfer", "cut a corner or solid edges back", "chamfer <id> d x,y | x,y,z …", Some(Tool::Chamfer)),
-            e("wrap", "roll a flat shape onto a tube (solid or curve)", "wrap <shape> <circle> [depth] [curve]", Some(Tool::Wrap)),
+            e("wrap", "roll a flat shape onto a tube (solid or curve)", "wrap <shape> <circle> [depth] [at <deg>] [curve]", Some(Tool::Wrap)),
             e("offset", "copy a curve at a distance", "offset <curve> d x,y[,z]", Some(Tool::Offset)),
             e("move", "move objects", "move <ids> dx,dy[,dz]", Some(Tool::Move)),
             e("copy", "copy objects with an offset", "copy <ids> dx,dy[,dz]", None),

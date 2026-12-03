@@ -132,7 +132,9 @@ impl SolidRecipe {
                 radius: *radius * x.scale(),
             },
             SolidRecipe::Group { parts } => SolidRecipe::Group { parts: parts.iter().map(|p| p.transformed(x)).collect() },
-            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth } => SolidRecipe::Wrap {
+            SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle } => SolidRecipe::Wrap {
+                // Measured from `front` toward `side`, which move with it.
+                angle: *angle,
                 profile: profile.transformed(x),
                 center: x.point(*center),
                 axis: x.dir(*axis),

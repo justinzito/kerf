@@ -33,7 +33,8 @@ fn tokens(s: &str) -> Result<Vec<Tok>, String> {
     let mut i = 0;
     while i < cs.len() {
         let c = cs[i];
-        if c.is_whitespace() {
+        // A degree sign is just decoration: `90°` is 90.
+        if c.is_whitespace() || c == '°' {
             i += 1;
         } else if c.is_ascii_digit() || c == '.' {
             let start = i;

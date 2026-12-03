@@ -1,9 +1,10 @@
 //! Wrap: a flat drawing rolled onto a cylinder. The drawing is the tube
 //! unrolled: across (along `side`) is the distance around the tube, measured
-//! on its surface, with 0 at `front`; up (along `axis`) is height. A closed
-//! shape becomes a cutter that follows the tube, `depth` deep from just
-//! outside its surface, its sides square to the wall (each point moves in
-//! along its own radius).
+//! on its surface, starting from the drawing's left edge at `front` (0°)
+//! wherever it was drawn; up (along `axis`) is height. A closed
+//! shape becomes a solid that follows the tube, from its surface (the
+//! circle's radius) `depth` in, its sides square to the wall (each point
+//! moves in along its own radius).
 
 use crate::curves::{Seg, from_segments, segments};
 use crate::geom::Curve;
@@ -25,19 +26,57 @@ pub struct Frame {
     pub side: DVec3,
     /// The tube's outer radius: distances across the drawing are measured on it.
     pub radius: f64,
+    /// The across position (from `center`) that lands at `front`: the
+    /// drawing's left edge (see `starting_at`).
+    pub start: f64,
+    /// Unit: across on the page (where `side` started out; turning the
+    /// frame moves `front` and `side` but not this).
+    pub across: DVec3,
 }
 
 impl Frame {
     /// The flat point `p` rolled onto the cylinder of radius `r`.
     pub fn map(&self, p: DVec3, r: f64) -> DVec3 {
         let d = p - self.center;
-        let theta = d.dot(self.side) / self.radius;
+        let theta = (d.dot(self.across) - self.start) / self.radius;
         self.center + self.axis * d.dot(self.axis) + (self.front * theta.cos() + self.side * theta.sin()) * r
     }
 
     /// The turn (radians) a flat point lands at.
     pub fn angle(&self, p: DVec3) -> f64 {
-        (p - self.center).dot(self.side) / self.radius
+        ((p - self.center).dot(self.across) - self.start) / self.radius
+    }
+
+    /// This frame turned `angle` radians around the axis (positive goes the
+    /// way across goes): the drawing's start lands there instead of at the front.
+    pub fn turned(mut self, angle: f64) -> Self {
+        if angle != 0.0 {
+            let (s, c) = angle.sin_cos();
+            (self.front, self.side) = (self.front * c + self.side * s, self.side * c - self.front * s);
+        }
+        self
+    }
+
+    /// The same placement measured from the far side of the tube from the
+    /// drawing's middle: the drawing then sits between 0 and 2π, clear of
+    /// a cylinder's seam at 0 (a face on the seam won't mesh).
+    pub fn away_from_seam(self, drawing: &Curve) -> Self {
+        let (lo, hi) = drawing.sample(0.01).iter().map(|p| self.angle(*p)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), t| (a.min(t), b.max(t)));
+        if !lo.is_finite() {
+            return self;
+        }
+        let shift = (lo + hi) / 2.0 - std::f64::consts::PI;
+        let mut f = self.turned(shift);
+        f.start += shift * f.radius;
+        f
+    }
+
+    /// This frame with the drawing's left edge at 0° (the front), so where
+    /// it was drawn on the page doesn't matter.
+    pub fn starting_at(mut self, drawing: &Curve) -> Self {
+        let lo = drawing.sample(0.01).iter().map(|p| (*p - self.center).dot(self.across)).fold(f64::INFINITY, f64::min);
+        self.start = if lo.is_finite() { lo } else { 0.0 };
+        self
     }
 }
 
@@ -49,7 +88,7 @@ pub fn frame_for_circle(center: DVec3, normal: DVec3, radius: f64) -> Option<Fra
         .into_iter()
         .find_map(|v| (v - axis * v.dot(axis)).try_normalize().filter(|f| f.dot(v) > 0.5))?;
     let side = axis.cross(front);
-    (radius > 0.0).then_some(Frame { center, axis, front, side, radius })
+    (radius > 0.0).then_some(Frame { center, axis, front, side, radius, start: 0.0, across: side })
 }
 
 /// The flat curve rolled onto radius `r`, as cubic pieces that follow the
@@ -147,7 +186,7 @@ fn point_seg(p: DVec3, a: DVec3, b: DVec3) -> f64 {
 pub fn surface_pieces(curve: &Curve, f: &Frame) -> Vec<f64> {
     let uv = |p: DVec3| {
         let d = p - f.center;
-        [d.dot(f.side) / f.radius, d.dot(f.axis)]
+        [(d.dot(f.across) - f.start) / f.radius, d.dot(f.axis)]
     };
     let mut out = Vec::new();
     let cubic = |c: [DVec3; 4], out: &mut Vec<f64>| {
@@ -172,6 +211,22 @@ pub fn surface_pieces(curve: &Curve, f: &Frame) -> Vec<f64> {
         }
     }
     out
+}
+
+/// Negate every angle in `surface_pieces` output (for a cylinder turning
+/// the other way), keeping the heights.
+pub fn flip_angles(segs: &mut [f64]) {
+    let mut i = 0;
+    while i < segs.len() {
+        let n = segs[i] as usize + 1;
+        for k in 0..n {
+            let at = i + 1 + 2 * k;
+            if at < segs.len() {
+                segs[at] = 2.0 * std::f64::consts::PI - segs[at];
+            }
+        }
+        i += 1 + 2 * n;
+    }
 }
 
 /// An arc (or a whole circle) as cubics, a quarter turn or less each.
@@ -231,6 +286,18 @@ mod tests {
         let w = wrap_curve(&line, &f, 10.0).unwrap();
         for p in w.sample(0.001) {
             assert!((p.truncate().length() - 10.0).abs() < 0.01 && (p.z - 3.0).abs() < 1e-9, "{p}");
+        }
+    }
+
+    #[test]
+    fn the_left_edge_starts_at_the_front_wherever_it_was_drawn() {
+        let f = frame_for_circle(DVec3::ZERO, DVec3::Z, 10.0).unwrap();
+        for x0 in [-30.0, 0.0, 47.5, 133.0] {
+            let line = Curve::Line { a: DVec3::new(x0, 0.0, 3.0), b: DVec3::new(x0 + 5.0, 0.0, 3.0) };
+            let g = f.starting_at(&line);
+            // The left end lands at the front (-y), the right 0.5 rad around.
+            assert!(g.map(DVec3::new(x0, 0.0, 3.0), 10.0).distance(DVec3::new(0.0, -10.0, 3.0)) < 1e-9);
+            assert!((g.angle(DVec3::new(x0 + 5.0, 0.0, 3.0)) - 0.5).abs() < 1e-12);
         }
     }
 }

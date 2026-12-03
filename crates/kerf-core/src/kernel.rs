@@ -599,17 +599,23 @@ fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
             };
             result.filter(|r| sane_finish(&shape, r, &picked, size)).ok_or_else(|| anyhow!("{what} doesn't fit those edges (try smaller)"))
         }
-        SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth } => {
-            let f = crate::wrap::Frame { center: *center, axis: *axis, front: *front, side: *side, radius: *radius };
+        SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle } => {
+            let f = crate::wrap::Frame { center: *center, axis: *axis, front: *front, side: *side, radius: *radius, start: 0.0, across: *side }.starting_at(profile).turned(*angle);
             anyhow::ensure!(profile.is_closed(), "wrap needs a closed shape to make a solid (or choose curve)");
             anyhow::ensure!(*depth > 0.0, "the wrap depth must be positive");
             crate::wrap::check(profile, &f).map_err(|e| anyhow!(e))?;
-            // From a hair outside the surface to `depth` in from it, built
+            // From the circle's radius to `depth` in from it, built
             // from exact curves on the two cylinders.
-            let outer = radius + (0.02 * radius).max(0.05);
+            let outer = *radius;
             let inner = (radius - depth).max(0.02 * radius);
-            let frame = [center.x, center.y, center.z, axis.x, axis.y, axis.z, front.x, front.y, front.z];
-            let segs = crate::wrap::surface_pieces(profile, &f);
+            let f = f.away_from_seam(profile);
+            let frame = [center.x, center.y, center.z, axis.x, axis.y, axis.z, f.front.x, f.front.y, f.front.z];
+            let mut segs = crate::wrap::surface_pieces(profile, &f);
+            // The kernel's cylinder turns from front toward axis × front; a
+            // mirrored wrap turns the other way, so its angles flip.
+            if f.side.dot(axis.cross(f.front)) < 0.0 {
+                crate::wrap::flip_angles(&mut segs);
+            }
             Shape::try_wrap(&frame, outer, inner, &segs).ok_or_else(|| anyhow!("couldn't build the wrapped solid"))
         }
         SolidRecipe::Group { parts } => {

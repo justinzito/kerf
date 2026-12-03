@@ -199,6 +199,8 @@ pub struct Draft {
     pub dist_set: Option<f64>,
     /// Offset: the live distance, the point that picks the side, and the result.
     pub offset_dist: f64,
+    /// Wrap: the live start angle (radians from the front).
+    pub wrap_turn: f64,
     pub offset_toward: DVec3,
     pub offset_live: Option<Curve>,
 }
@@ -293,9 +295,9 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
             1 => "Type a factor (1.5 = 150%) and click or Enter, or click a reference point",
             _ => "Move to scale, or type the reference's new length (or Tab to the factor). Click or Enter scales, Esc cancels",
         },
-        Tool::Wrap if d.targets.is_empty() => "Pick the flat shape to wrap: the tube unrolled (across goes around, 0 at the front; up stays up)",
+        Tool::Wrap if d.targets.is_empty() => "Pick the flat shape to wrap: the tube unrolled (across goes around from its left edge at the front; up stays up)",
         Tool::Wrap if d.cutters.is_empty() => "Pick the circle the tube sits on (it gives the center, axis and radius)",
-        Tool::Wrap => "Depth is from the outside in; solid or curve. ↑↓ steps 0.5 (Shift 5). Click or Enter wraps, Esc cancels",
+        Tool::Wrap => "Depth is from the outside in; Angle is where the left edge lands (0° the front). ↑↓ steps (Shift more). Click or Enter wraps, Esc cancels",
         Tool::Offset if d.targets.is_empty() => "Pick the curve to offset (or select it first)",
         Tool::Offset => "Move to the side and distance you want, or type a distance (the cursor picks the side). ↑↓ steps 0.5 (Shift 5). Click or Enter makes it, Esc cancels",
         Tool::Move => match n {
@@ -860,7 +862,7 @@ pub fn preview(tool: Tool, d: &Draft, cursor: Option<DVec3>) -> Vec<Vec<DVec3>> 
     }
     // Wrap: the shape's outline rolled onto the tube.
     if let (Tool::Wrap, [shape, Curve::Circle { center, normal, radius }]) = (tool, d.profiles.as_slice()) {
-        let Some(f) = kerf_core::wrap::frame_for_circle(*center, *normal, *radius) else { return vec![] };
+        let Some(f) = kerf_core::wrap::frame_for_circle(*center, *normal, *radius).map(|f| f.starting_at(shape).turned(d.wrap_turn)) else { return vec![] };
         return vec![shape.sample(0.02).into_iter().map(|p| f.map(p, *radius)).collect()];
     }
     if tool == Tool::Revolve {

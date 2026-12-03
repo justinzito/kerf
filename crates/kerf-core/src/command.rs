@@ -113,7 +113,7 @@ pub enum Command {
     /// A flat shape rolled onto the tube a circle stands for: a cutter
     /// `depth` deep (default a quarter of the radius), or with `as_curve`
     /// the rolled curve itself. The shape is kept.
-    Wrap { shape: ObjectId, circle: ObjectId, depth: Option<f64>, as_curve: bool },
+    Wrap { shape: ObjectId, circle: ObjectId, depth: Option<f64>, as_curve: bool, angle: f64 },
     /// A copy of a curve `distance` away, on the side `toward` is on (the curve is kept).
     Offset { id: ObjectId, distance: f64, toward: DVec3 },
 }
@@ -281,10 +281,16 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             Command::Pipe { id, radius: radii[0], end_radius: radii.get(1).copied(), cap }
         }
         "wrap" => {
-            // wrap <shape> <circle> [depth] [curve]
-            let as_curve = args.last().is_some_and(|a| a.eq_ignore_ascii_case("curve"));
-            let args: Vec<&str> = args.iter().copied().filter(|a| !a.eq_ignore_ascii_case("curve")).collect();
-            ensure!(args.len() == 2 || args.len() == 3, "wrap needs a flat shape and a circle: wrap <shape> <circle> [depth] [curve]");
+            // wrap <shape> <circle> [depth] [at <degrees>] [curve]
+            let as_curve = args.iter().any(|a| a.eq_ignore_ascii_case("curve"));
+            let mut args: Vec<&str> = args.iter().copied().filter(|a| !a.eq_ignore_ascii_case("curve")).collect();
+            let mut angle = 0.0;
+            if let Some(k) = args.iter().position(|a| a.eq_ignore_ascii_case("at")) {
+                let v = args.get(k + 1).context("`at` needs an angle in degrees: wrap 3 4 at 90")?;
+                angle = crate::xform::parse_angle(v)?;
+                args.drain(k..k + 2);
+            }
+            ensure!(args.len() == 2 || args.len() == 3, "wrap needs a flat shape and a circle: wrap <shape> <circle> [depth] [at <degrees>] [curve]");
             let shape = parse_id(args[0], doc)?;
             let circle = parse_id(args[1], doc)?;
             let depth = match args.get(2) {
@@ -292,7 +298,7 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
                 None => None,
             };
             ensure!(depth.is_none_or(|d| d > 0.0), "depth must be positive");
-            Command::Wrap { shape, circle, depth, as_curve }
+            Command::Wrap { shape, circle, depth, as_curve, angle }
         }
         "offset" => {
             ensure!(args.len() == 3, "offset needs a curve, a distance and a point on the side to go: offset <curve> 2 x,y[,z]");
@@ -512,7 +518,7 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
 pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
     match cmd {
         Command::AddCurve(curve) => Ok(Outcome::Created(add_curve(doc, curve))),
-        Command::Wrap { shape, circle, depth, as_curve } => {
+        Command::Wrap { shape, circle, depth, as_curve, angle } => {
             let profile = curve_of(doc, shape)?.clone();
             let Curve::Circle { center, normal, radius } = *curve_of(doc, circle)? else {
                 bail!("object {circle} isn't a circle; wrap rolls onto the tube a circle stands for")
@@ -520,6 +526,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             let f = crate::wrap::frame_for_circle(center, normal, radius).ok_or_else(|| anyhow!("that circle has no size"))?;
             crate::wrap::check(&profile, &f).map_err(|e| anyhow!(e))?;
             if as_curve {
+                let f = f.starting_at(&profile).turned(angle);
                 let c = crate::wrap::wrap_curve(&profile, &f, radius).ok_or_else(|| anyhow!("couldn't roll that curve"))?;
                 return Ok(Outcome::Created(add_curve(doc, c)));
             }
@@ -531,6 +538,7 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 side: f.side,
                 radius,
                 depth: depth.unwrap_or(radius / 4.0),
+                angle,
             };
             crate::kernel::build(&recipe).map_err(|e| anyhow!("{e}"))?;
             Ok(Outcome::Created(doc.add("Wrap", ObjectKind::Solid { recipe })))
@@ -1347,11 +1355,35 @@ mod tests {
         let t = crate::kernel::tessellate_recipe(recipe).unwrap();
         assert!(!t.indices.is_empty());
         // Volume: the drawing's area in (angle, height) times (R^2 - r^2) / 2,
-        // between r 10.2 (just outside) and 7.5 (depth 2.5).
+        // between r 10 (the circle) and 7.5 (depth 2.5).
         let area = std::f64::consts::TAU * 20.0 - 0.5 * 2.0 * 10.0;
-        let want = area * (10.2f64.powi(2) - 7.5f64.powi(2)) / 2.0;
+        let want = area * (10.0f64.powi(2) - 7.5f64.powi(2)) / 2.0;
         let got = crate::kernel::build(recipe).unwrap().volume();
         assert!((got - want).abs() < 0.5, "{got} vs {want}");
+    }
+
+    #[test]
+    fn wrap_at_an_angle_turns_the_start() {
+        let mut d = Document::new();
+        run(&mut d, "circle 0,0 10").unwrap(); // 1
+        // A small square anywhere on the page: 2 wide, 2 tall.
+        run(&mut d, "polyline 40,0,5 42,0,5 42,0,7 40,0,7 close").unwrap(); // 2
+        let center_of = |d: &Document, id| {
+            let t = crate::kernel::tessellate_recipe(solid(d, id)).unwrap();
+            DVec3::new((t.min[0] + t.max[0]) as f64, (t.min[1] + t.max[1]) as f64, (t.min[2] + t.max[2]) as f64) / 2.0
+        };
+        // Default: the left edge at the front (-y), so it sits just right of front.
+        let Outcome::Created(a) = run(&mut d, "wrap 2 1 1").unwrap() else { panic!() };
+        let c = center_of(&d, a);
+        assert!(c.y < -8.0 && c.x > 0.0 && c.x < 2.0, "{c}");
+        // at 90: the left edge lands at +x (the right side, seen from the front).
+        let Outcome::Created(b) = run(&mut d, "wrap 2 1 1 at 90").unwrap() else { panic!() };
+        let c = center_of(&d, b);
+        assert!(c.x > 8.0 && c.y > 0.0 && c.y < 2.0, "{c}");
+        // The rolled curve takes the angle too.
+        let Outcome::Created(k) = run(&mut d, "wrap 2 1 at 180 curve").unwrap() else { panic!() };
+        let ObjectKind::Curve { curve } = &d.get(k).unwrap().kind else { panic!() };
+        assert!(curve.sample(0.01).iter().all(|p| p.y > 9.0), "the back");
     }
 
     #[test]
