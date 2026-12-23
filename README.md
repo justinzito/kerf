@@ -14,7 +14,7 @@ Kerf is early and changes often. It runs on macOS today; Windows, Linux and iOS 
 - **Booleans:** union, subtract, intersect; cut, boss, holes and Torx/hex recesses.
 - **Edges:** fillets and chamfers on solids.
 - **Transforms:** move, copy, rotate, mirror, scale, polar array.
-- **Export:** STEP and STL.
+- **Export:** STEP (each solid a separate part, named like its object; `name` sets it) and STL.
 
 In the app, typed values accept arithmetic (`2*pi*10`, `125/2`), and the four-pane layout (Top, Front, Right, Perspective) works with snaps, a grid and a ⌘K command box.
 

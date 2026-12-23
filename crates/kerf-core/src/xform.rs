@@ -168,6 +168,14 @@ impl SolidRecipe {
                 end_radius: end_radius.map(|r| r * x.scale()),
                 cap: *cap,
             },
+            SolidRecipe::Sweep { path, sections, at, up, smooth } => SolidRecipe::Sweep {
+                path: path.transformed(x),
+                sections: sections.iter().map(|c| c.transformed(x)).collect(),
+                at: at.iter().map(|p| x.point(*p)).collect(),
+                up: up.map(|u| x.dir(u)),
+                smooth: *smooth,
+            },
+            SolidRecipe::Loft { sections } => SolidRecipe::Loft { sections: sections.iter().map(|c| c.transformed(x)).collect() },
             SolidRecipe::Chamfer { base, edges, distance, distance2 } => SolidRecipe::Chamfer {
                 base: Box::new(base.transformed(x)),
                 edges: edges.iter().map(|p| x.point(*p)).collect(),

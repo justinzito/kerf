@@ -10,6 +10,9 @@ mod inner {
         type Message_ProgressRange = crate::message::Message_ProgressRange;
         type BOPAlgo_GlueEnum = crate::bop_algo::BOPAlgo_GlueEnum;
 
+        /// Kerf: smallest distance between two shapes (0 touching or overlapping), -1 on failure.
+        pub fn kerf_distance(a: &TopoDS_Shape, b: &TopoDS_Shape) -> f64;
+
         /// Kerf: one boolean, many tools, one pass (op 0 fuse, 1 cut, 2 common). Null on failure.
         pub fn kerf_boolean_many(
             op: i32,

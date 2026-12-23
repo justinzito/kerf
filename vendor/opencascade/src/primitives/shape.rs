@@ -697,6 +697,28 @@ impl Shape {
         Ok(())
     }
 
+    /// Kerf: each shape as its own part in the STEP, named `names[i]` (an
+    /// empty name keeps OCC's default "Open CASCADE STEP translator" one).
+    pub fn write_all_step_named<T: AsRef<Shape>>(
+        shapes: impl IntoIterator<Item = (T, String)>,
+        path: impl AsRef<Path>,
+    ) -> Result<(), Error> {
+        let mut list = ffi::top_tools::new_list_of_shape();
+        let mut names = Vec::new();
+        for (shape, name) in shapes {
+            list.pin_mut().Append(&shape.as_ref().inner);
+            names.push(name);
+        }
+        if names.is_empty() {
+            return Err(Error::StepWriteNoShapes);
+        }
+        if ffi::step_control::kerf_write_step_named(&list, &names, path.as_ref().to_string_lossy().to_string()) {
+            Ok(())
+        } else {
+            Err(Error::StepWriteFailed)
+        }
+    }
+
     pub fn read_iges(path: impl AsRef<Path>) -> Result<Self, Error> {
         let mut reader = ffi::iges_control::IGESControl_Reader_new();
 
@@ -898,6 +920,24 @@ impl Shape {
             }
         }
         let mut t = ffi::b_rep_builder_api::BRepBuilderAPI_GTransform_new(&self.inner, &g, true);
+        t.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
+        t.IsDone().then(|| Self::from_shape(t.pin_mut().Shape()))
+    }
+
+    /// Kerf: the smallest distance to `other` (0 if they touch or overlap),
+    /// or None if OCC can't tell.
+    pub fn kerf_distance(&self, other: &Shape) -> Option<f64> {
+        let d = ffi::b_rep_algo_api::kerf_distance(&self.inner, &other.inner);
+        (d >= 0.0).then_some(d)
+    }
+
+    /// Kerf: a copy turned `angle` radians about the line through `origin`
+    /// along `dir` (exact: the geometry is moved, not approximated). None if
+    /// OCC fails.
+    pub fn kerf_rotated(&self, origin: DVec3, dir: DVec3, angle: f64) -> Option<Self> {
+        let mut trsf = ffi::gp::new_transform();
+        trsf.pin_mut().SetRotation(&make_axis_1(origin, dir), angle);
+        let mut t = ffi::b_rep_builder_api::BRepBuilderAPI_Transform_new(&self.inner, &trsf, true);
         t.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
         t.IsDone().then(|| Self::from_shape(t.pin_mut().Shape()))
     }

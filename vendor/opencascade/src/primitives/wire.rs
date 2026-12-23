@@ -87,6 +87,20 @@ impl Wire {
         (!out.is_null()).then(|| Shape::from_shape(&out))
     }
 
+    /// Kerf: sweep closed `sections` (already placed square to `self`, in
+    /// order) along `self` into a solid. `locs` is each section's point on
+    /// the path; `binormal` fixes the sections' up direction (flat paths),
+    /// else OCC's corrected Frenet frame. None if OCC can't.
+    #[must_use]
+    pub fn kerf_sweep(&self, sections: &[Wire], locs: &[DVec3], binormal: Option<DVec3>, corners: i32) -> Option<Shape> {
+        let shapes: Vec<Shape> = sections.iter().map(Shape::from).collect();
+        let compound = Shape::from(crate::primitives::Compound::from_shapes(&shapes));
+        let locs: Vec<f64> = locs.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
+        let b: Vec<f64> = binormal.map(|b| vec![b.x, b.y, b.z]).unwrap_or_default();
+        let out = ffi::b_rep_offset_api::kerf_sweep(&self.inner, &compound.inner, &locs, &b, corners);
+        (!out.is_null()).then(|| Shape::from_shape(&out))
+    }
+
     pub fn from_edges<'a>(edges: impl IntoIterator<Item = &'a Edge>) -> Self {
         let mut make_wire = ffi::b_rep_builder_api::BRepBuilderAPI_MakeWire_new();
 

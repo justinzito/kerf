@@ -34,6 +34,10 @@
 #include <Geom2d_BSplineCurve.hxx>
 #include <vector>
 #include <rust/cxx.h>
+#include <BRepBuilderAPI_MakeVertex.hxx>
+#include <TopoDS_Iterator.hxx>
+#include <BRepFill_CompatibleWires.hxx>
+#include <TopTools_SequenceOfShape.hxx>
 
 // Kerf: lofts a closed loop of 2D curves (angle, height) on the two cylinders.
 inline TopoDS_Shape kerf_loft_on(const Handle(Geom_Surface) &outer, const Handle(Geom_Surface) &inner,
@@ -275,6 +279,58 @@ inline std::unique_ptr<TopoDS_Shape> kerf_pipe(const TopoDS_Wire &spine, const T
     if (!mk.IsDone()) return nullptr;
     if (!mk.MakeSolid()) return nullptr;
     return std::unique_ptr<TopoDS_Shape>(new TopoDS_Shape(mk.Shape()));
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+// Kerf: sweep closed sections along `spine` as a solid. `sections` is a
+// compound of wires, in order along the spine, each already placed square to
+// it; `locs` holds each one's point on the spine (x,y,z per section), checked
+// against the sections' count.
+// `binormal` (x,y,z, or empty) fixes the sections' up direction, for flat
+// paths; empty uses the corrected Frenet frame. Corners as in kerf_pipe.
+// Null if OCC can't.
+inline std::unique_ptr<TopoDS_Shape> kerf_sweep(const TopoDS_Wire &spine, const TopoDS_Shape &sections,
+                                                rust::Slice<const double> locs, rust::Slice<const double> binormal,
+                                                int32_t corners) {
+  try {
+    BRepOffsetAPI_MakePipeShell mk(spine);
+    if (binormal.size() == 3) {
+      mk.SetMode(gp_Dir(binormal[0], binormal[1], binormal[2]));
+    } else {
+      mk.SetMode(Standard_False);
+    }
+    mk.SetTransitionMode(corners == 0   ? BRepBuilderAPI_RoundCorner
+                         : corners == 1 ? BRepBuilderAPI_RightCorner
+                                        : BRepBuilderAPI_Transformed);
+    // Sections with different edge counts (a circle and a D) must first
+    // be made compatible: same number of edges, matching starts, like a loft.
+    TopTools_SequenceOfShape wires;
+    size_t k = 0;
+    for (TopoDS_Iterator it(sections); it.More(); it.Next(), k++) {
+      if (it.Value().ShapeType() != TopAbs_WIRE || 3 * k + 2 >= locs.size()) return nullptr;
+      wires.Append(it.Value());
+    }
+    if (wires.Length() > 1) {
+      BRepFill_CompatibleWires cw(wires);
+      cw.Perform(Standard_True);
+      if (getenv("KERF_DEBUG")) fprintf(stderr, "compatible: %d\n", (int)cw.IsDone());
+      if (cw.IsDone()) wires = cw.Shape();
+    }
+    // OCC finds each section's place on the spine itself (they sit on it
+    // already). Passing the place as a vertex crashes OCC 7.8 (a stack
+    // overflow in TopLoc) when the vertex isn't one of the spine's own.
+    for (int i = 1; i <= wires.Length(); i++) mk.Add(wires(i), Standard_False, Standard_False);
+    if (k == 0) return nullptr;
+    mk.Build();
+    if (getenv("KERF_DEBUG")) fprintf(stderr, "built: %d status %d\n", (int)mk.IsDone(), (int)mk.GetStatus());
+    if (!mk.IsDone()) return nullptr;
+    if (!mk.MakeSolid()) return nullptr;
+    return std::unique_ptr<TopoDS_Shape>(new TopoDS_Shape(mk.Shape()));
+  } catch (Standard_Failure const &e) {
+    if (getenv("KERF_DEBUG")) fprintf(stderr, "occ: %s\n", e.GetMessageString());
+    return nullptr;
   } catch (...) {
     return nullptr;
   }

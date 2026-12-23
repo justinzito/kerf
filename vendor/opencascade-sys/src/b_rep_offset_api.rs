@@ -70,6 +70,11 @@ mod inner {
         /// Kerf: a sweep blending from a start section to an end section. Null on failure.
         pub fn kerf_pipe_sections(spine: &TopoDS_Wire, start: &TopoDS_Wire, end: &TopoDS_Wire, corners: i32) -> UniquePtr<TopoDS_Shape>;
 
+        /// Kerf: closed sections (a compound of wires, placed along the spine)
+        /// swept into a solid; `locs` their spine points (x,y,z each),
+        /// `binormal` a fixed up direction or empty. Null on failure.
+        pub fn kerf_sweep(spine: &TopoDS_Wire, sections: &TopoDS_Shape, locs: &[f64], binormal: &[f64], corners: i32) -> UniquePtr<TopoDS_Shape>;
+
         /// Kerf: a flat drawing rolled onto a cylinder as a solid between two
         /// radii (see the C++ for the data layout). Null on failure.
         pub fn kerf_wrap(frame: &[f64], r_out: f64, r_in: f64, segs: &[f64]) -> UniquePtr<TopoDS_Shape>;

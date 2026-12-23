@@ -29,6 +29,12 @@ const OCCT_LIBS: &[&str] = &[
     "TKCAF",
     "TKLCAF",
     "TKXCAF",
+    // Kerf: what an XCAF document needs, for STEP export with part names.
+    "TKVCAF",
+    "TKV3d",
+    "TKService",
+    "TKCDF",
+    "TKHLR",
 ];
 
 fn main() {

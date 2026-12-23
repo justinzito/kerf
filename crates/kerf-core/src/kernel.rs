@@ -40,8 +40,29 @@ fn profile_wire(curve: &Curve) -> anyhow::Result<Wire> {
     Ok(curve_wire(curve))
 }
 
+/// A polyline without points that nearly repeat the one before (or, closed,
+/// a last point next to the first). Imported outlines (an SVG export) can end
+/// a hair short of closing; that leaves an edge under a micron long, whose
+/// side face won't mesh and which can stall a boolean that cuts with it.
+fn without_tiny_edges(curve: &Curve) -> Option<Curve> {
+    let Curve::Polyline { points, closed } = curve else { return None };
+    let tol = crate::curves::JOIN_TOL;
+    let mut kept: Vec<DVec3> = Vec::with_capacity(points.len());
+    for p in points {
+        if kept.last().is_none_or(|q| q.distance(*p) >= tol) {
+            kept.push(*p);
+        }
+    }
+    while *closed && kept.len() > 3 && kept[0].distance(*kept.last().unwrap()) < tol {
+        kept.pop();
+    }
+    (kept.len() != points.len() && kept.len() >= if *closed { 3 } else { 2 }).then(|| Curve::Polyline { points: kept, closed: *closed })
+}
+
 /// Any curve, open or closed, as a wire (a pipe's path).
 fn curve_wire(curve: &Curve) -> Wire {
+    let cleaned = without_tiny_edges(curve);
+    let curve = cleaned.as_ref().unwrap_or(curve);
     let edges: Vec<Edge> = crate::curves::segments(curve)
         .iter()
         .map(|s| match *s {
@@ -98,6 +119,26 @@ fn end_tangents(c: &Curve) -> Option<(DVec3, DVec3)> {
         (Some(a), Some(b)) => Some((a, b)),
         _ => sampled(),
     }
+}
+
+/// The part of a path (as segments) from global parameter `a` to `b`
+/// (segment index plus the fraction along it), wrapping past the end of a
+/// closed path when `b` comes before `a`. None if it would be empty.
+fn sub_path(segs: &[Seg], a: f64, mut b: f64) -> Option<Curve> {
+    let n = segs.len() as f64;
+    if b <= a + 1e-9 {
+        b += n;
+    }
+    let mut out = Vec::new();
+    let mut i = a.floor();
+    while i < b - 1e-9 {
+        let (u0, u1) = ((a - i).max(0.0), (b - i).min(1.0));
+        if u1 - u0 > 1e-9 {
+            out.push(segs[(i as usize) % segs.len()].sub(u0, u1));
+        }
+        i += 1.0;
+    }
+    (!out.is_empty()).then_some(Curve::PolyCurve { segs: out })
 }
 
 /// A round end for a pipe: a spherical dome on the end disc at `at`
@@ -340,29 +381,35 @@ pub fn polyline_mid(pts: &[DVec3]) -> Option<DVec3> {
 /// the base no longer has is an error rather than a silent miss.
 fn find_edges(shape: &Shape, refs: &[DVec3]) -> anyhow::Result<Vec<Edge>> {
     anyhow::ensure!(!refs.is_empty(), "no edges picked");
-    let mut all: Vec<(Vec<DVec3>, Option<Edge>)> = shape
+    let all: Vec<(Vec<DVec3>, Edge)> = shape
         .edges()
-        .map(|e| (e.approximation_segments().map(o2d).collect::<Vec<_>>(), Some(e)))
+        .map(|e| (e.approximation_segments().map(o2d).collect::<Vec<_>>(), e))
         .filter(|(p, _)| p.len() >= 2)
         .collect();
-    let mut out: Vec<Edge> = Vec::new();
     let mut used: Vec<usize> = Vec::new();
     for r in refs {
+        // The polylines are rough (their chords sit up to 0.1 off a curved
+        // edge, and differ once the solid is moved or turned), so they only
+        // shortlist: the exact distance to each close edge decides.
+        // Points saved earlier sit on those rough polylines (a chord's middle
+        // can be a few thousandths off the true edge), so allow 0.02: an edge
+        // that's really gone leaves its nearest neighbour much further off.
         let (k, d) = all
             .iter()
             .enumerate()
-            .map(|(k, (pts, _))| (k, polyline_distance(pts, *r)))
+            .filter(|(_, (pts, _))| polyline_distance(pts, *r) < 0.25)
+            .map(|(k, (pts, e))| (k, e.kerf_distance_to(o(*r)).min(polyline_distance(pts, *r))))
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .ok_or_else(|| anyhow!("the solid has no edges"))?;
-        anyhow::ensure!(d < 1e-3, "an edge picked earlier isn't there anymore (nearest is {d:.3} away)");
+            .ok_or_else(|| anyhow!("an edge picked earlier isn't there anymore"))?;
+        anyhow::ensure!(d < 0.02, "an edge picked earlier isn't there anymore (nearest is {d:.3} away)");
         // Each edge appears twice in the explorer (once per face); add it once.
         let key = polyline_mid(&all[k].0).unwrap_or_default();
         if !used.iter().any(|&u| polyline_mid(&all[u].0).unwrap_or_default().distance(key) < 1e-6) {
             used.push(k);
-            out.extend(all[k].1.take());
         }
     }
-    Ok(out)
+    let mut all: Vec<Option<Edge>> = all.into_iter().map(|(_, e)| Some(e)).collect();
+    Ok(used.into_iter().filter_map(|k| all[k].take()).collect())
 }
 
 /// Snap rough points to the solid's nearest edges, returning a point on each
@@ -382,6 +429,41 @@ pub fn snap_to_edges(recipe: &SolidRecipe, pts: &[DVec3], within: f64) -> anyhow
                 .ok_or_else(|| anyhow!("the solid has no edges"))?;
             anyhow::ensure!(d <= within, "no edge within {within} of {:?} (nearest is {d:.2} away)", p.to_array());
             mid.ok_or_else(|| anyhow!("empty edge"))
+        })
+        .collect()
+}
+
+/// One position of a swing check: the angle (degrees), how much the moving
+/// solid overlaps the fixed ones there (mm³, 0 when clear) and the gap
+/// between them (0 when they touch or overlap).
+#[derive(Debug, Clone, Copy)]
+pub struct SwingStep {
+    pub angle: f64,
+    pub overlap: f64,
+    pub gap: f64,
+}
+
+/// Turn `moving` about the line through `a` and `b` (right-handed, degrees)
+/// to each angle, and measure it against the `fixed` solids: overlap volume
+/// and the smallest gap. The solids are built once and turned exactly, so
+/// fillets and every other feature come along.
+pub fn swing(moving: &SolidRecipe, fixed: &[SolidRecipe], a: DVec3, b: DVec3, angles: &[f64]) -> anyhow::Result<Vec<SwingStep>> {
+    let dir = (b - a).try_normalize().ok_or_else(|| anyhow!("the two axis points are the same"))?;
+    let m = build(moving)?;
+    let fixed = fixed.iter().map(build).collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(!fixed.is_empty(), "give at least one solid to check against");
+    let others = if fixed.len() == 1 { fixed[0].share() } else { Shape::from(Compound::from_shapes(&fixed)) };
+    angles
+        .iter()
+        .map(|&deg| {
+            let turned = m.kerf_rotated(o(a), o(dir), deg.to_radians()).ok_or_else(|| anyhow!("couldn't turn the solid to {deg}°"))?;
+            let gap = turned.kerf_distance(&others).ok_or_else(|| anyhow!("couldn't measure the gap at {deg}°"))?;
+            let overlap = if gap > 1e-7 {
+                0.0
+            } else {
+                turned.try_boolean_many(2, &fixed.iter().map(|f| f.share()).collect::<Vec<_>>()).map(|s| s.volume().max(0.0)).unwrap_or(0.0)
+            };
+            Ok(SwingStep { angle: deg, overlap, gap })
         })
         .collect()
 }
@@ -698,6 +780,46 @@ fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
                 .unwrap_or_else(|| tube.union(&start_dome).shape.union(&end_dome).shape);
             anyhow::ensure!(shape.solids().len() == 1, "couldn't round the ends of that pipe");
             Ok(shape.clean())
+        }
+        SolidRecipe::Sweep { path, sections, at, up, smooth } => {
+            anyhow::ensure!(!sections.is_empty() && sections.len() == at.len(), "a sweep needs a section and its place on the path");
+            anyhow::ensure!(sections.iter().all(|c| c.is_closed()), "sweep sections must be closed curves");
+            let fail = || anyhow!("couldn't sweep those sections along that path (sections too big for a bend, or too different to blend?)");
+            // Round elbows at sharp corners; failing that mitred, then OCC's own.
+            let sweep = |spine: &Curve, secs: &[&Curve], at: &[DVec3]| {
+                let spine = curve_wire(spine);
+                let wires: Vec<Wire> = secs.iter().map(|c| curve_wire(c)).collect();
+                let at: Vec<_> = at.iter().map(|p| o(*p)).collect();
+                (0..3).find_map(|corners| spine.kerf_sweep(&wires, &at, up.map(o), corners).filter(|s| s.volume() > 1e-9))
+            };
+            let n = sections.len();
+            if *smooth || n == 1 {
+                return sweep(path, &sections.iter().collect::<Vec<_>>(), at).ok_or_else(fail);
+            }
+            // Span by span: each pair of neighbouring sections blended on its
+            // own (exact at both), then the spans joined at their shared faces.
+            let segs = crate::curves::segments(path);
+            let params: Vec<f64> = at.iter().map(|p| crate::curves::closest_param(&segs, *p)).collect();
+            let spans = if path.is_closed() { n } else { n - 1 };
+            let mut pieces = Vec::with_capacity(spans);
+            for k in 0..spans {
+                let (a, b) = (params[k], params[(k + 1) % n]);
+                let piece = sub_path(&segs, a, b).ok_or_else(|| anyhow!("two sweep sections sit at the same place on the path"))?;
+                let (s0, s1) = (&sections[k], &sections[(k + 1) % n]);
+                pieces.push(sweep(&piece, &[s0, s1], &[at[k], at[(k + 1) % n]]).ok_or_else(fail)?);
+            }
+            let first = pieces.remove(0);
+            let shape = if pieces.is_empty() { first } else { first.try_boolean_many_with(0, &pieces, 0.0, true).ok_or_else(fail)?.clean() };
+            anyhow::ensure!(shape.solids().len() == 1, "the sweep's spans didn't join into one solid");
+            Ok(shape)
+        }
+        SolidRecipe::Loft { sections } => {
+            anyhow::ensure!(sections.len() >= 2, "a loft needs at least two sections");
+            anyhow::ensure!(sections.iter().all(|c| c.is_closed()), "loft sections must be closed curves");
+            let wires: Vec<Wire> = sections.iter().map(curve_wire).collect();
+            Shape::try_loft(wires.iter())
+                .filter(|s| s.volume() > 1e-9)
+                .ok_or_else(|| anyhow!("couldn't loft through those sections (do they cross, or twist?)"))
         }
         SolidRecipe::Torus { center, normal, major, minor } => {
             anyhow::ensure!(*minor > 0.0 && *major > *minor, "torus needs ring radius > tube radius > 0");
@@ -1045,7 +1167,7 @@ fn unique_edges(shape: &Shape, hide_smooth: bool) -> Vec<Vec<[f32; 3]>> {
 /// Build and tessellate in one go. Tolerance scales with the part's size.
 pub fn tessellate_recipe(recipe: &SolidRecipe) -> anyhow::Result<Tessellation> {
     let shape = build(recipe)?;
-    let hide_smooth = |r: &SolidRecipe| matches!(r, SolidRecipe::Boolean { .. } | SolidRecipe::Pipe { .. });
+    let hide_smooth = |r: &SolidRecipe| matches!(r, SolidRecipe::Boolean { .. } | SolidRecipe::Pipe { .. } | SolidRecipe::Sweep { .. } | SolidRecipe::Loft { .. });
     let smooth = match recipe {
         SolidRecipe::Array { base, .. } => hide_smooth(base),
         SolidRecipe::Group { parts } => parts.iter().any(|p| hide_smooth(p) || matches!(p, SolidRecipe::Array { base, .. } if hide_smooth(base))),
@@ -1067,21 +1189,23 @@ pub fn tessellate_recipe(recipe: &SolidRecipe) -> anyhow::Result<Tessellation> {
 }
 
 /// Export every solid in the document. Format from the extension: .step/.stp or .stl.
+/// In a STEP, each solid is its own part named like the object.
 pub fn export(doc: &Document, path: &Path) -> anyhow::Result<usize> {
-    let shapes: Vec<Shape> = doc
+    let named: Vec<(Shape, String)> = doc
         .objects
         .iter()
         .filter_map(|o| match &o.kind {
-            ObjectKind::Solid { recipe } => Some(build(recipe).with_context(|| format!("building {}", o.name))),
+            ObjectKind::Solid { recipe } => Some(build(recipe).with_context(|| format!("building {}", o.name)).map(|s| (s, o.name.clone()))),
             _ => None,
         })
         .collect::<anyhow::Result<_>>()?;
-    if shapes.is_empty() {
+    if named.is_empty() {
         bail!("no solids to export");
     }
+    let shapes: Vec<&Shape> = named.iter().map(|(s, _)| s).collect();
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
-        "step" | "stp" => Shape::write_all_step(&shapes, path).map_err(|e| anyhow!("{e}"))?,
+        "step" | "stp" => Shape::write_all_step_named(named.iter().map(|(s, n)| (s, n.clone())), path).map_err(|e| anyhow!("{e}"))?,
         "stl" => Shape::from(Compound::from_shapes(&shapes))
             .write_stl_with_tolerance(path, 0.01)
             .map_err(|e| anyhow!("{e}"))?,
@@ -1092,7 +1216,42 @@ pub fn export(doc: &Document, path: &Path) -> anyhow::Result<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn swing_finds_hits_and_gaps() {
+        use glam::DVec3;
+        // A 10 x 10 x 1 lid hinged along its edge x = 0 (z 5), beside a block
+        // 4.5 tall: folded over (180°) it lands in the block, up it clears.
+        let lid = SolidRecipe::Extrude {
+            profile: Curve::Polyline { points: vec![DVec3::new(0.0, 0.0, 5.0), DVec3::new(10.0, 0.0, 5.0), DVec3::new(10.0, 10.0, 5.0), DVec3::new(0.0, 10.0, 5.0)], closed: true },
+            holes: vec![],
+            direction: DVec3::new(0.0, 0.0, 1.0),
+        };
+        let block = SolidRecipe::Extrude {
+            profile: Curve::Polyline { points: vec![DVec3::new(-10.0, 0.0, 0.0), DVec3::new(-1.0, 0.0, 0.0), DVec3::new(-1.0, 10.0, 0.0), DVec3::new(-10.0, 10.0, 0.0)], closed: true },
+            holes: vec![],
+            direction: DVec3::new(0.0, 0.0, 4.5),
+        };
+        let (a, b) = (DVec3::new(0.0, 0.0, 5.0), DVec3::new(0.0, 10.0, 5.0));
+        let s = swing(&lid, &[block], a, b, &[0.0, 90.0, 180.0, -90.0]).unwrap();
+        assert!(s[0].overlap == 0.0 && (s[0].gap - 1.25f64.sqrt()).abs() < 1e-6, "{:?}", s[0]);
+        assert!(s[2].overlap > 1.0, "folded over onto the block: {:?}", s[2]);
+        assert!(s[3].overlap == 0.0 && (s[3].gap - 0.5).abs() < 1e-6, "raised, 0.5 above the block: {:?}", s[3]);
+    }
+
     use super::*;
+
+    #[test]
+    fn nearly_closed_outline_meshes_as_a_clean_box() {
+        // Like a letter from an SVG export: the last point stops 0.0006 short
+        // of the first. That sliver edge used to leave a side face that
+        // wouldn't mesh (and stalled cutting many such letters at once).
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        let profile = Curve::Polyline { points: vec![v(0.0, 0.0), v(10.0, 0.0), v(10.0, 5.0), v(10.0, 5.0002), v(0.0, 5.0), v(0.0, 0.0006)], closed: true };
+        let t = tessellate_recipe(&SolidRecipe::Extrude { profile, holes: vec![], direction: DVec3::Z * 0.02 }).unwrap();
+        assert_eq!(t.edges.len(), 12);
+        assert!(!t.indices.is_empty());
+    }
 
     #[test]
     fn extruded_rect_is_a_box() {

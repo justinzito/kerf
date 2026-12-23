@@ -22,4 +22,8 @@ Kerf uses these to draw isocurves at fixed parameter spacing.
 - `Shape::clean_mesh()`.
 - `Wire::kerf_pipe()`.
 - `Wire::kerf_pipe_sections()`.
+- `Wire::kerf_sweep()`: closed sections along a path (needs `kerf_sweep` in `vendor/opencascade-sys`).
+- `Shape::kerf_rotated()`: an exact rotated copy (`gp_Trsf` + `BRepBuilderAPI_Transform`); `Shape::kerf_distance()`.
+- `Edge::kerf_distance_to()`: distance from a point to the edge's exact curve (sampled, then refined), for finding fillet edges again after a move.
 - `Face::try_normal_at()`; `normal_at` panics instead of aborting when the point doesn't project.
+- `Shape::write_all_step_named()`: each shape as its own named part (needs `kerf_write_step_named` in `vendor/opencascade-sys`).

@@ -6,6 +6,19 @@
 #include <bindings_common.hxx>
 #include <TopTools_ListOfShape.hxx>
 #include <BRepTools.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
+
+// Kerf: the smallest distance between two shapes (0 if they touch or
+// overlap), or -1 if OCC can't tell.
+inline double kerf_distance(const TopoDS_Shape &a, const TopoDS_Shape &b) {
+  try {
+    BRepExtrema_DistShapeShape d(a, b);
+    if (!d.IsDone()) return -1.0;
+    return d.Value();
+  } catch (...) {
+    return -1.0;
+  }
+}
 
 // Kerf: drop meshes and edge polygons stored on a shape's faces and edges.
 inline void kerf_clean_mesh(const TopoDS_Shape &shape) { BRepTools::Clean(shape); }

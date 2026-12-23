@@ -111,6 +111,27 @@ pub enum SolidRecipe {
         #[serde(default)]
         cap: PipeCap,
     },
+    /// Closed sections swept along a path into a solid (see `sweep`). Each
+    /// section is already placed square to the path, through its point in
+    /// `at`, in order along it; between sections the shape blends. `up`
+    /// fixes which way the sections face (a flat path's plane normal: they
+    /// keep their angle to it, so a flat top stays flat); none uses OCC's
+    /// corrected Frenet frame.
+    Sweep {
+        path: Curve,
+        sections: Vec<Curve>,
+        at: Vec<DVec3>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up: Option<DVec3>,
+        /// One surface fitted through every section (smooth, but it can
+        /// bulge past them between sections); else each span between two
+        /// sections is blended on its own and the spans joined, so every
+        /// section is met exactly.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        smooth: bool,
+    },
+    /// A smooth solid skinned through closed sections, in order (see `loft`).
+    Loft { sections: Vec<Curve> },
     /// Copies of a solid spun around an axis (a polar array), kept as one
     /// object made of separate pieces. Live: change `count` and it re-spaces.
     /// A full turn spaces them evenly; a smaller `angle` puts the first and
@@ -277,6 +298,14 @@ impl SolidRecipe {
             SolidRecipe::Pipe { path, radius, end_radius, cap } => {
                 SolidRecipe::Pipe { path: path.translated(d), radius: *radius, end_radius: *end_radius, cap: *cap }
             }
+            SolidRecipe::Sweep { path, sections, at, up, smooth } => SolidRecipe::Sweep {
+                path: path.translated(d),
+                sections: sections.iter().map(|c| c.translated(d)).collect(),
+                at: at.iter().map(|p| *p + d).collect(),
+                up: *up,
+                smooth: *smooth,
+            },
+            SolidRecipe::Loft { sections } => SolidRecipe::Loft { sections: sections.iter().map(|c| c.translated(d)).collect() },
             SolidRecipe::Group { parts } => SolidRecipe::Group { parts: parts.iter().map(|p| p.translated(d)).collect() },
             SolidRecipe::Wrap { profile, center, axis, front, side, radius, depth, angle, left } => SolidRecipe::Wrap {
                 angle: *angle,

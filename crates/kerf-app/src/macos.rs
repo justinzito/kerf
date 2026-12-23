@@ -44,3 +44,16 @@ pub fn place_traffic_lights(frame: &eframe::Frame, bar_height: f64, left: f64) {
         }
     }
 }
+
+/// Keep macOS from napping Kerf in the background (App Nap), which slows its
+/// timers: `kerf send` and the live files need answering while the window is
+/// covered. The activity lasts for the life of the app. Idle system sleep is
+/// still allowed.
+pub fn stay_awake() {
+    use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+    let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        &NSString::from_str("Answering kerf send while in the background"),
+    );
+    std::mem::forget(token);
+}

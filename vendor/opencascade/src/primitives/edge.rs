@@ -160,6 +160,27 @@ impl Edge {
         dvec3(point.X(), point.Y(), point.Z())
     }
 
+    /// Kerf: the distance from `p` to the edge's exact curve (sampled, then
+    /// refined around the nearest sample), unlike a polyline approximation
+    /// whose chords can sit 0.1 mm off a curved edge.
+    pub fn kerf_distance_to(&self, p: DVec3) -> f64 {
+        let curve = ffi::b_rep_adaptor::BRepAdaptor_Curve_new(&self.inner);
+        let (u0, u1) = (curve.FirstParameter(), curve.LastParameter());
+        let at = |u: f64| {
+            let q = ffi::b_rep_adaptor::BRepAdaptor_Curve_value(&curve, u);
+            dvec3(q.X(), q.Y(), q.Z()).distance(p)
+        };
+        let n = 128;
+        let step = (u1 - u0) / n as f64;
+        let best = (0..=n).map(|k| (k, at(u0 + step * k as f64))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        let (mut lo, mut hi) = ((u0 + step * (best.0 as f64 - 1.0)).max(u0), (u0 + step * (best.0 as f64 + 1.0)).min(u1));
+        for _ in 0..60 {
+            let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if at(a) < at(b) { hi = b } else { lo = a }
+        }
+        best.1.min(at(0.5 * (lo + hi)))
+    }
+
     pub fn approximation_segments(&self) -> ApproximationSegmentIterator {
         let adaptor_curve = ffi::b_rep_adaptor::BRepAdaptor_Curve_new(&self.inner);
         let approximator = ffi::gc_pnts::TangentialDeflection_new(&adaptor_curve, 0.1, 0.1);

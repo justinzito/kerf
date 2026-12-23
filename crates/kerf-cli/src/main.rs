@@ -113,6 +113,30 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Turn a solid about an axis (a hinge) and check it against others at
+    /// each angle: how much they overlap and the gap between them. The solids
+    /// are turned exactly, fillets included. Reads the running app's document
+    /// (or --file). Angles are right-handed about the axis from its first
+    /// point to its second.
+    Swing {
+        /// The solid that turns (3 or #3).
+        moving: String,
+        /// The solids it must clear.
+        #[arg(required = true)]
+        fixed: Vec<String>,
+        /// Two points on the axis: --axis x,y,z x,y,z
+        #[arg(long, num_args = 2, required = true, allow_hyphen_values = true)]
+        axis: Vec<String>,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        from: f64,
+        #[arg(long, default_value_t = 180.0, allow_hyphen_values = true)]
+        to: f64,
+        /// Degrees between checks.
+        #[arg(long, default_value_t = 5.0)]
+        step: f64,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
     /// Run commands in the running app's open document (works unsaved/untitled).
     /// One undo step; all or nothing.
     Send {
@@ -166,6 +190,7 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Try { commands, cam, show, file, .. } => try_commands(commands, cam, show, file)?,
         Cmd::Send { commands } => send(commands)?,
+        Cmd::Swing { moving, fixed, axis, from, to, step, file } => swing(&moving, &fixed, &axis, from, to, step, file)?,
         Cmd::Commands => println!("{COMMANDS_HELP}"),
     }
     Ok(())
@@ -196,6 +221,15 @@ Solids
                                              back: also b the other way)
   revolve <id> ... x,y x,y [angle]    (around the axis through the two points; 360 default)
   pipe <curve> r [end r] [flat|round]
+  sweep <path> <section> ... [at t,t,...] [up x,y,z] [smooth]
+                                      (closed sections drawn on the Top plane around 0,0, as seen
+                                       looking along the path: +x its right side, +y up. One
+                                       section: constant. Several: blended span by span, exact at
+                                       each; at: where each sits, 0 start to 1 end (default evenly;
+                                       open paths start at 0 and end at 1). up: which way is up
+                                       (default the flat path's plane normal, else Z). smooth: one
+                                       surface through all of them (can bulge between sections))
+  loft <curve> <curve> ...            (a smooth solid through closed curves where they are, in order)
   wrap <shape> <outline> [depth] [at <deg>|at <pct>%] [curve]   (roll a flat shape onto the tube a
                                        circle or flat closed outline stands for: across is around
                                        from the left edge, which lands at the front, or that far
@@ -223,6 +257,8 @@ Moving and copying
   scale <id> ... x,y factor
   array <id> ... x,y count [angle] [x|y|z]   (polar, around the axis through x,y)
   delete <id> ...
+  name <id> <name>                    name <id> <id> ... / <name>   (shown in the app; the part
+                                       names in a STEP export)
 
 Points: x,y (z = 0) or x,y,z. Ids: a number, or last.
 In one `run` / `send` / `try`: $1, $2 ... are the objects made earlier in it, $last the latest.";
@@ -379,6 +415,46 @@ fn try_commands(commands: Vec<String>, mut cam: CamArgs, show: bool, file: Optio
     if show {
         std::fs::write(live_dir().join("ghost.json"), serde_json::json!({ "doc": path.display().to_string(), "ids": changed, "at_ms": now_ms() as u64 }).to_string())?;
         println!("shown as a ghost in the app (kerf try --clear removes it)");
+    }
+    Ok(())
+}
+
+fn swing(moving: &str, fixed: &[String], axis: &[String], from: f64, to: f64, step: f64, file: Option<PathBuf>) -> anyhow::Result<()> {
+    anyhow::ensure!(step > 0.0, "--step must be positive");
+    let doc = doc_of(file)?;
+    let solid = |id: &str| -> anyhow::Result<kerf_core::doc::SolidRecipe> {
+        let n: u64 = id.trim_start_matches('#').parse().with_context(|| format!("`{id}` isn't an object id"))?;
+        match doc.get(n).map(|o| &o.kind) {
+            Some(ObjectKind::Solid { recipe }) => Ok(recipe.clone()),
+            Some(_) => anyhow::bail!("object {n} is a curve"),
+            None => anyhow::bail!("no object {n}"),
+        }
+    };
+    let m = solid(moving)?;
+    let f = fixed.iter().map(|id| solid(id)).collect::<anyhow::Result<Vec<_>>>()?;
+    let (a, b) = (command::parse_point(&axis[0])?, command::parse_point(&axis[1])?);
+    let dir = if to >= from { 1.0 } else { -1.0 };
+    let count = ((to - from).abs() / step).floor() as usize;
+    let mut angles: Vec<f64> = (0..=count).map(|k| from + dir * step * k as f64).collect();
+    if (angles.last().copied().unwrap_or(from) - to).abs() > 1e-9 {
+        angles.push(to);
+    }
+    let steps = kernel::swing(&m, &f, a, b, &angles)?;
+    for s in &steps {
+        if s.overlap > 1e-6 || s.gap <= 1e-7 {
+            println!("{:>8.1}°  HITS  overlap {:.4} mm³", s.angle, s.overlap);
+        } else {
+            println!("{:>8.1}°  clear gap {:.3}", s.angle, s.gap);
+        }
+    }
+    let hits: Vec<f64> = steps.iter().filter(|s| s.overlap > 1e-6 || s.gap <= 1e-7).map(|s| s.angle).collect();
+    let tightest = steps.iter().filter(|s| s.gap > 1e-7).min_by(|x, y| x.gap.total_cmp(&y.gap));
+    match hits.first() {
+        Some(first) => println!("hits at {} of {} angles, first at {first}°", hits.len(), steps.len()),
+        None => println!("clear at all {} angles", steps.len()),
+    }
+    if let Some(t) = tightest {
+        println!("tightest gap {:.3} at {}°", t.gap, t.angle);
     }
     Ok(())
 }

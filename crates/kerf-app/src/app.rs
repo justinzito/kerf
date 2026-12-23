@@ -337,6 +337,8 @@ pub struct KerfApp {
     live_key: u64,
     live_written: Instant,
     look_checked: Instant,
+    /// Last check for `kerf send` commands (in `App::logic`).
+    cmd_checked: Instant,
     shot_pending: bool,
     shot_last: Instant,
     shot_rev: u64,
@@ -469,6 +471,7 @@ impl KerfApp {
             live_key: 0,
             live_written: Instant::now(),
             look_checked: Instant::now(),
+            cmd_checked: Instant::now(),
             shot_pending: true,
             shot_last: Instant::now(),
             shot_rev: 0,
@@ -5373,11 +5376,15 @@ impl KerfApp {
         }
     }
 
-    /// Keep `~/.kerf/live/` current for Claude, and answer `kerf look`.
-    fn live_tick(&mut self, ctx: &egui::Context) {
+    /// Answer `kerf send` and keep `~/.kerf/live/` current for Claude. Runs
+    /// from `App::logic`, which eframe keeps calling while the window isn't
+    /// drawn (covered, in another space, minimized). macOS stops asking a
+    /// hidden window to draw, so in `ui` this used to stall until the window
+    /// was touched again.
+    fn live_logic(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(300));
-        if self.look_checked.elapsed() > Duration::from_millis(250) {
-            self.look_checked = Instant::now();
+        if self.cmd_checked.elapsed() > Duration::from_millis(250) {
+            self.cmd_checked = Instant::now();
             self.claude_busy = live::claude_busy();
             // The ghost file comes and goes with `kerf try --show` / `--clear` / `kerf send`.
             match std::fs::read_to_string(live::dir().join("ghost.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
@@ -5389,14 +5396,6 @@ impl KerfApp {
                     }
                 }
                 None => self.ghost = None,
-            }
-            if live::take_look_request() {
-                self.shot_pending = true;
-                self.live_key = 0;
-            }
-            if let Some(req) = live::take_render_request() {
-                let result = self.render_offscreen(&req);
-                let _ = live::write_json("render-result.json", &result);
             }
             if let Some((id, cmds)) = live::take_commands() {
                 let result = match self.run_batch(&cmds) {
@@ -5439,6 +5438,22 @@ impl KerfApp {
             if live::write_json("state.json", &state).is_ok() {
                 self.live_key = key;
                 self.live_written = Instant::now();
+            }
+        }
+    }
+
+    /// Answer `kerf look` (screenshots and off-screen renders). These need
+    /// the window drawn, so they stay in `ui`.
+    fn live_tick(&mut self, ctx: &egui::Context) {
+        if self.look_checked.elapsed() > Duration::from_millis(250) {
+            self.look_checked = Instant::now();
+            if live::take_look_request() {
+                self.shot_pending = true;
+                self.live_key = 0;
+            }
+            if let Some(req) = live::take_render_request() {
+                let result = self.render_offscreen(&req);
+                let _ = live::write_json("render-result.json", &result);
             }
         }
 
@@ -5980,6 +5995,8 @@ fn command_entries() -> &'static [CommandEntry] {
             e("tcone", "truncated cone primitive", "tcone x,y r1 r2 height", Some(Tool::Primitive(Prim::TruncatedCone))),
             e("torus", "torus primitive", "torus x,y ring tube", Some(Tool::Primitive(Prim::Torus))),
             e("pipe", "tube along a curve (taper, flat/round ends)", "pipe <curve> radius [end radius] [round]", Some(Tool::Primitive(Prim::Pipe))),
+            e("sweep", "drag closed shapes along a path, blending between them", "sweep <path> <section> … [at 0,0.5,1] [up x,y,z] [smooth]", None),
+            e("loft", "skin a solid through closed curves", "loft <curve> <curve> …", None),
             e("union", "merge solids", "union <id> <id> …", Some(Tool::Boolean(BoolOp::Union))),
             e("subtract", "cut solids out of a solid", "subtract <target> <cutters…>", Some(Tool::Boolean(BoolOp::Subtract))),
             e("intersect", "keep only what solids share", "intersect <id> <id> …", Some(Tool::Boolean(BoolOp::Intersect))),
@@ -6000,6 +6017,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("array", "polar array: copies around a center", "array <ids> x,y count [angle]", Some(Tool::Array)),
             e("grip", "move a curve's control point", "grip <curve> <index> x,y", None),
             e("delete", "delete objects", "delete <id> …", None),
+            e("name", "name objects (parts in a STEP)", "name <id> <name>  |  name <id> … / <name>", None),
             e("annotate", "mark up the views", "", Some(Tool::Annotate)),
             e("measure", "distances, angles, edge lengths and radii", "", Some(Tool::Measure)),
             e("select", "select tool", "", Some(Tool::Select)),
@@ -6072,6 +6090,11 @@ impl eframe::App for KerfApp {
     /// A normal quit: the next launch won't recover this session as a crash.
     fn on_exit(&mut self) {
         live::mark_closed();
+    }
+
+    /// Runs every frame, and also while the window is hidden (no `ui` then).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.live_logic(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

@@ -8,6 +8,7 @@ mod inner {
         type TopoDS_Shape = crate::topo_ds::TopoDS_Shape;
         type IFSelect_ReturnStatus = crate::if_select::IFSelect_ReturnStatus;
         type Message_ProgressRange = crate::message::Message_ProgressRange;
+        type TopTools_ListOfShape = crate::top_tools::TopTools_ListOfShape;
 
         type STEPControl_Reader;
         #[cxx_name = "construct_unique"]
@@ -34,5 +35,12 @@ mod inner {
             writer: Pin<&mut STEPControl_Writer>,
             filename: String,
         ) -> IFSelect_ReturnStatus;
+
+        /// Kerf: the shapes as separate parts named `names` (in order).
+        pub fn kerf_write_step_named(
+            shapes: &TopTools_ListOfShape,
+            names: &Vec<String>,
+            filename: String,
+        ) -> bool;
     }
 }

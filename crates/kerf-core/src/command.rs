@@ -44,6 +44,11 @@
 //! recess torx T6 0,0,4 1   /  recess hex 2.5 0,0,4 2   (drive socket, depth, down from the point)
 //! pipe 4 1 [0.5] [round] (a tube along curve 4, which stays: radius 1, tapering to 0.5 at
 //!                        the end of an open curve; flat caps unless `round`; closed curves: one radius)
+//! sweep 4 5 6 [at 0,0.3,1] [up 0,0,1] [smooth]   (closed sections 5, 6 dragged along
+//!                        path 4, all kept. Sections are drawn on the Top plane around 0,0
+//!                        as seen looking along the path: +x to its right, +y up. Several
+//!                        blend span by span, exact at each; `smooth` fits one surface)
+//! loft 5 6 7            (a smooth solid through closed curves where they are, in order)
 //! array 5 0,0 60 [90] [x|y|z]   (polar array: 60 copies of 5 around 0,0, about Z unless
 //!                        given; all the way around, or spread over 90°. Solids become one
 //!                        live array object; curves get separate copies. `explode` splits it.)
@@ -70,6 +75,8 @@ pub enum Command {
     /// `back`: also this far the other way (two-sided), 0 for one side.
     Extrude { ids: Vec<ObjectId>, distance: f64, back: f64 },
     Delete(Vec<ObjectId>),
+    /// Rename objects (shown in the app, and the part names in a STEP).
+    Name { ids: Vec<ObjectId>, name: String },
     Trim { id: ObjectId, near: DVec3 },
     Join(Vec<ObjectId>),
     Explode(Vec<ObjectId>),
@@ -110,6 +117,12 @@ pub enum Command {
     AddSolid(SolidRecipe),
     /// A pipe along a curve (the curve is kept).
     Pipe { id: ObjectId, radius: f64, end_radius: Option<f64>, cap: crate::doc::PipeCap },
+    /// Closed sections swept along a path (all kept). Sections are drawn on
+    /// the Top plane around 0,0 as seen looking along the path: +x to its
+    /// right, +y up. `at`: where each sits, 0 (start) to 1 (end) by length.
+    Sweep { path: ObjectId, sections: Vec<ObjectId>, at: Option<Vec<f64>>, up: Option<DVec3>, smooth: bool },
+    /// A smooth solid through closed curves where they are, in order (kept).
+    Loft { ids: Vec<ObjectId> },
     /// A flat shape rolled onto the tube a circle stands for: a cutter
     /// `depth` deep (default a quarter of the radius), or with `as_curve`
     /// the rolled curve itself. The shape is kept.
@@ -131,7 +144,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "offset", "wrap", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "sweep", "loft", "offset", "wrap", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete", "name"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -281,6 +294,35 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             ensure!(!radii.is_empty() && radii.len() <= 2, "pipe takes a radius, and for an open curve an end radius");
             ensure!(radii.iter().all(|r| *r > 0.0), "radius must be positive");
             Command::Pipe { id, radius: radii[0], end_radius: radii.get(1).copied(), cap }
+        }
+        "sweep" => {
+            // sweep <path> <section> ... [at 0,0.2,1] [up x,y,z] [smooth]
+            let smooth = args.iter().any(|a| a.eq_ignore_ascii_case("smooth"));
+            let mut args: Vec<&str> = args.iter().copied().filter(|a| !a.eq_ignore_ascii_case("smooth")).collect();
+            let mut at = None;
+            let mut up = None;
+            while let Some(k) = args.iter().position(|a| a.eq_ignore_ascii_case("at") || a.eq_ignore_ascii_case("up")) {
+                let v = *args.get(k + 1).ok_or_else(|| anyhow!("`{}` needs a value: sweep <path> <section> ... at 0,0.5,1 up 0,0,1", args[k]))?;
+                if args[k].eq_ignore_ascii_case("at") {
+                    let ts = v.split(',').map(|t| t.trim().parse::<f64>().with_context(|| format!("`{t}` isn't a place along the path (0 to 1)"))).collect::<anyhow::Result<Vec<_>>>()?;
+                    ensure!(ts.iter().all(|t| (0.0..=1.0).contains(t)), "places along the path run from 0 (start) to 1 (end)");
+                    ensure!(ts.windows(2).all(|w| w[1] > w[0]), "places along the path must increase");
+                    at = Some(ts);
+                } else {
+                    up = Some(parse_point(v)?);
+                }
+                args.drain(k..k + 2);
+            }
+            ensure!(args.len() >= 2, "sweep needs a path and at least one closed section: sweep <path> <section> ... [at 0,1] [up x,y,z]");
+            let ids = args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            if let Some(ts) = &at {
+                ensure!(ts.len() == ids.len() - 1, "give one place per section ({} sections, {} places)", ids.len() - 1, ts.len());
+            }
+            Command::Sweep { path: ids[0], sections: ids[1..].to_vec(), at, up, smooth }
+        }
+        "loft" => {
+            ensure!(args.len() >= 2, "loft needs at least two closed curves: loft <curve> <curve> ...");
+            Command::Loft { ids: args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()? }
         }
         "wrap" => {
             // wrap <shape> <circle> [depth] [at <degrees>] [curve], or with
@@ -524,6 +566,16 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             ensure!(!args.is_empty(), "delete needs at least one object id");
             Command::Delete(args.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?)
         }
+        // `name 3 Top cap`, or several at once: `name 3 4 5 / Engraving`.
+        "name" | "rename" => {
+            let (ids, words): (&[&str], &[&str]) = match args.iter().position(|a| *a == "/") {
+                Some(at) => (&args[..at], &args[at + 1..]),
+                None => (args.get(..1).unwrap_or(&[]), args.get(1..).unwrap_or(&[])),
+            };
+            let name = words.join(" ");
+            ensure!(!ids.is_empty() && !name.trim().is_empty(), "name needs an object and a name: name <id> <name>, or name <id> <id> ... / <name>");
+            Command::Name { ids: ids.iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<_>>()?, name: name.trim().to_string() }
+        }
         other => bail!("unknown command `{other}`. Try: {}", COMMAND_NAMES.join(", ")),
     })
 }
@@ -708,6 +760,61 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             // The curve stays, to pipe again or reuse.
             Ok(Outcome::Created(doc.add("Pipe", ObjectKind::Solid { recipe })))
         }
+        Command::Sweep { path: path_id, sections, at, up, smooth } => {
+            let path = curve_of(doc, path_id)?.clone();
+            let n = sections.len();
+            let ts = at.unwrap_or_else(|| match n {
+                1 => vec![0.0],
+                _ if path.is_closed() => (0..n).map(|k| k as f64 / n as f64).collect(),
+                _ => (0..n).map(|k| k as f64 / (n - 1) as f64).collect(),
+            });
+            if !path.is_closed() && n >= 2 {
+                ensure!(ts[0] < 1e-9 && ts[n - 1] > 1.0 - 1e-9, "on an open path the first section goes at 0 and the last at 1");
+            }
+            let pts = path.sample(0.001);
+            ensure!(pts.len() >= 2, "the path is too short");
+            let up = match up {
+                Some(u) => Some(u.try_normalize().ok_or_else(|| anyhow!("up can't be 0,0,0"))?),
+                None => flat_normal(&pts),
+            };
+            let mut drawn = Vec::with_capacity(n);
+            for id in &sections {
+                let c = curve_of(doc, *id)?;
+                ensure!(c.is_closed(), "sweep sections must be closed curves (object {id} isn't)");
+                drawn.push(c.clone());
+            }
+            // Blending sections must match up (same segment count, same start).
+            if n > 1 {
+                drawn = match_sections(&drawn)?;
+            }
+            let mut placed = Vec::with_capacity(n);
+            let mut spots = Vec::with_capacity(n);
+            for (c, t) in drawn.iter().zip(&ts) {
+                let (p, tangent) = along(&pts, *t);
+                // Up square to the path here; with no fixed up, world Z (or Y
+                // where the path runs vertically).
+                let u0 = up.unwrap_or(DVec3::Z);
+                let u0 = if u0.cross(tangent).length() < 1e-6 { DVec3::Y } else { u0 };
+                let u = (u0 - tangent * u0.dot(tangent)).normalize();
+                let right = tangent.cross(u);
+                // Drawn on the Top plane around 0,0: x to the right, y up.
+                let z0 = c.sample(0.5)[0].z;
+                let m = glam::DMat3::from_cols(right, u, -tangent);
+                let x = crate::xform::Xform { m, t: p - m * DVec3::new(0.0, 0.0, z0) };
+                placed.push(c.transformed(&x));
+                spots.push(p);
+            }
+            let recipe = SolidRecipe::Sweep { path, sections: placed, at: spots, up, smooth };
+            crate::kernel::build(&recipe).map_err(|e| anyhow!("{e}"))?;
+            Ok(Outcome::Created(doc.add("Sweep", ObjectKind::Solid { recipe })))
+        }
+        Command::Loft { ids } => {
+            let sections = ids.iter().map(|id| curve_of(doc, *id).cloned()).collect::<anyhow::Result<Vec<_>>>()?;
+            ensure!(sections.iter().all(|c| c.is_closed()), "loft sections must be closed curves");
+            let recipe = SolidRecipe::Loft { sections };
+            crate::kernel::build(&recipe).map_err(|e| anyhow!("{e}"))?;
+            Ok(Outcome::Created(doc.add("Loft", ObjectKind::Solid { recipe })))
+        }
         Command::AddSolid(recipe) => {
             crate::kernel::build(&recipe).map_err(|e| anyhow!("kernel couldn't build it: {e}"))?;
             let prefix = match &recipe {
@@ -720,6 +827,8 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Ellipsoid { .. } => "Ellipsoid",
                 SolidRecipe::Revolve { .. } => "Revolve",
                 SolidRecipe::Pipe { .. } => "Pipe",
+                SolidRecipe::Sweep { .. } => "Sweep",
+                SolidRecipe::Loft { .. } => "Loft",
                 SolidRecipe::WrapOutline { .. } => "Wrap",
                 SolidRecipe::Array { .. } => "Array",
                 SolidRecipe::Group { .. } => "Group",
@@ -1111,6 +1220,17 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             }
             Ok(Outcome::Deleted(ids))
         }
+        Command::Name { ids, name } => {
+            for id in &ids {
+                ensure!(doc.get(*id).is_some(), "no object {id}");
+            }
+            for id in &ids {
+                if let Some(o) = doc.get_mut(*id) {
+                    o.name = name.clone();
+                }
+            }
+            Ok(Outcome::Modified(ids))
+        }
     }
 }
 
@@ -1323,6 +1443,129 @@ fn parse_id(s: &str, doc: &Document) -> anyhow::Result<ObjectId> {
     s.trim_start_matches('#').parse().with_context(|| format!("`{s}` is not an object id"))
 }
 
+/// Sweep sections drawn on the Top plane, made to match for blending: each
+/// runs counter-clockwise, has as many segments as the busiest one, and
+/// starts at the corner facing the busiest one's first corner. A circle is
+/// cut into arcs where the busiest section has its corners, so a circle
+/// blending into a D shape meets the D's corners instead of twisting.
+fn match_sections(sections: &[Curve]) -> anyhow::Result<Vec<Curve>> {
+    use crate::curves::{Seg, segments};
+    let flat = |p: DVec3| glam::DVec2::new(p.x, p.y);
+    let centroid = |segs: &[Seg]| {
+        let pts: Vec<DVec3> = segs.iter().flat_map(|s| s.sample(0.01).into_iter().map(|(_, p)| p)).collect();
+        pts.iter().fold(DVec3::ZERO, |a, p| a + *p) / pts.len().max(1) as f64
+    };
+    let area = |segs: &[Seg]| {
+        let pts: Vec<DVec3> = segs.iter().flat_map(|s| s.sample(0.01).into_iter().map(|(_, p)| p)).collect();
+        pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f64>()
+    };
+    let angle_of = |c: DVec3, p: DVec3| {
+        let d = flat(p - c);
+        d.y.atan2(d.x)
+    };
+    let gap = |a: f64, b: f64| {
+        let d = (a - b).rem_euclid(std::f64::consts::TAU);
+        d.min(std::f64::consts::TAU - d)
+    };
+    // Counter-clockwise loops of segments.
+    let mut loops: Vec<Vec<Seg>> = sections
+        .iter()
+        .map(|c| {
+            let mut segs = segments(c);
+            if area(&segs) < 0.0 {
+                segs = segs.iter().rev().map(|s| s.reversed()).collect();
+            }
+            segs
+        })
+        .collect();
+    let is_circle = |segs: &[Seg]| matches!(segs, [Seg::Circle { .. }]);
+    let busiest = (0..loops.len()).max_by_key(|&k| if is_circle(&loops[k]) { 0 } else { loops[k].len() }).unwrap();
+    let n = if is_circle(&loops[busiest]) { 4 } else { loops[busiest].len().max(2) };
+    let rc = centroid(&loops[busiest]);
+    let ref_angles: Vec<f64> = if is_circle(&loops[busiest]) {
+        (0..n).map(|k| k as f64 * std::f64::consts::TAU / n as f64).collect()
+    } else {
+        loops[busiest].iter().map(|s| angle_of(rc, s.start())).collect()
+    };
+    for segs in loops.iter_mut() {
+        if let [Seg::Circle { center, radius, .. }] = segs.as_slice() {
+            // Arcs from corner direction to corner direction.
+            let (c, r) = (*center, *radius);
+            let at = |a: f64| c + DVec3::new(a.cos(), a.sin(), 0.0) * r;
+            *segs = (0..n)
+                .map(|k| {
+                    let (a0, mut a1) = (ref_angles[k], ref_angles[(k + 1) % n]);
+                    while a1 <= a0 {
+                        a1 += std::f64::consts::TAU;
+                    }
+                    Seg::Arc { start: at(a0), mid: at(0.5 * (a0 + a1)), end: at(a1) }
+                })
+                .collect();
+            continue;
+        }
+        // Split at the reference corners' directions this loop lacks.
+        let c = centroid(segs);
+        while segs.len() < n {
+            let have: Vec<f64> = segs.iter().map(|s| angle_of(c, s.start())).collect();
+            let missing = ref_angles
+                .iter()
+                .copied()
+                .max_by(|a, b| {
+                    let da = have.iter().map(|h| gap(*a, *h)).fold(f64::MAX, f64::min);
+                    let db = have.iter().map(|h| gap(*b, *h)).fold(f64::MAX, f64::min);
+                    da.total_cmp(&db)
+                })
+                .unwrap();
+            let (k, u) = segs
+                .iter()
+                .enumerate()
+                .flat_map(|(k, s)| s.sample(0.002).into_iter().map(move |(u, p)| (k, u, p)))
+                .filter(|(_, u, _)| *u > 1e-3 && *u < 1.0 - 1e-3)
+                .min_by(|a, b| gap(angle_of(c, a.2), missing).total_cmp(&gap(angle_of(c, b.2), missing)))
+                .map(|(k, u, _)| (k, u))
+                .ok_or_else(|| anyhow!("couldn't match the sweep sections up"))?;
+            let s = segs[k];
+            segs.splice(k..=k, [s.sub(0.0, u), s.sub(u, 1.0)]);
+        }
+        ensure!(segs.len() == n, "sweep sections have different numbers of corners ({} and {n}); give the simpler one corners too", segs.len());
+        // Start at the corner facing the reference's first.
+        let first = (0..n).min_by(|&a, &b| gap(angle_of(c, segs[a].start()), ref_angles[0]).total_cmp(&gap(angle_of(c, segs[b].start()), ref_angles[0]))).unwrap();
+        segs.rotate_left(first);
+    }
+    Ok(loops.into_iter().map(|segs| Curve::PolyCurve { segs }).collect())
+}
+
+/// The point and direction `t` of the way along a sampled path (by length).
+fn along(pts: &[DVec3], t: f64) -> (DVec3, DVec3) {
+    let total: f64 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut left = (t * total).clamp(0.0, total);
+    let last = pts.len() - 2;
+    for (k, w) in pts.windows(2).enumerate() {
+        let len = w[0].distance(w[1]);
+        if len > 0.0 && (left <= len || k == last) {
+            return (w[0].lerp(w[1], (left / len).min(1.0)), (w[1] - w[0]) / len);
+        }
+        left -= len;
+    }
+    (pts[last + 1], (pts[last + 1] - pts[last]).normalize_or_zero())
+}
+
+/// The normal of the plane a sampled path lies in (pointing up, +Z side
+/// first), or none if it isn't flat or is a straight line.
+fn flat_normal(pts: &[DVec3]) -> Option<DVec3> {
+    let a = pts[0];
+    let b = *pts.iter().max_by(|p, q| p.distance(a).total_cmp(&q.distance(a)))?;
+    let c = *pts.iter().max_by(|p, q| (**p - a).cross(b - a).length().total_cmp(&(**q - a).cross(b - a).length()))?;
+    let mut n = (b - a).cross(c - a).try_normalize()?;
+    if pts.iter().any(|p| (*p - a).dot(n).abs() > 1e-6) {
+        return None;
+    }
+    if n.z < -1e-9 || (n.z.abs() <= 1e-9 && (n.y < -1e-9 || (n.y.abs() <= 1e-9 && n.x < 0.0))) {
+        n = -n;
+    }
+    Some(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1330,6 +1573,25 @@ mod tests {
     fn run(doc: &mut Document, s: &str) -> anyhow::Result<Outcome> {
         let c = parse(s, doc)?;
         apply(c, doc)
+    }
+
+    #[test]
+    fn named_parts_keep_their_names_in_a_step() {
+        let mut d = Document::new();
+        run(&mut d, "box 0,0 10,10 5").unwrap(); // 1
+        run(&mut d, "cylinder 20,0 3 8").unwrap(); // 2
+        run(&mut d, "cylinder 30,0 3 8").unwrap(); // 3
+        run(&mut d, "name 1 Top cap").unwrap();
+        run(&mut d, "name 2 3 / Engraving").unwrap();
+        assert_eq!(d.get(1).unwrap().name, "Top cap");
+        assert_eq!(d.get(3).unwrap().name, "Engraving");
+        assert!(run(&mut d, "name 1").is_err());
+        let path = std::env::temp_dir().join(format!("kerf-named-{}.step", std::process::id()));
+        assert_eq!(crate::kernel::export(&d, &path).unwrap(), 3);
+        let step = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(step.contains("PRODUCT('Top cap'"), "{}", step.lines().filter(|l| l.contains("PRODUCT(")).collect::<Vec<_>>().join("\n"));
+        assert_eq!(step.matches("PRODUCT('Engraving'").count(), 2);
     }
 
     #[test]
@@ -1862,6 +2124,72 @@ mod tests {
         run(&mut d, "rect 30,0 40,10").unwrap();
         let rc = d.last_id().unwrap();
         assert!(run(&mut d, &format!("chamfer {rc} 2,1 40,10")).unwrap_err().to_string().contains("solid edges"));
+    }
+
+    #[test]
+    fn sweeps_and_lofts() {
+        use std::f64::consts::PI;
+        let one = |cmds: &[&str]| {
+            let mut d = Document::new();
+            run_batch(&mut d, &cmds.iter().map(|c| c.to_string()).collect::<Vec<_>>()).map(|_| d)
+        };
+        let shape = |d: &Document| match &d.objects.last().unwrap().kind {
+            ObjectKind::Solid { recipe } => crate::kernel::build(recipe).unwrap(),
+            _ => panic!("not a solid"),
+        };
+        let bbox = |d: &Document| match &d.objects.last().unwrap().kind {
+            ObjectKind::Solid { recipe } => crate::kernel::tessellate_recipe(recipe).unwrap(),
+            _ => panic!("not a solid"),
+        };
+        // One section: a 2 x 2 square along a half circle of radius 20.
+        let d = one(&["arc 20,0 0,20 -20,0", "rect -1,-1 1,1", "sweep $1 $2"]).unwrap();
+        assert!((shape(&d).volume() - 4.0 * PI * 20.0).abs() < 0.05);
+        assert_eq!(d.objects.len(), 3, "the path and section stay");
+        // A closed path makes a ring.
+        let d = one(&["circle 0,0 20", "rect -1,-1 1,1", "sweep $1 $2"]).unwrap();
+        assert!((shape(&d).volume() - 4.0 * 2.0 * PI * 20.0).abs() < 0.1);
+        // Round into a D and back: different edge counts match up, and the D
+        // span between two D sections is exact (no bulge past 2.3 tall).
+        let d = one(&[
+            "line 0,0,1.15 30,0,1.15",
+            "circle 0,0 1.15",
+            "polyline -1.25,-1.15 0,-1.15 0,1.15 -1.25,1.15 close",
+            "sweep $1 $2 $3 $3 $2 at 0,0.3,0.7,1",
+        ])
+        .unwrap();
+        let t = bbox(&d);
+        assert!(t.max[2] <= 2.3 + 1e-3 && t.min[2] >= -1e-3, "z {:?}..{:?}", t.min, t.max);
+        assert!(t.max[1] <= 1.25 + 1e-3, "the D's flat side stays put: {:?}", t.max);
+        // `smooth` fits one surface through all the sections instead.
+        assert!(one(&["line 0,0 30,0", "circle 0,0 1", "circle 0,0 2", "sweep $1 $2 $3 $2 smooth"]).is_ok());
+        // Mistakes say so.
+        assert!(one(&["line 0,0 30,0", "line 0,0 1,1", "sweep $1 $2"]).is_err(), "open section");
+        assert!(one(&["line 0,0 30,0", "circle 0,0 1", "circle 0,0 2", "sweep $1 $2 $3 at 0.2,1"]).is_err(), "open path ends");
+        assert!(one(&["line 0,0 30,0", "circle 0,0 1", "sweep $1 $2 at 0,1"]).is_err(), "one place per section");
+        // A loft from a 10 x 10 square up to a circle 10 above.
+        let d = one(&["rect -5,-5 5,5", "circle 0,0,10 3", "loft $1 $2"]).unwrap();
+        let v = shape(&d).volume();
+        assert!(v > PI * 9.0 * 10.0 && v < 1000.0, "loft volume {v}");
+        assert!(one(&["rect -5,-5 5,5", "loft $1"]).is_err());
+    }
+
+    #[test]
+    fn filleted_solids_survive_turns_and_moves() {
+        // A ring with a filleted inner edge, turned and moved: the fillet's
+        // edge is found again on the moved ring (it used to be lost to the
+        // rough edge polylines shifting).
+        let mut d = Document::new();
+        let cmds = [
+            "polyline 0,-20,2 0,-18,2 0,-18,0 0,-20,0 close",
+            "revolve $1 0,0,0 0,0,1",
+            "fillet $2 0.4 0,-18,2",
+            "rotate $2 0,20,1 -30 x",
+            "move $2 3.3,1.7,0.2",
+            "rotate $2 5,5 17",
+        ];
+        run_batch(&mut d, &cmds.iter().map(|c| c.to_string()).collect::<Vec<_>>()).unwrap();
+        let ObjectKind::Solid { recipe } = &d.objects.last().unwrap().kind else { panic!() };
+        crate::kernel::build(recipe).unwrap();
     }
 
     #[test]

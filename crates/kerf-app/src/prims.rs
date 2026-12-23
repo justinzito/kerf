@@ -452,6 +452,12 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
             }
             out.push(pts);
         }
+        // The path and its sections; a loft's sections.
+        SolidRecipe::Sweep { path, sections, .. } => {
+            out.push(path.sample(0.02));
+            out.extend(sections.iter().map(|c| c.sample(0.02)));
+        }
+        SolidRecipe::Loft { sections } => out.extend(sections.iter().map(|c| c.sample(0.02))),
         SolidRecipe::Torus { center, normal, major, minor } => {
             let n = normal.normalize();
             out.push(circle(*center, n, major + minor));
