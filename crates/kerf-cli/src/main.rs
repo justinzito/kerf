@@ -259,6 +259,10 @@ Moving and copying
   delete <id> ...
   name <id> <name>                    name <id> <id> ... / <name>   (shown in the app; the part
                                        names in a STEP export)
+  layer new <name>                    layer rename <layer> <name>   layer color <layer> red|#RRGGBB|r,g,b
+  layer show|hide|lock|unlock <layer> layer current <layer>         layer move <id> ... / <layer>
+  layer delete <layer>                (a layer is its id or name; new objects go on the current layer;
+                                       results stay on their source's layer; deleting moves its objects up)
 
 Points: x,y (z = 0) or x,y,z. Ids: a number, or last.
 In one `run` / `send` / `try`: $1, $2 ... are the objects made earlier in it, $last the latest.";

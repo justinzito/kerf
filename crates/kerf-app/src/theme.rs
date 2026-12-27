@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 pub const BG: Color32 = Color32::WHITE;
 pub const VIEWPORT_BG: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA);
+/// The viewport background as a renderer color (locked layers fade toward it).
+pub const VIEWPORT_BG_RGB: [f32; 4] = rgb(0xFA, 0xFA, 0xFA);
 pub const DIVIDER: Color32 = Color32::from_rgb(0xD6, 0xD2, 0xCA);
 pub const BORDER: Color32 = Color32::from_rgb(0xE6, 0xE6, 0xE6);
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(0xDA, 0xDA, 0xDA);

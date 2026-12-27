@@ -247,6 +247,10 @@ pub struct KerfApp {
     pick_menu: Option<PickMenu>,
     /// What the Select tool picks: all, curves only or solids only.
     select_filter: SelectFilter,
+    /// Layers dropdown: the layer being renamed and its text so far.
+    layer_rename: Option<(kerf_core::LayerId, String)>,
+    /// Layers dropdown: the layer whose color swatches are showing.
+    layer_palette: Option<kerf_core::LayerId>,
     /// The menu was opened by holding the button: releasing over an item picks it.
     prim_menu_held: bool,
     draft: Draft,
@@ -424,6 +428,8 @@ impl KerfApp {
             prim_menu: None,
             pick_menu: None,
             select_filter: SelectFilter::All,
+            layer_rename: None,
+            layer_palette: None,
             prim_menu_held: false,
             draft: Draft::default(),
             draft_redo: Vec::new(),
@@ -2242,7 +2248,9 @@ impl KerfApp {
                 }));
             }
             if i.consume_key(cmd, Key::A) && !typing {
-                actions.push(Box::new(|s| s.selection = s.doc.objects.iter().filter(|o| s.select_filter.allows(&o.kind)).map(|o| o.id).collect()));
+                actions.push(Box::new(|s| {
+                    s.selection = s.doc.objects.iter().filter(|o| s.select_filter.allows(&o.kind) && s.doc.is_pickable(o)).map(|o| o.id).collect()
+                }));
             }
             if typing {
                 return;
@@ -2972,6 +2980,8 @@ impl KerfApp {
                 {
                     self.modes[self.active] = modes[i];
                 }
+                ui.add_space(8.0);
+                self.layers_button(ui);
                 ui.add_space(4.0);
                 if SHOW_ORTHO_TOGGLE && IconButton::new(Icon::Ortho, "Ortho: lock to plane axes").active(self.snaps.ortho).show(ui).clicked() {
                     self.snaps.ortho = !self.snaps.ortho;
@@ -3017,6 +3027,157 @@ impl KerfApp {
                 }
             });
         });
+    }
+
+    /// The layers dropdown in the top bar: the current layer's color and
+    /// name; the popup lists every layer (color, name, eye, lock, delete),
+    /// moves the selection, and makes new ones. Every change is a command,
+    /// so it undoes and `kerf send` can do the same.
+    fn layers_button(&mut self, ui: &mut egui::Ui) {
+        use kerf_core::command::{Command as C, LayerOp, LAYER_COLORS};
+        self.doc.ensure_layers();
+        let c32 = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+        let current = self.doc.layer(self.doc.current_layer).cloned().unwrap_or_else(|| self.doc.layers[0].clone());
+        let label = if current.name.chars().count() > 18 { current.name.chars().take(17).chain(['…']).collect() } else { current.name.clone() };
+        let galley = ui.painter().layout_no_wrap(label, FontId::proportional(12.0), theme::TEXT);
+        let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 46.0, 28.0), Sense::click());
+        let resp = resp.on_hover_text("Layers");
+        ui.painter().rect_filled(rect, 7, if resp.hovered() { theme::HOVER } else { theme::SEGMENTED });
+        ui.painter().circle_filled(rect.left_center() + vec2(13.0, 0.0), 5.0, c32(current.color));
+        ui.painter().galley(Pos2::new(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0), galley, theme::TEXT);
+        icons::paint(ui.painter(), Rect::from_center_size(rect.right_center() - vec2(11.0, 0.0), vec2(10.0, 10.0)), Icon::Chevron, theme::MUTED, 1.5);
+
+        let mut cmds: Vec<C> = Vec::new();
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(260.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            // The selection: move it to a layer.
+            if !self.selection.is_empty() {
+                let n = self.selection.len();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{n} item{} selected", if n == 1 { "" } else { "s" })).size(12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("move-to-layer").selected_text("Move to…").width(110.0).show_ui(ui, |ui| {
+                            for l in &self.doc.layers {
+                                if ui.selectable_label(false, &l.name).clicked() {
+                                    cmds.push(C::Layer(LayerOp::Move { ids: self.selection.iter().copied().collect(), layer: l.id }));
+                                }
+                            }
+                        });
+                    });
+                });
+                ui.separator();
+            }
+            let many = self.doc.layers.len() > 1;
+            for l in self.doc.layers.clone() {
+                let is_current = l.id == self.doc.current_layer;
+                let (row, row_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                if is_current {
+                    ui.painter().rect_filled(row, 6, theme::ACCENT_SOFT);
+                } else if row_resp.hovered() {
+                    ui.painter().rect_filled(row, 6, theme::HOVER);
+                }
+                let mut x = row.left() + 6.0;
+                let mut place = |w: f32| {
+                    let r = Rect::from_min_size(Pos2::new(x, row.top() + 2.0), vec2(w, 24.0));
+                    x += w + 2.0;
+                    r
+                };
+                // Color dot: opens the swatches under the row.
+                let dot = place(22.0);
+                let dot_resp = ui.interact(dot, ui.scope_id().with(("layer-dot", l.id)), Sense::click()).on_hover_text("Color");
+                ui.painter().circle_filled(dot.center(), 6.0, c32(l.color));
+                if dot_resp.clicked() {
+                    self.layer_palette = if self.layer_palette == Some(l.id) { None } else { Some(l.id) };
+                }
+                // Name, or the rename field.
+                let right_w = 3.0 * 26.0;
+                let name_rect = Rect::from_min_max(Pos2::new(x, row.top() + 2.0), Pos2::new(row.right() - right_w - 6.0, row.bottom() - 2.0));
+                match &mut self.layer_rename {
+                    Some((id, text)) if *id == l.id => {
+                        let edit = ui.put(name_rect, egui::TextEdit::singleline(text).font(FontId::proportional(12.0)));
+                        edit.request_focus();
+                        if edit.lost_focus() {
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !text.trim().is_empty() && text.trim() != l.name {
+                                cmds.push(C::Layer(LayerOp::Rename { layer: l.id, name: text.trim().to_string() }));
+                            }
+                            self.layer_rename = None;
+                        }
+                    }
+                    _ => {
+                        let color = if l.visible { theme::TEXT } else { theme::MUTED };
+                        let font = if is_current { FontId::new(12.0, theme::medium()) } else { FontId::proportional(12.0) };
+                        ui.painter().text(name_rect.left_center(), Align2::LEFT_CENTER, &l.name, font, color);
+                        let name_resp = ui.interact(name_rect, ui.scope_id().with(("layer-name", l.id)), Sense::click());
+                        if name_resp.double_clicked() {
+                            self.layer_rename = Some((l.id, l.name.clone()));
+                        } else if name_resp.clicked() && !is_current {
+                            cmds.push(C::Layer(LayerOp::Current { layer: l.id }));
+                        }
+                        name_resp.on_hover_text(if is_current { "Current layer. Double-click to rename" } else { "Click to make current. Double-click to rename" });
+                    }
+                }
+                // Eye, lock, delete.
+                let icon_btn = |slot: usize, icon: Icon, tip: &str, enabled: bool| -> bool {
+                    let r = Rect::from_center_size(Pos2::new(row.right() - 6.0 - 13.0 - 26.0 * (2 - slot) as f32, row.center().y), vec2(24.0, 24.0));
+                    let resp = ui.interact(r, ui.scope_id().with(("layer-btn", l.id, slot)), if enabled { Sense::click() } else { Sense::hover() }).on_hover_text(tip);
+                    if resp.hovered() && enabled {
+                        ui.painter().rect_filled(r, 5, theme::BORDER);
+                    }
+                    icons::paint(ui.painter(), r.shrink(5.0), icon, if enabled { theme::TEXT } else { theme::DISABLED }, 1.5);
+                    resp.clicked()
+                };
+                if icon_btn(0, if l.visible { Icon::Eye } else { Icon::EyeOff }, if l.visible { "Hide" } else { "Show" }, true) {
+                    cmds.push(C::Layer(LayerOp::Show { layer: l.id, on: !l.visible }));
+                }
+                if icon_btn(1, if l.locked { Icon::Lock } else { Icon::Unlock }, if l.locked { "Unlock" } else { "Lock" }, true) {
+                    cmds.push(C::Layer(LayerOp::Lock { layer: l.id, on: !l.locked }));
+                }
+                if icon_btn(2, Icon::Trash, if many { "Delete (its objects move to the layer above)" } else { "A document keeps at least one layer" }, many) {
+                    cmds.push(C::Layer(LayerOp::Delete { layer: l.id }));
+                }
+                if row_resp.clicked() && !is_current {
+                    cmds.push(C::Layer(LayerOp::Current { layer: l.id }));
+                }
+                // The palette, under its row.
+                if self.layer_palette == Some(l.id) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(30.0);
+                        for (name, c) in LAYER_COLORS {
+                            let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                            ui.painter().circle_filled(r.center(), 7.0, c32(c));
+                            if c == l.color {
+                                ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(1.5, theme::ACCENT));
+                            }
+                            if resp.on_hover_text(name).clicked() {
+                                cmds.push(C::Layer(LayerOp::Color { layer: l.id, color: c }));
+                                self.layer_palette = None;
+                            }
+                        }
+                    });
+                }
+            }
+            ui.separator();
+            if ui.button("+ New layer").clicked() {
+                let mut k = self.doc.layers.len() + 1;
+                while self.doc.layers.iter().any(|l| l.name.eq_ignore_ascii_case(&format!("Layer {k}"))) {
+                    k += 1;
+                }
+                cmds.push(C::Layer(LayerOp::New { name: format!("Layer {k}") }));
+            }
+        });
+        // The name and its row can both report one click.
+        cmds.dedup();
+        let made_layer = cmds.iter().any(|c| matches!(c, C::Layer(LayerOp::New { .. })));
+        for c in cmds {
+            self.run(c);
+        }
+        // A new layer opens for naming straight away.
+        if made_layer {
+            if let Some(l) = self.doc.layers.last() {
+                self.layer_rename = Some((l.id, l.name.clone()));
+            }
+        }
     }
 
     fn command_box(&mut self, ui: &mut egui::Ui) {
@@ -3318,7 +3479,7 @@ impl KerfApp {
         // Does the solid preview build at this size? (cached by recipe)
         self.edge_preview_bad = match (self.edge_recipe(), &self.edge_pick) {
             (Some(recipe), Some((id, _))) => {
-                let obj = kerf_core::Object { id: *id, name: String::new(), kind: ObjectKind::Solid { recipe } };
+                let obj = kerf_core::Object { id: *id, name: String::new(), kind: ObjectKind::Solid { recipe }, layer: 0 };
                 !matches!(self.preview_cache.get(&obj), Some(Ok(_)))
             }
             _ => false,
@@ -3510,6 +3671,7 @@ impl KerfApp {
                         .doc
                         .objects
                         .iter()
+                        .filter(|o| self.doc.is_visible(o))
                         .filter_map(|o| match &o.kind {
                             ObjectKind::Curve { curve } => Some(curve.clone()),
                             _ => None,
@@ -4606,7 +4768,7 @@ impl KerfApp {
 
     /// Whether the Select filter lets this object be picked.
     fn selectable(&self, id: ObjectId) -> bool {
-        self.doc.get(id).is_some_and(|o| self.select_filter.allows(&o.kind))
+        self.doc.get(id).is_some_and(|o| self.select_filter.allows(&o.kind) && self.doc.is_pickable(o))
     }
 
     /// The pick list: objects under the click. The nearest is already
@@ -5846,6 +6008,8 @@ impl KerfApp {
                 "dirty": self.dirty,
                 "note": note,
                 "objects": objects,
+                "layers": self.doc.layers,
+                "current_layer": self.doc.current_layer,
             },
             "units": "mm",
             "grid": { "minor_spacing": self.grid.minor, "major_every": 10, "adaptive": self.grid.adaptive, "snap": self.snaps.grid },
@@ -6160,6 +6324,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("grip", "move a curve's control point", "grip <curve> <index> x,y", None),
             e("delete", "delete objects", "delete <id> …", None),
             e("name", "name objects (parts in a STEP)", "name <id> <name>  |  name <id> … / <name>", None),
+            e("layer", "layers: new, rename, color, show/hide, lock, current, move, delete", "layer new <name> | move <ids> / <layer> | hide <layer> …", None),
             e("annotate", "mark up the views", "", Some(Tool::Annotate)),
             e("measure", "distances, angles, edge lengths and radii", "", Some(Tool::Measure)),
             e("select", "select tool", "", Some(Tool::Select)),
@@ -6312,6 +6477,11 @@ impl eframe::App for KerfApp {
         egui::Panel::left("tools").exact_size(52.0).resizable(false).frame(egui::Frame::new().fill(theme::BG)).show_separator_line(false).show(ui, |ui| {
             self.left_bar(ui)
         });
+        // Hidden or locked objects can't stay selected.
+        if self.selection.iter().any(|id| self.doc.get(*id).is_some_and(|o| !self.doc.is_pickable(o))) {
+            let doc = &self.doc;
+            self.selection.retain(|id| doc.get(*id).is_none_or(|o| doc.is_pickable(o)));
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui));
         self.primitive_menu(&ctx);
         self.pick_menu(&ctx);

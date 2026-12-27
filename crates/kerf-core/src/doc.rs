@@ -21,6 +21,41 @@ pub struct Document {
     /// on opening it. Carried along like `annotations`.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub views: serde_json::Value,
+    /// Layers, in list order. Files from before layers have none: they read
+    /// as one "Default" layer (see `ensure_layers`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
+    /// Where new objects go.
+    #[serde(default)]
+    pub current_layer: LayerId,
+}
+
+pub type LayerId = u64;
+
+/// A named layer: its objects can be hidden or locked together, and draw
+/// in its color.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: LayerId,
+    pub name: String,
+    /// sRGB.
+    pub color: [u8; 3],
+    #[serde(default = "yes")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// The first layer of a new document (and of files from before layers):
+/// the usual near-black lines.
+pub const DEFAULT_LAYER_COLOR: [u8; 3] = [0x1E, 0x1E, 0x1E];
+
+fn default_layer() -> Layer {
+    Layer { id: 1, name: "Default".into(), color: DEFAULT_LAYER_COLOR, visible: true, locked: false }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +63,13 @@ pub struct Object {
     pub id: ObjectId,
     pub name: String,
     pub kind: ObjectKind,
+    /// Its layer (0 in files from before layers: the first layer).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub layer: LayerId,
+}
+
+fn is_zero(v: &LayerId) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -345,14 +387,66 @@ pub const FILE_VERSION: u32 = 1;
 
 impl Document {
     pub fn new() -> Self {
-        Self { version: FILE_VERSION, next_id: 1, objects: Vec::new(), annotations: serde_json::Value::Null, views: serde_json::Value::Null }
+        Self {
+            version: FILE_VERSION,
+            next_id: 1,
+            objects: Vec::new(),
+            annotations: serde_json::Value::Null,
+            views: serde_json::Value::Null,
+            layers: vec![default_layer()],
+            current_layer: 1,
+        }
+    }
+
+    /// Give a document from before layers (or a hand-made one) its Default
+    /// layer, and point stray layer ids (0, or a deleted layer) at the first.
+    pub fn ensure_layers(&mut self) {
+        if self.layers.is_empty() {
+            self.layers.push(default_layer());
+        }
+        let first = self.layers[0].id;
+        let known = |id: LayerId, layers: &[Layer]| layers.iter().any(|l| l.id == id);
+        if !known(self.current_layer, &self.layers) {
+            self.current_layer = first;
+        }
+        let layers = self.layers.clone();
+        for o in &mut self.objects {
+            if !known(o.layer, &layers) {
+                o.layer = first;
+            }
+        }
     }
 
     pub fn add(&mut self, prefix: &str, kind: ObjectKind) -> ObjectId {
         let id = self.next_id.max(1);
         self.next_id = id + 1;
-        self.objects.push(Object { id, name: format!("{prefix} {id}"), kind });
+        let layer = if self.layer(self.current_layer).is_some() { self.current_layer } else { self.layers.first().map_or(0, |l| l.id) };
+        self.objects.push(Object { id, name: format!("{prefix} {id}"), kind, layer });
         id
+    }
+
+    pub fn layer(&self, id: LayerId) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+
+    pub fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
+        self.layers.iter_mut().find(|l| l.id == id)
+    }
+
+    /// The layer an object draws and behaves by (its own, else the first).
+    pub fn layer_of(&self, obj: &Object) -> Option<&Layer> {
+        self.layer(obj.layer).or(self.layers.first())
+    }
+
+    /// Drawn (its layer is shown).
+    pub fn is_visible(&self, obj: &Object) -> bool {
+        self.layer_of(obj).is_none_or(|l| l.visible)
+    }
+
+    /// Can be clicked, box-selected or edited by hand: shown and not locked.
+    /// Locked layers still draw and still snap.
+    pub fn is_pickable(&self, obj: &Object) -> bool {
+        self.layer_of(obj).is_none_or(|l| l.visible && !l.locked)
     }
 
     pub fn get(&self, id: ObjectId) -> Option<&Object> {
@@ -374,8 +468,9 @@ impl Document {
 
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)?;
-        let doc: Document = serde_json::from_str(&text)?;
+        let mut doc: Document = serde_json::from_str(&text)?;
         anyhow::ensure!(doc.version <= FILE_VERSION, "file version {} is newer than this kerf", doc.version);
+        doc.ensure_layers();
         Ok(doc)
     }
 

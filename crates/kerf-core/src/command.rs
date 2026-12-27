@@ -60,6 +60,8 @@
 //! torus 0,0 10 2        (center, ring radius, tube radius)
 //! extrude 3 20          (object id, or `last`; several ids extrude together, inner curves become holes)
 //! delete 3 4
+//! layer new Sketch      (also: rename <layer> <name>, color <layer> #RRGGBB|red..., show|hide|lock|unlock <layer>,
+//!                        current <layer>, move <ids> / <layer>, delete <layer>; a layer is its id or name)
 //! ```
 //! Points are `x,y` (z = 0, the Top construction plane) or `x,y,z`.
 
@@ -131,6 +133,22 @@ pub enum Command {
     Wrap { shapes: Vec<ObjectId>, circle: ObjectId, depth: Option<f64>, as_curve: bool, angle: f64 },
     /// A copy of a curve `distance` away, on the side `toward` is on (the curve is kept).
     Offset { id: ObjectId, distance: f64, toward: DVec3 },
+    /// Layers: create, rename, recolor, show/hide, lock, make current, move
+    /// objects onto one, delete.
+    Layer(LayerOp),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayerOp {
+    New { name: String },
+    Rename { layer: crate::doc::LayerId, name: String },
+    Color { layer: crate::doc::LayerId, color: [u8; 3] },
+    Show { layer: crate::doc::LayerId, on: bool },
+    Lock { layer: crate::doc::LayerId, on: bool },
+    Current { layer: crate::doc::LayerId },
+    Move { ids: Vec<ObjectId>, layer: crate::doc::LayerId },
+    /// Its objects move to the layer before it (or after, for the first).
+    Delete { layer: crate::doc::LayerId },
 }
 
 /// What a command did, for the status bar and CLI output.
@@ -144,7 +162,7 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "sweep", "loft", "offset", "wrap", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete", "name"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "sweep", "loft", "offset", "wrap", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete", "name", "layer"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     let mut words = input.split_whitespace();
@@ -295,6 +313,7 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
             ensure!(radii.iter().all(|r| *r > 0.0), "radius must be positive");
             Command::Pipe { id, radius: radii[0], end_radius: radii.get(1).copied(), cap }
         }
+        "layer" | "layers" => parse_layer(&args, doc)?,
         "sweep" => {
             // sweep <path> <section> ... [at 0,0.2,1] [up x,y,z] [smooth]
             let smooth = args.iter().any(|a| a.eq_ignore_ascii_case("smooth"));
@@ -582,8 +601,36 @@ pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
 
 /// Apply a command. Validates against the document; the kernel isn't touched
 /// here, so a bad profile is caught when the solid is built and shown.
+/// Run one command. Results of operations that replace objects (booleans,
+/// trims, joins) land on the layer of what they replaced; copies (copy, kept
+/// mirrors, arrays of curves) on their originals' layers; anything else new
+/// on the current layer.
 pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
+    if let Command::Layer(op) = cmd {
+        return apply_layer(op, doc);
+    }
+    doc.ensure_layers();
+    let sources: Vec<ObjectId> = match &cmd {
+        Command::Copy { ids, .. } | Command::Mirror { ids, keep: true, .. } | Command::Array { ids, .. } => ids.clone(),
+        _ => vec![],
+    };
+    let before: std::collections::HashMap<ObjectId, crate::doc::LayerId> = doc.objects.iter().map(|o| (o.id, o.layer)).collect();
+    let outcome = apply_inner(cmd, doc)?;
+    if let Outcome::Changed { created, deleted } = &outcome {
+        let from_replaced = deleted.iter().find_map(|id| before.get(id)).copied();
+        for (k, id) in created.iter().enumerate() {
+            let layer = from_replaced.or_else(|| (!sources.is_empty()).then(|| sources[k % sources.len()]).and_then(|s| before.get(&s).copied()));
+            if let (Some(layer), Some(o)) = (layer, doc.get_mut(*id)) {
+                o.layer = layer;
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn apply_inner(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
     match cmd {
+        Command::Layer(op) => apply_layer(op, doc),
         Command::AddCurve(curve) => Ok(Outcome::Created(add_curve(doc, curve))),
         Command::Wrap { shapes, circle, depth, as_curve, angle } => {
             ensure!(!shapes.is_empty(), "wrap needs a flat shape");
@@ -1535,6 +1582,152 @@ fn match_sections(sections: &[Curve]) -> anyhow::Result<Vec<Curve>> {
     Ok(loops.into_iter().map(|segs| Curve::PolyCurve { segs }).collect())
 }
 
+/// A layer by id or by name (case-insensitive).
+fn layer_ref(s: &str, doc: &Document) -> anyhow::Result<crate::doc::LayerId> {
+    let s = s.trim();
+    if let Ok(id) = s.trim_start_matches('#').parse::<u64>() {
+        if doc.layer(id).is_some() {
+            return Ok(id);
+        }
+    }
+    doc.layers
+        .iter()
+        .find(|l| l.name.eq_ignore_ascii_case(s))
+        .map(|l| l.id)
+        .ok_or_else(|| anyhow!("no layer `{s}` (layers: {})", doc.layers.iter().map(|l| format!("{} {}", l.id, l.name)).collect::<Vec<_>>().join(", ")))
+}
+
+/// The basic layer palette, by name.
+pub const LAYER_COLORS: [(&str, [u8; 3]); 8] = [
+    ("black", [0x1E, 0x1E, 0x1E]),
+    ("red", [0xD6, 0x3B, 0x3B]),
+    ("orange", [0xE0, 0x7B, 0x1F]),
+    ("yellow", [0xC9, 0xA2, 0x00]),
+    ("green", [0x2E, 0x9E, 0x5B]),
+    ("blue", [0x2F, 0x6F, 0xD6]),
+    ("violet", [0x7C, 0x4D, 0xE0]),
+    ("gray", [0x8A, 0x8A, 0x8A]),
+];
+
+fn parse_color(s: &str) -> anyhow::Result<[u8; 3]> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Some((_, c)) = LAYER_COLORS.iter().find(|(n, _)| *n == t) {
+        return Ok(*c);
+    }
+    if let Some(h) = t.strip_prefix('#') {
+        ensure!(h.len() == 6, "a hex color has 6 digits: #2F6FD6");
+        let v = u32::from_str_radix(h, 16).context("not a hex color")?;
+        return Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8]);
+    }
+    let parts: Vec<u8> = t.split(',').map(|p| p.trim().parse::<u8>()).collect::<Result<_, _>>().context("a color is a name, #RRGGBB or r,g,b")?;
+    ensure!(parts.len() == 3, "a color is a name, #RRGGBB or r,g,b");
+    Ok([parts[0], parts[1], parts[2]])
+}
+
+fn parse_layer(args: &[&str], doc: &Document) -> anyhow::Result<Command> {
+    let usage = "layer new <name> | rename <layer> <name> | color <layer> <color> | show|hide|lock|unlock <layer> | current <layer> | move <ids> / <layer> | delete <layer>";
+    let sub = args.first().map(|a| a.to_ascii_lowercase()).ok_or_else(|| anyhow!("{usage}"))?;
+    let rest = &args[1..];
+    let joined = || rest.join(" ");
+    Ok(Command::Layer(match sub.as_str() {
+        "new" | "add" => {
+            ensure!(!rest.is_empty(), "layer new <name>");
+            LayerOp::New { name: joined() }
+        }
+        "rename" => {
+            ensure!(rest.len() >= 2, "layer rename <layer> <new name>");
+            LayerOp::Rename { layer: layer_ref(rest[0], doc)?, name: rest[1..].join(" ") }
+        }
+        "color" | "colour" => {
+            ensure!(rest.len() == 2, "layer color <layer> <name|#RRGGBB|r,g,b>");
+            LayerOp::Color { layer: layer_ref(rest[0], doc)?, color: parse_color(rest[1])? }
+        }
+        "show" | "hide" => LayerOp::Show { layer: layer_ref(&joined(), doc)?, on: sub == "show" },
+        "lock" | "unlock" => LayerOp::Lock { layer: layer_ref(&joined(), doc)?, on: sub == "lock" },
+        "current" | "use" => LayerOp::Current { layer: layer_ref(&joined(), doc)? },
+        "move" => {
+            let k = rest.iter().position(|a| *a == "/").ok_or_else(|| anyhow!("layer move <ids> / <layer>"))?;
+            let ids = rest[..k].iter().map(|a| parse_id(a, doc)).collect::<anyhow::Result<Vec<_>>>()?;
+            ensure!(!ids.is_empty(), "layer move <ids> / <layer>");
+            LayerOp::Move { ids, layer: layer_ref(&rest[k + 1..].join(" "), doc)? }
+        }
+        "delete" | "remove" => LayerOp::Delete { layer: layer_ref(&joined(), doc)? },
+        _ => bail!("{usage}"),
+    }))
+}
+
+fn apply_layer(op: LayerOp, doc: &mut Document) -> anyhow::Result<Outcome> {
+    doc.ensure_layers();
+    Ok(match op {
+        LayerOp::New { name } => {
+            let name = name.trim().to_string();
+            ensure!(!name.is_empty(), "a layer needs a name");
+            ensure!(!doc.layers.iter().any(|l| l.name.eq_ignore_ascii_case(&name)), "there's already a layer called {name}");
+            let id = doc.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+            // The next palette color not yet taken (after black), for a quick tell-apart.
+            let color = LAYER_COLORS
+                .iter()
+                .skip(1)
+                .map(|(_, c)| *c)
+                .find(|c| !doc.layers.iter().any(|l| l.color == *c))
+                .unwrap_or(LAYER_COLORS[(id as usize) % LAYER_COLORS.len()].1);
+            doc.layers.push(crate::doc::Layer { id, name, color, visible: true, locked: false });
+            doc.current_layer = id;
+            Outcome::Modified(vec![])
+        }
+        LayerOp::Rename { layer, name } => {
+            let name = name.trim().to_string();
+            ensure!(!name.is_empty(), "a layer needs a name");
+            ensure!(!doc.layers.iter().any(|l| l.id != layer && l.name.eq_ignore_ascii_case(&name)), "there's already a layer called {name}");
+            doc.layer_mut(layer).ok_or_else(|| anyhow!("no layer {layer}"))?.name = name;
+            Outcome::Modified(vec![])
+        }
+        LayerOp::Color { layer, color } => {
+            doc.layer_mut(layer).ok_or_else(|| anyhow!("no layer {layer}"))?.color = color;
+            Outcome::Modified(vec![])
+        }
+        LayerOp::Show { layer, on } => {
+            doc.layer_mut(layer).ok_or_else(|| anyhow!("no layer {layer}"))?.visible = on;
+            Outcome::Modified(vec![])
+        }
+        LayerOp::Lock { layer, on } => {
+            doc.layer_mut(layer).ok_or_else(|| anyhow!("no layer {layer}"))?.locked = on;
+            Outcome::Modified(vec![])
+        }
+        LayerOp::Current { layer } => {
+            let l = doc.layer_mut(layer).ok_or_else(|| anyhow!("no layer {layer}"))?;
+            // Drawing onto a hidden layer would make things vanish as they're made.
+            l.visible = true;
+            doc.current_layer = layer;
+            Outcome::Modified(vec![])
+        }
+        LayerOp::Move { ids, layer } => {
+            ensure!(doc.layer(layer).is_some(), "no layer {layer}");
+            for id in &ids {
+                ensure!(doc.get(*id).is_some(), "no object {id}");
+            }
+            for id in &ids {
+                doc.get_mut(*id).unwrap().layer = layer;
+            }
+            Outcome::Modified(ids)
+        }
+        LayerOp::Delete { layer } => {
+            let k = doc.layers.iter().position(|l| l.id == layer).ok_or_else(|| anyhow!("no layer {layer}"))?;
+            ensure!(doc.layers.len() > 1, "that's the only layer; a document always keeps one");
+            let to = if k > 0 { doc.layers[k - 1].id } else { doc.layers[1].id };
+            let moved: Vec<ObjectId> = doc.objects.iter().filter(|o| o.layer == layer).map(|o| o.id).collect();
+            for o in doc.objects.iter_mut().filter(|o| o.layer == layer) {
+                o.layer = to;
+            }
+            doc.layers.remove(k);
+            if doc.current_layer == layer {
+                doc.current_layer = to;
+            }
+            Outcome::Modified(moved)
+        }
+    })
+}
+
 /// The point and direction `t` of the way along a sampled path (by length).
 fn along(pts: &[DVec3], t: f64) -> (DVec3, DVec3) {
     let total: f64 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
@@ -2124,6 +2317,49 @@ mod tests {
         run(&mut d, "rect 30,0 40,10").unwrap();
         let rc = d.last_id().unwrap();
         assert!(run(&mut d, &format!("chamfer {rc} 2,1 40,10")).unwrap_err().to_string().contains("solid edges"));
+    }
+
+    #[test]
+    fn layers() {
+        let run = |d: &mut Document, cmds: &[&str]| run_batch(d, &cmds.iter().map(|c| c.to_string()).collect::<Vec<_>>());
+        let mut d = Document::new();
+        assert_eq!(d.layers.len(), 1);
+        assert_eq!(d.layers[0].name, "Default");
+        // New objects land on the current layer; a new layer becomes current.
+        run(&mut d, &["circle 0,0 5"]).unwrap();
+        let on_default = d.objects[0].id;
+        run(&mut d, &["layer new Sketch", "rect 0,0 10,5"]).unwrap();
+        let sketch = d.layers[1].id;
+        let rect = d.last_id().unwrap();
+        assert_eq!(d.current_layer, sketch);
+        assert_eq!(d.get(rect).unwrap().layer, sketch);
+        assert_eq!(d.get(on_default).unwrap().layer, 1);
+        assert_ne!(d.layers[1].color, d.layers[0].color, "a new layer picks the next palette color");
+        // By name or id, case-insensitive; rename, recolor, hide, lock.
+        run(&mut d, &["layer rename sketch Outline", "layer color 2 #2F6FD6", "layer hide outline", "layer lock 2"]).unwrap();
+        let l = d.layer(sketch).unwrap();
+        assert_eq!((l.name.as_str(), l.color, l.visible, l.locked), ("Outline", [0x2F, 0x6F, 0xD6], false, true));
+        assert!(!d.is_visible(d.get(rect).unwrap()) && !d.is_pickable(d.get(rect).unwrap()));
+        assert!(run(&mut d, &["layer new outline"]).is_err(), "names are unique");
+        // Making a hidden layer current shows it again.
+        run(&mut d, &["layer current Outline"]).unwrap();
+        assert!(d.layer(sketch).unwrap().visible);
+        // Results stay with what they replaced; copies with their originals.
+        run(&mut d, &["layer current Default", "extrude 2 3", "box 2,1 4,3 5", "subtract $1 / $2"]).unwrap();
+        let cut = d.last_id().unwrap();
+        assert_eq!(d.get(cut).unwrap().layer, 1, "the extrude went on the current layer, and the subtract stayed there");
+        run(&mut d, &[&format!("layer move {cut} / Outline"), &format!("copy {cut} 20,0")]).unwrap();
+        assert_eq!(d.get(d.last_id().unwrap()).unwrap().layer, sketch, "a copy sits with its original");
+        // Deleting a layer moves its objects to the one above; the last one stays.
+        run(&mut d, &["layer delete Outline"]).unwrap();
+        assert_eq!(d.layers.len(), 1);
+        assert!(d.objects.iter().all(|o| o.layer == 1));
+        assert!(run(&mut d, &["layer delete Default"]).is_err());
+        // A file from before layers opens on one Default layer.
+        let mut old: Document = serde_json::from_str(r#"{"version":1,"next_id":2,"objects":[{"id":1,"name":"Circle 1","kind":{"kind":"curve","curve":{"type":"circle","center":[0,0,0],"normal":[0,0,1],"radius":3}}}]}"#).unwrap();
+        old.ensure_layers();
+        assert_eq!(old.layers.len(), 1);
+        assert_eq!(old.objects[0].layer, old.layers[0].id);
     }
 
     #[test]

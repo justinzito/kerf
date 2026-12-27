@@ -824,6 +824,29 @@ mod extrude_set_tests {
     }
 
     #[test]
+    fn hidden_and_locked_layers_cant_be_picked() {
+        use crate::camera::{Camera, ViewKind};
+        let mut doc = Document::new();
+        let cmds = ["line -10,0 10,0", "layer new Ref", "line -10,0 10,0"].map(String::from);
+        kerf_core::command::run_batch(&mut doc, &cmds).unwrap();
+        let (a, b) = (doc.objects[0].id, doc.objects[1].id);
+        let cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        let mut cache = TessCache::default();
+        let px = cam.project(DVec3::new(2.0, 0.0, 0.0), size).unwrap();
+        let mut both = pick_candidates(&cam, size, px, &doc, &mut cache);
+        both.sort();
+        assert_eq!(both, vec![a, b]);
+        for hide in ["layer lock Ref", "layer unlock Ref", "layer hide Ref"] {
+            kerf_core::command::run_batch(&mut doc, &[hide.to_string()]).unwrap();
+            let want = if hide.contains("unlock") { vec![a, b] } else { vec![a] };
+            let mut got = pick_candidates(&cam, size, px, &doc, &mut cache);
+            got.sort();
+            assert_eq!(got, want, "after `{hide}`");
+        }
+    }
+
+    #[test]
     fn a_filter_skips_other_kinds_before_choosing() {
         use crate::camera::{Camera, ViewKind};
         // A box whose top-left edge runs along y = 0, and a line 0.3 above it:
@@ -1178,7 +1201,8 @@ fn candidates(doc: &Document, cache: &mut TessCache, s: &Snaps) -> Vec<(DVec3, S
             out.push(((a + b) * 0.5, SnapKind::Mid));
         }
     };
-    for obj in &doc.objects {
+    // Hidden layers don't snap; locked ones do (they're there to draw against).
+    for obj in doc.objects.iter().filter(|o| doc.is_visible(o)) {
         match &obj.kind {
             ObjectKind::Curve { curve } => match curve {
                 Curve::Line { a, b } => seg(&mut out, *a, *b),
@@ -1492,7 +1516,7 @@ pub fn pick_candidates_where(
             .fold(f64::MAX, f64::min)
     };
     let mut near: Vec<(f64, ObjectId)> = Vec::new();
-    for obj in doc.objects.iter().filter(|o| allow(o)) {
+    for obj in doc.objects.iter().filter(|o| allow(o) && doc.is_pickable(o)) {
         let d = match &obj.kind {
             ObjectKind::Curve { curve } => nearest(&mut curve.sample(0.05).into_iter()),
             ObjectKind::Solid { .. } => match cache.get(obj) {
@@ -1515,7 +1539,7 @@ pub fn pick_candidates_where(
 
     let (o, d) = cam.ray(px, size);
     let mut hits: Vec<(f64, ObjectId)> = Vec::new();
-    for obj in doc.objects.iter().filter(|o| allow(o)) {
+    for obj in doc.objects.iter().filter(|o| allow(o) && doc.is_pickable(o)) {
         if let Some(Ok(t)) = cache.get(obj) {
             // Skip solids the ray misses entirely before testing triangles.
             if !ray_hits_box(o, d, t.min, t.max) {
@@ -1538,6 +1562,7 @@ pub fn objects_inside(cam: &Camera, size: DVec2, a: DVec2, b: DVec2, doc: &Docum
     let inside = |p: DVec3| cam.project(p, size).is_some_and(|s| s.cmpge(lo).all() && s.cmple(hi).all());
     doc.objects
         .iter()
+        .filter(|obj| doc.is_pickable(obj))
         .filter(|obj| {
             let pts: Vec<DVec3> = match &obj.kind {
                 ObjectKind::Curve { curve } => curve.sample(0.05),
@@ -1556,7 +1581,7 @@ pub fn objects_inside(cam: &Camera, size: DVec2, a: DVec2, b: DVec2, doc: &Docum
 pub fn surface_hit(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut TessCache) -> Option<(ObjectId, DVec3)> {
     let (o, d) = cam.ray(px, size);
     let mut hit: Option<(f64, ObjectId)> = None;
-    for obj in &doc.objects {
+    for obj in doc.objects.iter().filter(|o| doc.is_visible(o)) {
         if let Some(Ok(t)) = cache.get(obj) {
             // Skip solids the ray misses entirely before testing triangles.
             if !ray_hits_box(o, d, t.min, t.max) {

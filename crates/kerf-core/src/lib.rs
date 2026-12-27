@@ -15,5 +15,5 @@ pub mod report;
 pub mod xform;
 
 pub use command::{Command, Outcome};
-pub use doc::{BoolOp, Document, Object, ObjectId, ObjectKind, SolidRecipe};
+pub use doc::{BoolOp, Document, Layer, LayerId, Object, ObjectId, ObjectKind, SolidRecipe};
 pub use geom::Curve;

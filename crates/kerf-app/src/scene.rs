@@ -96,6 +96,19 @@ pub fn build(
     // where two coincide, and a highlight should never sit under a plain line.
     let mut highlighted: Vec<Segment> = Vec::new();
     for obj in &doc.objects {
+        // Hidden layers don't draw. Locked ones draw faded.
+        if !doc.is_visible(obj) {
+            continue;
+        }
+        let layer = doc.layer_of(obj);
+        let locked = layer.is_some_and(|l| l.locked);
+        let fade = |c: [f32; 4]| if locked { mix(c, theme::VIEWPORT_BG_RGB, 0.55) } else { c };
+        // Lines draw in the layer's color; the Default layer's near-black
+        // keeps the usual curve and edge greys.
+        let tinted = layer.filter(|l| l.color != kerf_core::doc::DEFAULT_LAYER_COLOR).map(|l| rgb8(l.color));
+        let curve_color = fade(tinted.unwrap_or(theme::CURVE));
+        let edge_color = fade(tinted.unwrap_or(theme::EDGE));
+        let iso_color = fade(tinted.map(|c| mix(c, theme::VIEWPORT_BG_RGB, 0.45)).unwrap_or(theme::ISO));
         let mut passes = match preview.xform_of(obj.id) {
             Some(x) if preview.copy => vec![None, Some(x)],
             xf => vec![xf],
@@ -139,13 +152,13 @@ pub fn build(
                     } else if hovered {
                         (theme::HOVERED, 1.0)
                     } else {
-                        (theme::CURVE, 0.75)
+                        (curve_color, 0.75)
                     };
                     polyline(&mut s.lines, &pts, color, width);
                 }
                 ObjectKind::Solid { .. } => match match &preview.solid {
                     Some((pid, recipe)) if *pid == obj.id => {
-                        preview_cache.get(&kerf_core::Object { id: obj.id, name: obj.name.clone(), kind: ObjectKind::Solid { recipe: recipe.clone() } })
+                        preview_cache.get(&kerf_core::Object { id: obj.id, name: obj.name.clone(), kind: ObjectKind::Solid { recipe: recipe.clone() }, layer: obj.layer })
                     }
                     _ => cache.get(obj),
                 } {
@@ -180,14 +193,14 @@ pub fn build(
                         } else if hovered {
                             (theme::HOVERED, 0.875)
                         } else {
-                            (theme::EDGE, 0.625)
+                            (edge_color, 0.625)
                         };
                         for e in &t.edges {
                             let e: Vec<[f32; 3]> = e.iter().map(shift).collect();
                             polyline(&mut s.lines, &e, color, width);
                         }
                         if isos {
-                            let iso = if selected || hovered || marked { color } else { theme::ISO };
+                            let iso = if selected || hovered || marked { color } else { iso_color };
                             for seg in &t.isos {
                                 s.lines.push(Segment::new(shift(&seg[0]), shift(&seg[1]), iso, 0.5));
                             }
@@ -541,4 +554,14 @@ mod copies_tests {
         let selected = five.vertices.iter().filter(|v| v.color == [theme::FACE_SELECTED[0], theme::FACE_SELECTED[1], theme::FACE_SELECTED[2]]).count();
         assert_eq!(selected, one.vertices.len());
     }
+}
+
+/// sRGB bytes to the renderer's color.
+fn rgb8(c: [u8; 3]) -> [f32; 4] {
+    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0]
+}
+
+/// `a` moved `t` of the way toward `b`.
+fn mix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3]]
 }
