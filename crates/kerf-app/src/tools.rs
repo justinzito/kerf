@@ -822,6 +822,24 @@ mod extrude_set_tests {
         // Empty space: nothing.
         assert!(pick_candidates(&cam, size, at(DVec3::new(2.0, 15.0, 0.0)), &doc, &mut cache).is_empty());
     }
+
+    #[test]
+    fn a_filter_skips_other_kinds_before_choosing() {
+        use crate::camera::{Camera, ViewKind};
+        // A box whose top-left edge runs along y = 0, and a line 0.3 above it:
+        // the edge is nearer, but with only curves allowed the line is picked.
+        let mut doc = Document::new();
+        kerf_core::command::run_batch(&mut doc, &["box -10,-10 10,0 2".to_string(), "line -10,0.3,2 10,0.3,2".to_string()]).unwrap();
+        let (solid, line) = (doc.objects[0].id, doc.objects[1].id);
+        let cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        let mut cache = TessCache::default();
+        let px = cam.project(DVec3::new(2.0, 0.0, 2.0), size).unwrap();
+        let curves = |o: &kerf_core::Object| matches!(o.kind, ObjectKind::Curve { .. });
+        let solids = |o: &kerf_core::Object| matches!(o.kind, ObjectKind::Solid { .. });
+        assert_eq!(pick_candidates_where(&cam, size, px, &doc, &mut cache, &curves), vec![line]);
+        assert_eq!(pick_candidates_where(&cam, size, px, &doc, &mut cache, &solids), vec![solid]);
+    }
 }
 
 pub fn start_extrude(doc: &Document, ids: &[ObjectId]) -> Result<ExtrudeDraft, String> {
@@ -1447,6 +1465,20 @@ pub fn pick(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut Te
 /// edge); failing that, solid faces the ray hits at the same depth
 /// (coincident faces). One entry when there's no doubt, none for a miss.
 pub fn pick_candidates(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut TessCache) -> Vec<ObjectId> {
+    pick_candidates_where(cam, size, px, doc, cache, &|_| true)
+}
+
+/// `pick_candidates` among the objects `allow` accepts only (the Select
+/// filter): others are skipped before nearest is decided, so a curve stays
+/// clickable beside a nearer solid edge when only curves are wanted.
+pub fn pick_candidates_where(
+    cam: &Camera,
+    size: DVec2,
+    px: DVec2,
+    doc: &Document,
+    cache: &mut TessCache,
+    allow: &dyn Fn(&kerf_core::Object) -> bool,
+) -> Vec<ObjectId> {
     const RADIUS: f64 = 6.0;
     // Pixels: closer than this to the nearest counts as the same spot.
     const TIE: f64 = 1.5;
@@ -1460,7 +1492,7 @@ pub fn pick_candidates(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cac
             .fold(f64::MAX, f64::min)
     };
     let mut near: Vec<(f64, ObjectId)> = Vec::new();
-    for obj in &doc.objects {
+    for obj in doc.objects.iter().filter(|o| allow(o)) {
         let d = match &obj.kind {
             ObjectKind::Curve { curve } => nearest(&mut curve.sample(0.05).into_iter()),
             ObjectKind::Solid { .. } => match cache.get(obj) {
@@ -1483,7 +1515,7 @@ pub fn pick_candidates(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cac
 
     let (o, d) = cam.ray(px, size);
     let mut hits: Vec<(f64, ObjectId)> = Vec::new();
-    for obj in &doc.objects {
+    for obj in doc.objects.iter().filter(|o| allow(o)) {
         if let Some(Ok(t)) = cache.get(obj) {
             // Skip solids the ray misses entirely before testing triangles.
             if !ray_hits_box(o, d, t.min, t.max) {

@@ -245,6 +245,8 @@ pub struct KerfApp {
     prim_menu: Option<Pos2>,
     /// Several objects under one Select click: pick which (see `pick_menu`).
     pick_menu: Option<PickMenu>,
+    /// What the Select tool picks: all, curves only or solids only.
+    select_filter: SelectFilter,
     /// The menu was opened by holding the button: releasing over an item picks it.
     prim_menu_held: bool,
     draft: Draft,
@@ -421,6 +423,7 @@ impl KerfApp {
             menu_group: Group::Prim,
             prim_menu: None,
             pick_menu: None,
+            select_filter: SelectFilter::All,
             prim_menu_held: false,
             draft: Draft::default(),
             draft_redo: Vec::new(),
@@ -2239,7 +2242,7 @@ impl KerfApp {
                 }));
             }
             if i.consume_key(cmd, Key::A) && !typing {
-                actions.push(Box::new(|s| s.selection = s.doc.objects.iter().map(|o| o.id).collect()));
+                actions.push(Box::new(|s| s.selection = s.doc.objects.iter().filter(|o| s.select_filter.allows(&o.kind)).map(|o| o.id).collect()));
             }
             if typing {
                 return;
@@ -3236,6 +3239,19 @@ impl KerfApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     // Right-to-left, so in reverse visual order.
+                    // What Select picks; lit when it's narrowed from All.
+                    let sel_label = format!("Select {}", self.select_filter.name());
+                    let sel_chip = widgets::chip_response(ui, &sel_label, self.select_filter != SelectFilter::All, true)
+                        .on_hover_text("What the Select tool picks (clicks, box selection, ⌘A)");
+                    egui::Popup::menu(&sel_chip).show(|ui| {
+                        ui.set_min_width(150.0);
+                        for f in SelectFilter::ALL {
+                            if ui.selectable_label(self.select_filter == f, f.name()).clicked() {
+                                self.select_filter = f;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
                     // Shows the grid spacing; click for snap on/off and spacing.
                     let label = format!("Grid {}", if self.grid.adaptive { "auto".to_string() } else { scene::format_mm(self.grid.minor) });
                     let chip = widgets::chip_response(ui, &label, self.snaps.grid, true).on_hover_text("Grid spacing and snap");
@@ -3643,7 +3659,14 @@ impl KerfApp {
             } else {
                 let p = cam.plane_point(px, size);
                 self.cursor = p.map(|p| (i, p, None));
-                let over = tools::pick(&cam, size, px, &self.doc, &mut self.cache);
+                let over = match self.tool {
+                    // The Select filter: hover the nearest object it allows.
+                    Tool::Select if self.select_filter != SelectFilter::All => {
+                        let filter = self.select_filter;
+                        tools::pick_candidates_where(&cam, size, px, &self.doc, &mut self.cache, &|o| filter.allows(&o.kind)).into_iter().next()
+                    }
+                    _ => tools::pick(&cam, size, px, &self.doc, &mut self.cache),
+                };
                 let over = match self.tool {
                     Tool::Extrude if self.draft.extrude.is_none() => over.filter(|id| {
                         matches!(self.doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { curve }) if curve.is_closed())
@@ -3698,7 +3721,8 @@ impl KerfApp {
                 }
                 Tool::Select => {
                     self.annot_selected = None;
-                    let hits = tools::pick_candidates(&cam, size, px, &self.doc, &mut self.cache);
+                    let filter = self.select_filter;
+                    let hits = tools::pick_candidates_where(&cam, size, px, &self.doc, &mut self.cache, &|o| filter.allows(&o.kind));
                     if hits.len() > 1 {
                         // Overlapping: the nearest is picked below, as a normal
                         // click would; the list lets the user switch to another.
@@ -4578,6 +4602,11 @@ impl KerfApp {
             self.menu_group = group;
         }
         resp.clicked() && self.prim_menu.is_none()
+    }
+
+    /// Whether the Select filter lets this object be picked.
+    fn selectable(&self, id: ObjectId) -> bool {
+        self.doc.get(id).is_some_and(|o| self.select_filter.allows(&o.kind))
     }
 
     /// The pick list: objects under the click. The nearest is already
@@ -5995,7 +6024,8 @@ impl KerfApp {
                 self.run(Command::MoveGrip { id, index, to });
             }
             Some(Drag::Box { start, end, additive, cam, size, .. }) => {
-                let hits = tools::objects_inside(&cam, size, start, end, &self.doc, &mut self.cache);
+                let mut hits = tools::objects_inside(&cam, size, start, end, &self.doc, &mut self.cache);
+                hits.retain(|id| self.selectable(*id));
                 if !additive {
                     self.selection.clear();
                 }
@@ -6196,6 +6226,36 @@ fn file_name(p: &std::path::Path) -> String {
 
 fn mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// What the Select tool can pick (the bottom bar's Select chip). Only the
+/// Select tool, box selection, its hover and ⌘A follow it; other tools pick
+/// what they need regardless. Not saved between launches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SelectFilter {
+    All,
+    Curves,
+    Solids,
+}
+
+impl SelectFilter {
+    const ALL: [SelectFilter; 3] = [SelectFilter::All, SelectFilter::Curves, SelectFilter::Solids];
+
+    fn name(self) -> &'static str {
+        match self {
+            SelectFilter::All => "All",
+            SelectFilter::Curves => "Curves",
+            SelectFilter::Solids => "Solids",
+        }
+    }
+
+    fn allows(self, kind: &ObjectKind) -> bool {
+        match self {
+            SelectFilter::All => true,
+            SelectFilter::Curves => matches!(kind, ObjectKind::Curve { .. }),
+            SelectFilter::Solids => matches!(kind, ObjectKind::Solid { .. }),
+        }
+    }
 }
 
 /// The list shown when a Select click lands on several objects at once.
