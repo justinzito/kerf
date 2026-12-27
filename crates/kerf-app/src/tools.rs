@@ -776,28 +776,52 @@ pub fn typed_number(tool: Tool, d: &mut Draft, v: f64) -> Option<Step> {
     }
 }
 
-/// Closed curves among `ids`, plus any closed curves lying inside them on
-/// the same plane (so a circle drawn inside a rectangle becomes its hole).
+/// The closed curves among `ids`, and only those: a curve inside another
+/// becomes a hole only when it's selected too (select just the outer circle
+/// of two and you get a disc; select both and you get a ring).
 pub fn extrude_set(doc: &Document, ids: &[ObjectId]) -> Vec<ObjectId> {
-    let closed: Vec<(ObjectId, Curve)> = doc
-        .objects
-        .iter()
-        .filter_map(|o| match &o.kind {
-            ObjectKind::Curve { curve } if curve.is_closed() => Some((o.id, curve.clone())),
-            _ => None,
-        })
-        .collect();
-    let mut out: Vec<ObjectId> = ids.iter().copied().filter(|id| closed.iter().any(|(c, _)| c == id)).collect();
-    let others: Vec<Curve> = closed.iter().map(|(_, c)| c.clone()).collect();
-    for id in out.clone() {
-        let curve = &closed.iter().find(|(c, _)| *c == id).unwrap().1;
-        for k in kerf_core::regions::enclosed(curve, &others) {
-            if !out.contains(&closed[k].0) {
-                out.push(closed[k].0);
-            }
-        }
+    ids.iter()
+        .copied()
+        .filter(|id| matches!(doc.get(*id).map(|o| &o.kind), Some(ObjectKind::Curve { curve }) if curve.is_closed()))
+        .collect()
+}
+
+#[cfg(test)]
+mod extrude_set_tests {
+    use super::*;
+
+    #[test]
+    fn only_selected_curves_are_extruded() {
+        let mut doc = Document::new();
+        kerf_core::command::run_batch(&mut doc, &["circle 0,0 10".to_string(), "circle 0,0 5".to_string(), "line 0,0 1,1".to_string()]).unwrap();
+        let ids: Vec<ObjectId> = doc.objects.iter().map(|o| o.id).collect();
+        let (outer, inner, open) = (ids[0], ids[1], ids[2]);
+        assert_eq!(extrude_set(&doc, &[outer]), vec![outer], "the inner circle wasn't selected, so it isn't a hole");
+        assert_eq!(extrude_set(&doc, &[outer, inner]), vec![outer, inner]);
+        assert_eq!(extrude_set(&doc, &[outer, open]), vec![outer], "open curves drop out");
     }
-    out
+
+    #[test]
+    fn overlapping_lines_are_both_candidates() {
+        use crate::camera::{Camera, ViewKind};
+        let mut doc = Document::new();
+        let cmds = ["line -10,0 10,0", "line -10,0 10,0", "line -10,30 10,30"].map(String::from);
+        kerf_core::command::run_batch(&mut doc, &cmds).unwrap();
+        let ids: Vec<ObjectId> = doc.objects.iter().map(|o| o.id).collect();
+        let cam = Camera::new(ViewKind::Top);
+        let size = DVec2::new(800.0, 600.0);
+        let mut cache = TessCache::default();
+        let at = |p: DVec3| cam.project(p, size).unwrap();
+        // On the two lines drawn on top of each other: both, so the app asks.
+        let mut both = pick_candidates(&cam, size, at(DVec3::new(2.0, 0.0, 0.0)), &doc, &mut cache);
+        both.sort();
+        assert_eq!(both, vec![ids[0], ids[1]]);
+        // On the lone line: just it, picked straight away.
+        assert_eq!(pick_candidates(&cam, size, at(DVec3::new(2.0, 30.0, 0.0)), &doc, &mut cache), vec![ids[2]]);
+        assert_eq!(pick(&cam, size, at(DVec3::new(2.0, 30.0, 0.0)), &doc, &mut cache), Some(ids[2]));
+        // Empty space: nothing.
+        assert!(pick_candidates(&cam, size, at(DVec3::new(2.0, 15.0, 0.0)), &doc, &mut cache).is_empty());
+    }
 }
 
 pub fn start_extrude(doc: &Document, ids: &[ObjectId]) -> Result<ExtrudeDraft, String> {
@@ -1414,37 +1438,51 @@ pub fn pick_preferring(
 }
 
 pub fn pick(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut TessCache) -> Option<ObjectId> {
+    pick_candidates(cam, size, px, doc, cache).into_iter().next()
+}
+
+/// Everything under the cursor that's tied for nearest, nearest first:
+/// curves and solid edges within a few pixels, keeping those about as close
+/// as the closest (lines drawn on top of each other, a curve on a solid's
+/// edge); failing that, solid faces the ray hits at the same depth
+/// (coincident faces). One entry when there's no doubt, none for a miss.
+pub fn pick_candidates(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut TessCache) -> Vec<ObjectId> {
     const RADIUS: f64 = 6.0;
-    let mut best: Option<(f64, ObjectId)> = None;
-    let consider = |pts: &mut dyn Iterator<Item = DVec3>, id: ObjectId, best: &mut Option<(f64, ObjectId)>| {
+    // Pixels: closer than this to the nearest counts as the same spot.
+    const TIE: f64 = 1.5;
+    let nearest = |pts: &mut dyn Iterator<Item = DVec3>| -> f64 {
         let proj: Vec<Option<DVec2>> = pts.map(|p| cam.project(p, size)).collect();
-        for w in proj.windows(2) {
-            if let (Some(a), Some(b)) = (w[0], w[1]) {
-                let d = seg_dist(px, a, b);
-                if d < RADIUS && best.is_none_or(|b| d < b.0) {
-                    *best = Some((d, id));
-                }
-            }
-        }
+        proj.windows(2)
+            .filter_map(|w| match (w[0], w[1]) {
+                (Some(a), Some(b)) => Some(seg_dist(px, a, b)),
+                _ => None,
+            })
+            .fold(f64::MAX, f64::min)
     };
+    let mut near: Vec<(f64, ObjectId)> = Vec::new();
     for obj in &doc.objects {
-        match &obj.kind {
-            ObjectKind::Curve { curve } => consider(&mut curve.sample(0.05).into_iter(), obj.id, &mut best),
-            ObjectKind::Solid { .. } => {
-                if let Some(Ok(t)) = cache.get(obj) {
-                    for e in &t.edges {
-                        consider(&mut e.iter().map(|p| DVec3::from(p.map(f64::from))), obj.id, &mut best);
-                    }
-                }
-            }
+        let d = match &obj.kind {
+            ObjectKind::Curve { curve } => nearest(&mut curve.sample(0.05).into_iter()),
+            ObjectKind::Solid { .. } => match cache.get(obj) {
+                Some(Ok(t)) => t.edges.iter().map(|e| nearest(&mut e.iter().map(|p| DVec3::from(p.map(f64::from))))).fold(f64::MAX, f64::min),
+                _ => f64::MAX,
+            },
+        };
+        if d < RADIUS {
+            near.push((d, obj.id));
         }
     }
-    if let Some((_, id)) = best {
-        return Some(id);
+    let ties = |mut v: Vec<(f64, ObjectId)>, tol: &dyn Fn(f64) -> f64| -> Vec<ObjectId> {
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let Some(&(best, _)) = v.first() else { return vec![] };
+        v.into_iter().filter(|(d, _)| *d <= best + tol(best)).map(|(_, id)| id).collect()
+    };
+    if !near.is_empty() {
+        return ties(near, &|_| TIE);
     }
 
     let (o, d) = cam.ray(px, size);
-    let mut hit: Option<(f64, ObjectId)> = None;
+    let mut hits: Vec<(f64, ObjectId)> = Vec::new();
     for obj in &doc.objects {
         if let Some(Ok(t)) = cache.get(obj) {
             // Skip solids the ray misses entirely before testing triangles.
@@ -1452,16 +1490,14 @@ pub fn pick(cam: &Camera, size: DVec2, px: DVec2, doc: &Document, cache: &mut Te
                 continue;
             }
             let v = |i: u32| DVec3::from(t.positions[i as usize].map(f64::from));
-            for tri in t.indices.chunks_exact(3) {
-                if let Some(dist) = ray_tri(o, d, v(tri[0]), v(tri[1]), v(tri[2])) {
-                    if hit.is_none_or(|h| dist < h.0) {
-                        hit = Some((dist, obj.id));
-                    }
-                }
+            let best = t.indices.chunks_exact(3).filter_map(|tri| ray_tri(o, d, v(tri[0]), v(tri[1]), v(tri[2]))).fold(f64::MAX, f64::min);
+            if best < f64::MAX {
+                hits.push((best, obj.id));
             }
         }
     }
-    hit.map(|h| h.1)
+    // Faces at the same depth (a mesh's worth of slack: 0.01 mm).
+    ties(hits, &|best| 0.01 + best.abs() * 1e-6)
 }
 
 /// Objects lying entirely inside the screen rectangle (window selection).

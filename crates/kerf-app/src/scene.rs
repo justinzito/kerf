@@ -91,6 +91,10 @@ pub fn build(
 ) -> (SceneData, Vec<String>) {
     let mut s = SceneData::default();
     let mut errors = Vec::new();
+    // Lines of highlighted objects (selected, hovered, marked), drawn after
+    // all the others: lines don't hide each other, so the last one drawn wins
+    // where two coincide, and a highlight should never sit under a plain line.
+    let mut highlighted: Vec<Segment> = Vec::new();
     for obj in &doc.objects {
         let mut passes = match preview.xform_of(obj.id) {
             Some(x) if preview.copy => vec![None, Some(x)],
@@ -110,6 +114,7 @@ pub fn build(
             let selected = selection.contains(&obj.id) && !ghost;
             let hovered = hover == Some(obj.id) && !selected;
             let marked = marked.contains(&obj.id) && !selected;
+            let first_line = s.lines.len();
             let off = preview.offset_of(obj.id);
             let shift = |p: &[f32; 3]| [p[0] + off.x as f32, p[1] + off.y as f32, p[2] + off.z as f32];
             match &obj.kind {
@@ -193,8 +198,12 @@ pub fn build(
                     None => {}
                 },
             }
+            if selected || hovered || marked {
+                highlighted.extend(s.lines.drain(first_line..));
+            }
         }
     }
+    s.lines.extend(highlighted);
     (s, errors)
 }
 

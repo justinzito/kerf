@@ -243,6 +243,8 @@ pub struct KerfApp {
     /// Which toolbar flyout `prim_menu` is showing.
     menu_group: Group,
     prim_menu: Option<Pos2>,
+    /// Several objects under one Select click: pick which (see `pick_menu`).
+    pick_menu: Option<PickMenu>,
     /// The menu was opened by holding the button: releasing over an item picks it.
     prim_menu_held: bool,
     draft: Draft,
@@ -418,6 +420,7 @@ impl KerfApp {
             bool_op: BoolOp::Union,
             menu_group: Group::Prim,
             prim_menu: None,
+            pick_menu: None,
             prim_menu_held: false,
             draft: Draft::default(),
             draft_redo: Vec::new(),
@@ -964,7 +967,7 @@ impl KerfApp {
             }
         }
         if tool == Tool::Extrude {
-            // Selected closed curves skip the pick step; curves inside them join as holes.
+            // Selected closed curves skip the pick step; selected ones inside others become holes.
             let selected: Vec<ObjectId> = self.selection.iter().copied().collect();
             let ids = tools::extrude_set(&self.doc, &selected);
             if !ids.is_empty() {
@@ -3322,9 +3325,16 @@ impl KerfApp {
                 MarkTarget::Point(_) => None,
             })
             .collect();
-        let key = (self.revision, self.selection.clone(), self.hover, preview_key, self.show_isos, marked.clone());
+        // Hovering a row of the pick list: only that object is highlighted
+        // (painted on top in the overlay); the others in the list, the
+        // selected one included, draw plain until the pointer leaves the list.
+        let (shown_selection, shown_hover) = match (&self.pick_menu, self.hover) {
+            (Some(menu), Some(_)) => (self.selection.iter().copied().filter(|id| !menu.ids.contains(id)).collect(), None),
+            _ => (self.selection.clone(), self.hover),
+        };
+        let key = (self.revision, shown_selection.clone(), shown_hover, preview_key, self.show_isos, marked.clone());
         if self.scene_key.as_ref() != Some(&key) {
-            let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &self.selection, self.hover, &preview, self.show_isos, &marked, &mut self.preview_cache);
+            let (mut data, errors) = scene::build(&self.doc, &mut self.cache, &shown_selection, shown_hover, &preview, self.show_isos, &marked, &mut self.preview_cache);
             self.sil_edges = std::mem::take(&mut data.silhouette);
             self.sil_gen += 1;
             self.renderer.set_scene(&self.render_state.device, &data);
@@ -3643,7 +3653,7 @@ impl KerfApp {
                     Tool::Annotate | Tool::Fillet | Tool::Chamfer => None,
                     _ => over,
                 };
-                if self.hover != over {
+                if self.hover != over && self.pick_menu.is_none() {
                     self.hover = over;
                 }
                 if self.tool == Tool::Trim {
@@ -3688,7 +3698,21 @@ impl KerfApp {
                 }
                 Tool::Select => {
                     self.annot_selected = None;
-                    let hit = tools::pick(&cam, size, px, &self.doc, &mut self.cache);
+                    let hits = tools::pick_candidates(&cam, size, px, &self.doc, &mut self.cache);
+                    if hits.len() > 1 {
+                        // Overlapping: the nearest is picked below, as a normal
+                        // click would; the list lets the user switch to another.
+                        self.pick_menu = Some(PickMenu {
+                            pos: resp.interact_pointer_pos().unwrap_or(rect.center()),
+                            ids: hits.clone(),
+                            shift,
+                            opened: self.frames,
+                            before: self.selection.clone(),
+                        });
+                    } else {
+                        self.pick_menu = None;
+                    }
+                    let hit = hits.first().copied();
                     match (hit, shift) {
                         (Some(id), true) => {
                             if !self.selection.remove(&id) {
@@ -3974,6 +3998,25 @@ impl KerfApp {
                             }
                             for seg in &t.isos {
                                 overlay.push(Segment::new(seg[0], seg[1], theme::CLAUDE, 0.5));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The pick list's hovered row: drawn on top of everything, so it
+        // shows even where it lies exactly over the objects it's listed with.
+        if let (Some(_), Some(id)) = (&self.pick_menu, self.hover) {
+            if let Some(obj) = self.doc.get(id) {
+                match &obj.kind {
+                    ObjectKind::Curve { curve } => {
+                        let pts: Vec<[f32; 3]> = curve.sample(scene::CURVE_TOL).iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
+                        render::polyline(&mut overlay, &pts, theme::HOVERED, 2.0);
+                    }
+                    ObjectKind::Solid { .. } => {
+                        if let Some(Ok(t)) = self.cache.get(obj) {
+                            for e in &t.edges {
+                                render::polyline(&mut overlay, e, theme::HOVERED, 2.0);
                             }
                         }
                     }
@@ -4537,6 +4580,75 @@ impl KerfApp {
         resp.clicked() && self.prim_menu.is_none()
     }
 
+    /// The pick list: objects under the click. The nearest is already
+    /// selected when it opens, so the next click can just carry on; hover a
+    /// row to highlight it, click to switch to it (Shift adds or removes, as a
+    /// normal click would). Esc or a click elsewhere closes it, keeping the pick.
+    fn pick_menu(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.pick_menu.clone() else { return };
+        let close = |app: &mut Self| {
+            app.pick_menu = None;
+            app.hover = None;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return close(self);
+        }
+        let rows: Vec<(ObjectId, String, &str)> = menu
+            .ids
+            .iter()
+            .filter_map(|id| {
+                self.doc.get(*id).map(|o| (*id, o.name.clone(), if matches!(o.kind, ObjectKind::Solid { .. }) { "solid" } else { "curve" }))
+            })
+            .collect();
+        let (mut chosen, mut hovered) = (None, None);
+        let area = egui::Area::new(egui::Id::unique("pick-menu")).fixed_pos(menu.pos + vec2(10.0, 10.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(egui::RichText::new("Multiple items").size(11.0).color(theme::MUTED));
+                for (id, name, kind) in &rows {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(210.0, 26.0), Sense::click());
+                    let on = self.selection.contains(id);
+                    let bg = if resp.hovered() {
+                        theme::HOVER
+                    } else if on {
+                        theme::ACCENT_SOFT
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(rect, 6, bg);
+                    ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.0), theme::TEXT);
+                    ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, *kind, FontId::proportional(11.0), theme::MUTED);
+                    if resp.hovered() {
+                        hovered = Some(*id);
+                    }
+                    if resp.clicked() {
+                        chosen = Some(*id);
+                    }
+                }
+            });
+        });
+        if self.hover != hovered {
+            self.hover = hovered;
+            ctx.request_repaint();
+        }
+        if let Some(id) = chosen {
+            // Redo the click's pick with this one instead of the nearest.
+            self.selection = menu.before.clone();
+            if menu.shift {
+                if !self.selection.remove(&id) {
+                    self.selection.insert(id);
+                }
+            } else {
+                self.selection.clear();
+                self.selection.insert(id);
+            }
+            return close(self);
+        }
+        if self.frames > menu.opened && area.response.clicked_elsewhere() {
+            close(self);
+        }
+    }
+
     fn primitive_menu(&mut self, ctx: &egui::Context) {
         let Some(pos) = self.prim_menu else { return };
         let mut chosen = None;
@@ -4662,9 +4774,9 @@ impl KerfApp {
         self.handle_step(Step::Done(cmd));
     }
 
-    /// Revolve targets: the given curves plus closed curves inside closed
-    /// ones (they become holes). Open curves stay in; the core closes them
-    /// along the axis if both ends sit on it.
+    /// Revolve targets: the given curves (selected closed curves inside
+    /// others become holes). Open curves stay in; the core closes them along
+    /// the axis if both ends sit on it.
     fn start_revolve(&mut self, ids: &[ObjectId]) {
         let curves: Vec<ObjectId> = ids
             .iter()
@@ -6086,6 +6198,22 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// The list shown when a Select click lands on several objects at once.
+#[derive(Clone)]
+struct PickMenu {
+    /// Where the click was (screen points).
+    pos: Pos2,
+    /// The objects there, nearest first.
+    ids: Vec<ObjectId>,
+    /// Shift was held: the choice is added to (or taken from) the selection.
+    shift: bool,
+    /// The frame it opened on (that click doesn't count as clicking away).
+    opened: u64,
+    /// The selection before the click. The nearest item is picked as soon as
+    /// the list opens; choosing another row redoes the pick from here.
+    before: BTreeSet<ObjectId>,
+}
+
 impl eframe::App for KerfApp {
     /// A normal quit: the next launch won't recover this session as a crash.
     fn on_exit(&mut self) {
@@ -6126,6 +6254,7 @@ impl eframe::App for KerfApp {
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui));
         self.primitive_menu(&ctx);
+        self.pick_menu(&ctx);
         self.marks_palette(&ctx);
         self.input_box(&ctx);
         self.live_tick(&ctx);
