@@ -39,7 +39,7 @@ enum Group {
     Rect,
     /// Fillet / Chamfer.
     Edge,
-    /// Join / Explode (actions on the selected curves, not tools).
+    /// Join / Offset / Explode (Join and Explode act on the selection; Offset is a tool).
     Ops,
     /// Move / Scale.
     Xform,
@@ -234,7 +234,7 @@ pub struct KerfApp {
     group_pick: [Tool; 7],
     /// Join/Explode button: which action it shows (false = Join).
     ops_explode: bool,
-    /// The Trim / Offset / Join / Explode button shows this tool (else Join or Explode).
+    /// The Join / Offset / Explode button shows this tool (Offset), else Join or Explode.
     ops_tool: Option<Tool>,
     /// The flyout button the primary button went down on (until it's released).
     flyout_press_on: Option<Group>,
@@ -426,7 +426,7 @@ impl KerfApp {
             prim: Prim::Box,
             group_pick: [Tool::Rectangle, Tool::Circle, Tool::Fillet, Tool::Move, Tool::Rotate, Tool::Extrude, Tool::Polyline],
             ops_explode: false,
-            ops_tool: Some(Tool::Trim),
+            ops_tool: None,
             flyout_press_on: None,
             bool_op: BoolOp::Union,
             menu_group: Group::Prim,
@@ -871,7 +871,7 @@ impl KerfApp {
                 self.group_pick[g.index()] = tool;
             }
         }
-        if matches!(tool, Tool::Trim | Tool::Offset) {
+        if tool == Tool::Offset {
             self.ops_tool = Some(tool);
         }
         self.corner_editing = false;
@@ -3393,6 +3393,7 @@ impl KerfApp {
             self.primitive_button(ui);
             self.flyout_button(ui, Group::Edge);
             widgets::hdivider(ui);
+            tool_btn(self, ui, Tool::Trim);
             self.flyout_button(ui, Group::Ops);
             widgets::hdivider(ui);
             self.flyout_button(ui, Group::Xform);
@@ -4757,7 +4758,7 @@ impl KerfApp {
         // No tooltip while the mouse is down (the menu may be about to open) or the menu is up.
         let show_tip = self.prim_menu.is_none() && !ui.input(|i| i.pointer.primary_down());
         if let (Group::Ops, Some(t)) = (group, self.ops_tool) {
-            let tip = format!("{}\nHold or right-click for Trim, Offset, Join, Explode", t.name());
+            let tip = format!("{}\nHold or right-click for Join, Offset, Explode", t.name());
             let resp = IconButton::new(t.icon(), tip).tool().tip_shown(show_tip).strong(self.tool == t).show(ui);
             if self.flyout_press(ui, &resp, group) {
                 self.set_tool(t);
@@ -4766,9 +4767,9 @@ impl KerfApp {
         }
         if group == Group::Ops {
             let (icon, tip) = if self.ops_explode {
-                (Icon::Explode, "Explode the selection (curves, arrays, groups)\nHold or right-click for Trim, Offset, Join")
+                (Icon::Explode, "Explode the selection (curves, arrays, groups)\nHold or right-click for Join, Offset")
             } else {
-                (Icon::Join, "Join the selection (curves end to end; solids into a group)\nHold or right-click for Trim, Offset, Explode")
+                (Icon::Join, "Join the selection (curves end to end; solids into a group)\nHold or right-click for Offset, Explode")
             };
             let resp = IconButton::new(icon, tip).tool().tip_shown(show_tip).show(ui);
             if self.flyout_press(ui, &resp, group) {
@@ -4916,11 +4917,11 @@ impl KerfApp {
                 BoolOp::ALL.iter().position(|o| *o == self.bool_op).unwrap_or(0),
             ),
             Group::Ops => (
-                vec![(Icon::Trim, "Trim"), (Icon::Offset, "Offset"), (Icon::Join, "Join"), (Icon::Explode, "Explode")],
+                vec![(Icon::Join, "Join"), (Icon::Offset, "Offset"), (Icon::Explode, "Explode")],
                 match self.ops_tool {
-                    Some(Tool::Trim) => 0,
                     Some(_) => 1,
-                    None => 2 + self.ops_explode as usize,
+                    None if self.ops_explode => 2,
+                    None => 0,
                 },
             ),
             g => (
@@ -4969,9 +4970,8 @@ impl KerfApp {
                     self.bool_op = BoolOp::ALL[k];
                     self.set_tool(Tool::Boolean(self.bool_op));
                 }
-                Group::Ops if k == 0 => self.set_tool(Tool::Trim),
                 Group::Ops if k == 1 => self.set_tool(Tool::Offset),
-                Group::Ops => self.run_op(k == 3),
+                Group::Ops => self.run_op(k == 2),
                 g => self.set_tool(g.tools()[k]),
             }
             return;
