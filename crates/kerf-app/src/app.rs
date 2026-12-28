@@ -256,6 +256,13 @@ pub struct KerfApp {
     layers_open: bool,
     /// The rename field still needs to take the keyboard (once, when renaming starts).
     layer_rename_focus: bool,
+    /// Text tool: its window, the text being placed, the last font and
+    /// height used, and font-list previews (outline polylines at cap height
+    /// 1, by font name and text).
+    text_dialog: Option<TextDialog>,
+    text_place: Option<TextPlace>,
+    text_last: (String, f64),
+    text_previews: std::collections::HashMap<(String, String), Vec<Vec<[f32; 2]>>>,
     /// The menu was opened by holding the button: releasing over an item picks it.
     prim_menu_held: bool,
     draft: Draft,
@@ -437,6 +444,11 @@ impl KerfApp {
             layer_palette: None,
             layers_open: false,
             layer_rename_focus: false,
+            text_dialog: None,
+            text_place: None,
+            // The font list loads on first use (reading every installed font takes a moment).
+            text_last: (String::new(), 5.0),
+            text_previews: std::collections::HashMap::new(),
             prim_menu_held: false,
             draft: Draft::default(),
             draft_redo: Vec::new(),
@@ -860,6 +872,24 @@ impl KerfApp {
     // ---- tools ---------------------------------------------------------
 
     fn set_tool(&mut self, tool: Tool) {
+        if tool == Tool::Text {
+            if self.text_last.0.is_empty() {
+                self.text_last.0 = kerf_core::text::default_font().map(|f| f.name.clone()).unwrap_or_default();
+            }
+            self.text_place = None;
+            self.text_dialog = Some(TextDialog {
+                text: String::new(),
+                font: self.text_last.0.clone(),
+                height: scene::format_mm(self.text_last.1).trim_end_matches(" mm").to_string(),
+                list_open: false,
+                search: String::new(),
+                focus_text: true,
+                focus_search: false,
+            });
+        } else {
+            self.text_dialog = None;
+            self.text_place = None;
+        }
         // The primitive tool always makes the toolbar's current primitive.
         if tool == Tool::Annotate && !self.show_marks {
             self.show_marks = true;
@@ -1965,6 +1995,10 @@ impl KerfApp {
 
     fn cancel_draft(&mut self) {
         self.typed_open = false;
+        if self.tool == Tool::Text && self.text_place.is_some() {
+            self.text_place = None;
+            self.tool = Tool::Select;
+        }
         self.draft = Draft::default();
         self.draft_redo.clear();
         self.typed.clear();
@@ -2214,7 +2248,7 @@ impl KerfApp {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         // Renaming a layer: its field has the keyboard (Enter saves, Esc
         // cancels), so no shortcuts and no typing into the command box.
-        if self.layer_rename.is_some() {
+        if self.layer_rename.is_some() || self.text_dialog.is_some() {
             return;
         }
         // Only the command box takes keyboard focus. egui's Tab moves focus
@@ -3041,6 +3075,243 @@ impl KerfApp {
         });
     }
 
+    /// Outline polylines of `text` in `font` at cap height 1 (baseline at
+    /// 0, y up), cached for the font list and the window's preview.
+    fn text_preview(&mut self, font: &str, text: &str) -> Option<&Vec<Vec<[f32; 2]>>> {
+        let key = (font.to_string(), text.to_string());
+        if !self.text_previews.contains_key(&key) {
+            if self.text_previews.len() > 4000 {
+                self.text_previews.clear();
+            }
+            let lines = kerf_core::text::find_font(font)
+                .and_then(|f| kerf_core::text::text_curves(text, f, 1.0).ok())
+                .map(|cs| cs.iter().map(|c| c.sample(0.004).iter().map(|p| [p.x as f32, p.y as f32]).collect()).collect())
+                .unwrap_or_default();
+            self.text_previews.insert(key.clone(), lines);
+        }
+        self.text_previews.get(&key).filter(|l| !l.is_empty())
+    }
+
+    /// Draw a cached preview in `rect`: cap height `cap` points, baseline at
+    /// `base` (left), clipped to the rect.
+    /// Drawn as separate segments, like the viewport draws curves: a joined
+    /// path gets miter spikes wherever an outline doubles back sharply
+    /// (rough display fonts do this constantly), which looked like stray
+    /// lines though the curves were fine. Points under 0.4 px apart are
+    /// skipped, so busy fonts stay quick.
+    fn paint_preview(painter: &egui::Painter, lines: &[Vec<[f32; 2]>], base: Pos2, cap: f32, color: Color32) {
+        let stroke = Stroke::new(1.0, color);
+        let to = |p: &[f32; 2]| Pos2::new(base.x + p[0] * cap, base.y - p[1] * cap);
+        let mut segs = Vec::new();
+        for l in lines {
+            let Some(first) = l.first() else { continue };
+            let mut prev = to(first);
+            for p in l.iter().skip(1).chain(std::iter::once(first)) {
+                let q = to(p);
+                if q.distance(prev) >= 0.4 {
+                    segs.push(egui::Shape::line_segment([prev, q], stroke));
+                    prev = q;
+                }
+            }
+        }
+        painter.extend(segs);
+    }
+
+    /// The Text tool's window: font (a searchable list, each font previewing
+    /// the text), cap height, the text itself and a large preview. OK lays
+    /// the text out and hands it to the cursor to place.
+    fn text_window(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.text_dialog.clone() else { return };
+        let mut ok = false;
+        let mut cancel = false;
+        let mut btn_rect: Option<Rect> = None;
+        let mut btn_clicked = false;
+        let sample = if d.text.trim().is_empty() { "Abc 123".to_string() } else { d.text.clone() };
+        egui::Window::new("Text Tool")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, -40.0))
+            .fixed_size(vec2(420.0, 0.0))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                // Font: a button showing the choice, opening the list.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Font").size(12.0).color(theme::MUTED));
+                    // A field-like button: the name left-aligned, a chevron on the right.
+                    let (br, b) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                    let fill = if b.hovered() || d.list_open { theme::HOVER } else { theme::FIELD };
+                    ui.painter().rect(br, 6, fill, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+                    let name: String = if d.font.chars().count() > 40 { d.font.chars().take(39).chain(['…']).collect() } else { d.font.clone() };
+                    ui.painter().text(br.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.5), theme::TEXT);
+                    icons::paint(ui.painter(), Rect::from_center_size(br.right_center() - vec2(14.0, 0.0), vec2(11.0, 11.0)), Icon::Chevron, theme::MUTED, 1.6);
+                    if b.clicked() {
+                        d.list_open = !d.list_open;
+                        // Opening: type to search straight away. Closing: back to the text.
+                        d.focus_search = d.list_open;
+                        d.focus_text = !d.list_open;
+                        btn_clicked = true;
+                    }
+                    btn_rect = Some(b.rect);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Height").size(12.0).color(theme::MUTED));
+                    ui.add_sized(vec2(70.0, 22.0), egui::TextEdit::singleline(&mut d.height));
+                    ui.label(egui::RichText::new("mm (capital letters)").size(11.5).color(theme::MUTED));
+                });
+                let text_edit = ui.add_sized(vec2(ui.available_width(), 26.0), egui::TextEdit::singleline(&mut d.text).hint_text("Type the text"));
+                if d.focus_text {
+                    text_edit.request_focus();
+                    d.focus_text = false;
+                }
+                // Large preview of the text in the chosen font, scaled to fit.
+                let (pr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());
+                ui.painter().rect_filled(pr, 6, theme::FIELD);
+                if let Some(lines) = self.text_preview(&d.font, &sample).cloned() {
+                    let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                    for p in lines.iter().flatten() {
+                        x0 = x0.min(p[0]);
+                        x1 = x1.max(p[0]);
+                        y0 = y0.min(p[1]);
+                        y1 = y1.max(p[1]);
+                    }
+                    let inner = pr.shrink(12.0);
+                    let cap = (inner.width() / (x1 - x0).max(1e-3)).min(inner.height() / (y1 - y0).max(1e-3)).min(48.0);
+                    let w = (x1 - x0) * cap;
+                    let base = Pos2::new(inner.center().x - w / 2.0 - x0 * cap, inner.center().y + (y1 + y0) / 2.0 * cap);
+                    let color = if d.text.trim().is_empty() { theme::DISABLED } else { theme::TEXT };
+                    Self::paint_preview(&ui.painter().with_clip_rect(pr), &lines, base, cap, color);
+                } else {
+                    ui.painter().text(pr.center(), Align2::CENTER_CENTER, "No preview for this font", FontId::proportional(12.0), theme::MUTED);
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can = !d.text.trim().is_empty();
+                        if ui.add_enabled(can, egui::Button::new("  OK  ")).clicked() {
+                            ok = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        // The font list: a popup under the Font button, over the window, so
+        // the window keeps its size.
+        if let (true, Some(br)) = (d.list_open, btn_rect) {
+            let area = egui::Area::new(egui::Id::unique("text-fonts")).fixed_pos(br.left_bottom() + vec2(0.0, 4.0)).order(egui::Order::Tooltip).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
+                    ui.set_width(br.width());
+                    let search = ui.add_sized(vec2(br.width(), 22.0), egui::TextEdit::singleline(&mut d.search).hint_text("Search fonts"));
+                    if d.focus_search {
+                        search.request_focus();
+                        d.focus_search = false;
+                    }
+                    ui.add_space(4.0);
+                    let q = d.search.trim().to_lowercase();
+                    let list: Vec<&'static kerf_core::text::FontFace> =
+                        kerf_core::text::fonts().iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).collect();
+                    let row_h = 30.0;
+                    // A set height (up to 10 rows), not shrink-to-fit: egui's
+                    // popup kept the shrunk size after a search, so clearing
+                    // it still showed two rows.
+                    let list_h = (list.len().max(1) as f32 * row_h).min(300.0);
+                    let mut scroll = egui::ScrollArea::vertical();
+                    // A new search starts the list from the top.
+                    if search.changed() {
+                        scroll = scroll.vertical_scroll_offset(0.0);
+                    }
+                    scroll
+                        .id_salt("text-font-list")
+                        .min_scrolled_height(list_h)
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, list.len(), |ui, range| {
+                        for f in &list[range] {
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                            let on = f.name == d.font;
+                            if on {
+                                ui.painter().rect_filled(r, 5, theme::ACCENT_SOFT);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(r, 5, theme::HOVER);
+                            }
+                            let name_w = 150.0;
+                            let name: String = if f.name.chars().count() > 22 { f.name.chars().take(21).chain(['…']).collect() } else { f.name.clone() };
+                            ui.painter().text(r.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.0), theme::TEXT);
+                            let clip = Rect::from_min_max(Pos2::new(r.left() + name_w + 8.0, r.top()), r.max);
+                            if let Some(lines) = self.text_preview(&f.name, &sample).cloned() {
+                                // Right-aligned: its right edge 10 in from the row's.
+                                let cap = 14.0;
+                                let (x0, x1) = lines.iter().flatten().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+                                let left = r.right() - 10.0 - (x1 - x0) * cap - x0 * cap;
+                                let painter = ui.painter().with_clip_rect(clip);
+                                Self::paint_preview(&painter, &lines, Pos2::new(left, r.center().y + 7.0), cap, theme::TEXT);
+                            }
+                            if resp.clicked() {
+                                d.font = f.name.clone();
+                                d.list_open = false;
+                                d.focus_text = true;
+                            }
+                        }
+                    });
+                });
+            });
+            if area.response.clicked_elsewhere() && !btn_clicked {
+                d.list_open = false;
+                d.focus_text = true;
+            }
+        }
+        let (enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if esc {
+            if d.list_open {
+                d.list_open = false;
+                d.focus_text = true;
+            } else {
+                cancel = true;
+            }
+        }
+        if enter && !d.text.trim().is_empty() && !d.list_open {
+            ok = true;
+        }
+        if cancel {
+            self.text_dialog = None;
+            self.tool = Tool::Select;
+            return;
+        }
+        if ok {
+            let height = d.height.trim().num().ok().filter(|h| *h > 0.0);
+            let Some(height) = height else {
+                self.say("Type a letter height above 0", true);
+                self.text_dialog = Some(d);
+                return;
+            };
+            let laid = kerf_core::text::find_font(&d.font).ok_or_else(|| format!("No font called {}", d.font)).and_then(|f| kerf_core::text::text_curves(&d.text, f, height).map_err(|e| e.to_string()));
+            match laid {
+                Ok(flat) => {
+                    self.text_last = (d.font.clone(), height);
+                    self.text_place = Some(TextPlace { text: d.text.clone(), font: d.font.clone(), height, flat });
+                    self.text_dialog = None;
+                }
+                Err(e) => {
+                    self.say(e, true);
+                    self.text_dialog = Some(d);
+                }
+            }
+            return;
+        }
+        self.text_dialog = Some(d);
+    }
+
+    /// Set the text being placed down at the cursor, on the view's plane.
+    fn text_click(&mut self, at: Option<DVec3>, view: ViewKind) {
+        let (Some(tp), Some(at)) = (self.text_place.clone(), at) else { return };
+        let cmd = Command::Text { text: tp.text, font: Some(tp.font), height: tp.height, at, plane: text_plane(view) };
+        if let Some(Outcome::Changed { created, .. }) = self.run(cmd) {
+            self.selection = created.into_iter().collect();
+            self.text_place = None;
+            self.tool = Tool::Select;
+        }
+    }
+
     /// The layers dropdown in the top bar: the current layer's color and
     /// name; the popup lists every layer (color, name, eye, lock, delete),
     /// moves the selection, and makes new ones. Every change is a command,
@@ -3390,6 +3661,7 @@ impl KerfApp {
             widgets::hdivider(ui);
             self.flyout_button(ui, Group::Line);
             self.flyout_button(ui, Group::Rect);
+            tool_btn(self, ui, Tool::Text);
             self.primitive_button(ui);
             self.flyout_button(ui, Group::Edge);
             widgets::hdivider(ui);
@@ -4021,6 +4293,7 @@ impl KerfApp {
                         }
                     }
                 }
+                Tool::Text => self.text_click(cursor_point, cam.kind),
                 Tool::Curve => {} // handled by the pen below (press/drag/release)
                 Tool::Primitive(p) if p.is_pipe() => {
                     if self.draft.targets.is_empty() {
@@ -4252,6 +4525,13 @@ impl KerfApp {
                         }
                     }
                 }
+            }
+        }
+        // Text being placed: follows the cursor in this pane, on its plane.
+        if let (Some(tp), Some(at)) = (&self.text_place, cursor_here) {
+            for c in kerf_core::command::place_text(&tp.flat, at, text_plane(self.cameras[i].kind)) {
+                let pts: Vec<[f32; 3]> = c.sample(scene::CURVE_TOL).iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
+                render::polyline(&mut overlay, &pts, theme::SELECTED, 1.25);
             }
         }
         // The pick list's hovered row: drawn on top of everything, so it
@@ -6387,6 +6667,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("grip", "move a curve's control point", "grip <curve> <index> x,y", None),
             e("delete", "delete objects", "delete <id> …", None),
             e("name", "name objects (parts in a STEP)", "name <id> <name>  |  name <id> … / <name>", None),
+            e("text", "a line of text as curves, in any installed font", "text \"words\" [font \"name\"] [height 5] [at x,y]", Some(Tool::Text)),
             e("layer", "layers: new, rename, color, show/hide, lock, current, move, delete", "layer new <name> | move <ids> / <layer> | hide <layer> …", None),
             e("annotate", "mark up the views", "", Some(Tool::Annotate)),
             e("measure", "distances, angles, edge lengths and radii", "", Some(Tool::Measure)),
@@ -6486,6 +6767,43 @@ impl SelectFilter {
     }
 }
 
+/// The plane text lies on in a view: Top and Perspective on z = 0's plane,
+/// Front and Right standing up facing the viewer.
+fn text_plane(view: ViewKind) -> kerf_core::command::TextPlane {
+    use kerf_core::command::TextPlane;
+    match view {
+        ViewKind::Front => TextPlane::Front,
+        ViewKind::Right => TextPlane::Right,
+        _ => TextPlane::Top,
+    }
+}
+
+/// The Text tool's window: what to write, in which font, how tall.
+#[derive(Clone)]
+struct TextDialog {
+    text: String,
+    font: String,
+    /// The cap height as typed (arithmetic allowed).
+    height: String,
+    /// The font list: open, and its search filter.
+    list_open: bool,
+    search: String,
+    /// The text field still needs to take the keyboard (once, on opening).
+    focus_text: bool,
+    /// The font search still needs to take the keyboard (once, as the list opens).
+    focus_search: bool,
+}
+
+/// Text laid out and following the cursor until a click sets it down.
+#[derive(Clone)]
+struct TextPlace {
+    text: String,
+    font: String,
+    height: f64,
+    /// The curves flat at the origin (baseline start at 0,0).
+    flat: Vec<kerf_core::Curve>,
+}
+
 /// The list shown when a Select click lands on several objects at once.
 #[derive(Clone)]
 struct PickMenu {
@@ -6548,6 +6866,7 @@ impl eframe::App for KerfApp {
         egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui));
         self.primitive_menu(&ctx);
         self.pick_menu(&ctx);
+        self.text_window(&ctx);
         self.marks_palette(&ctx);
         self.input_box(&ctx);
         self.live_tick(&ctx);

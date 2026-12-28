@@ -35,6 +35,7 @@ pub enum Icon {
     Lock,
     Unlock,
     Trash,
+    Text,
     Eraser,
     ClearDone,
     Squiggle,
@@ -158,6 +159,8 @@ fn prims(icon: Icon) -> &'static [Prim] {
         // Padlocks: closed, and open with the shackle swung up.
         Icon::Lock => &[Path("M5 11h14v10H5Z", false), Path("M8 11V7.5a4 4 0 0 1 8 0V11", false)],
         Icon::Unlock => &[Path("M5 11h14v10H5Z", false), Path("M8 11V7.5a4 4 0 0 1 7.6-1.8", false)],
+        // A serif capital T.
+        Icon::Text => &[Path("M5 6V4.5h14V6M12 4.5v15M9.5 19.5h5", false)],
         Icon::Trash => &[Path("M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13M10 11v5.5M14 11v5.5", false)],
         // A check mark sweeping away: clear the finished marks.
         Icon::ClearDone => &[Path("M3.5 12.5l4 4 8.5-9", false), Path("M14 17h6.5M16.5 20.5h4", false)],

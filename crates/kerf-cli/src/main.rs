@@ -64,6 +64,8 @@ enum Cmd {
     Export { file: PathBuf, out: PathBuf },
     /// Print the command grammar.
     Commands,
+    /// List the installed fonts (names for `text ... font "<name>"`).
+    Fonts,
     /// What the running app shows: annotations and what they point at,
     /// cameras, the model (including unsaved edits) and screenshot paths.
     Live {
@@ -192,6 +194,11 @@ fn main() -> anyhow::Result<()> {
         Cmd::Send { commands } => send(commands)?,
         Cmd::Swing { moving, fixed, axis, from, to, step, file } => swing(&moving, &fixed, &axis, from, to, step, file)?,
         Cmd::Commands => println!("{COMMANDS_HELP}"),
+        Cmd::Fonts => {
+            for f in kerf_core::text::fonts() {
+                println!("{}", f.name);
+            }
+        }
     }
     Ok(())
 }
@@ -259,6 +266,9 @@ Moving and copying
   delete <id> ...
   name <id> <name>                    name <id> <id> ... / <name>   (shown in the app; the part
                                        names in a STEP export)
+  text \"<words>\" [font \"<name>\"] [height 5] [at x,y[,z]] [plane top|front|right]
+                                      (one line as closed curves; height is the cap height, at the
+                                       baseline's start; kerf fonts lists fonts; default Helvetica)
   layer new <name>                    layer rename <layer> <name>   layer color <layer> red|#RRGGBB|r,g,b
   layer show|hide|lock|unlock <layer> layer current <layer>         layer move <id> ... / <layer>
   layer delete <layer>                (a layer is its id or name; new objects go on the current layer;

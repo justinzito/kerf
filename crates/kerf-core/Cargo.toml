@@ -13,3 +13,6 @@ serde_json.workspace = true
 opencascade = "0.3"
 # opencascade 0.3 is pinned to glam 0.24; converted at the kernel boundary.
 glam_occ = { package = "glam", version = "0.24" }
+# Text: installed fonts, glyph outlines and shaping (kerning).
+fontdb = "0.24"
+rustybuzz = "0.20"

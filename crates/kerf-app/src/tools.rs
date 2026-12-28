@@ -49,6 +49,9 @@ pub enum Tool {
     Offset,
     /// A flat shape rolled onto a tube (picked by its circle) as a cutter.
     Wrap,
+    /// A line of text as curves: a window to type it and pick the font,
+    /// then a click to set it down.
+    Text,
 }
 
 impl Tool {
@@ -78,6 +81,7 @@ impl Tool {
             Tool::Move => "Move",
             Tool::Offset => "Offset",
             Tool::Wrap => "Wrap",
+            Tool::Text => "Text",
             Tool::Polygon => "Polygon",
             Tool::Ellipse => "Ellipse",
             Tool::Measure => "Measure",
@@ -104,6 +108,7 @@ impl Tool {
             Tool::Move => Icon::Move,
             Tool::Offset => Icon::Offset,
             Tool::Wrap => Icon::Wrap,
+            Tool::Text => Icon::Text,
             Tool::Polygon => Icon::Polygon,
             Tool::Ellipse => Icon::Ellipse,
             Tool::Measure => Icon::Measure,
@@ -297,6 +302,7 @@ pub fn prompt(tool: Tool, d: &Draft) -> &'static str {
         },
         Tool::Wrap if d.targets.is_empty() => "Pick the flat shapes to wrap: the tube unrolled (across goes around from the left edge at the front; up stays up). A shape around all the others is a frame: its left edge is 0",
         Tool::Wrap if d.cutters.is_empty() => "Pick more shapes in the drawing's plane (again to drop one), or the tube's outline: a circle, or any flat closed curve of lines and arcs",
+        Tool::Text => "Move to place the text (it lies on this view's plane), click to set it down, Esc cancels",
         Tool::Wrap => "Depth is from the wall in. The line shows where the left edge lands, the tick where 0 is (the front); Angle or Start % moves it. ↑↓ steps (Shift more). Click or Enter wraps, Esc cancels",
         Tool::Offset if d.targets.is_empty() => "Pick the curve to offset (or select it first)",
         Tool::Offset => "Move to the side and distance you want, or type a distance (the cursor picks the side). ↑↓ steps 0.5 (Shift 5). Click or Enter makes it, Esc cancels",
@@ -524,7 +530,7 @@ pub fn add_point(tool: Tool, d: &mut Draft, p: DVec3, view: ViewKind, close_tol:
             // Typed coordinates add corner anchors.
             d.nodes.push(BezierNode::corner(p));
         }
-        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure | Tool::Array | Tool::Move | Tool::Offset | Tool::Wrap => {}
+        Tool::Select | Tool::Extrude | Tool::Trim | Tool::Annotate | Tool::Primitive(_) | Tool::Rotate | Tool::Revolve | Tool::Mirror | Tool::Boolean(_) | Tool::Fillet | Tool::Chamfer | Tool::Scale | Tool::Measure | Tool::Array | Tool::Move | Tool::Offset | Tool::Wrap | Tool::Text => {}
     }
     Step::Continue
 }

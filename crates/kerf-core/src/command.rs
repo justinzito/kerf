@@ -60,6 +60,9 @@
 //! torus 0,0 10 2        (center, ring radius, tube radius)
 //! extrude 3 20          (object id, or `last`; several ids extrude together, inner curves become holes)
 //! delete 3 4
+//! text "GR1" font "Helvetica Bold" height 3 at 0,-24 [plane top|front|right]
+//!                       (one line as closed curves; height is the cap height; at is the
+//!                        baseline's start; quotes for spaces; default Helvetica 5, top, at 0,0)
 //! layer new Sketch      (also: rename <layer> <name>, color <layer> #RRGGBB|red..., show|hide|lock|unlock <layer>,
 //!                        current <layer>, move <ids> / <layer>, delete <layer>; a layer is its id or name)
 //! ```
@@ -136,6 +139,38 @@ pub enum Command {
     /// Layers: create, rename, recolor, show/hide, lock, make current, move
     /// objects onto one, delete.
     Layer(LayerOp),
+    /// A line of text as closed curves: cap height `height`, the baseline's
+    /// start at `at`, lying on the view plane `plane` (reading as seen there).
+    Text { text: String, font: Option<String>, height: f64, at: DVec3, plane: TextPlane },
+}
+
+/// Which plane text lies on: Top (z = const), Front (y = const, reading
+/// along +x, up +z) or Right (x = const, reading along +y, up +z).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextPlane {
+    Top,
+    Front,
+    Right,
+}
+
+impl TextPlane {
+    /// The text's right and up directions in the world.
+    pub fn axes(self) -> (DVec3, DVec3) {
+        match self {
+            TextPlane::Top => (DVec3::X, DVec3::Y),
+            TextPlane::Front => (DVec3::X, DVec3::Z),
+            TextPlane::Right => (DVec3::Y, DVec3::Z),
+        }
+    }
+}
+
+/// Text curves laid out flat (from `text::text_curves`) moved onto `plane`
+/// with the baseline's start at `at`.
+pub fn place_text(curves: &[Curve], at: DVec3, plane: TextPlane) -> Vec<Curve> {
+    let (r, u) = plane.axes();
+    let m = glam::DMat3::from_cols(r, u, r.cross(u));
+    let x = crate::xform::Xform { m, t: at };
+    curves.iter().map(|c| c.transformed(&x)).collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,9 +197,12 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "sweep", "loft", "offset", "wrap", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete", "name", "layer"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "sweep", "loft", "offset", "wrap", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete", "name", "layer", "text"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
+    if input.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("text ")) {
+        return parse_text(input.trim_start()[5..].trim());
+    }
     let mut words = input.split_whitespace();
     let name = words.next().ok_or_else(|| anyhow!("empty command"))?.to_ascii_lowercase();
     let args: Vec<&str> = words.collect();
@@ -631,6 +669,15 @@ pub fn apply(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
 fn apply_inner(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
     match cmd {
         Command::Layer(op) => apply_layer(op, doc),
+        Command::Text { text, font, height, at, plane } => {
+            let face = match &font {
+                Some(name) => crate::text::find_font(name).ok_or_else(|| anyhow!("no font called {name} (kerf fonts lists them)"))?,
+                None => crate::text::default_font().ok_or_else(|| anyhow!("no fonts installed"))?,
+            };
+            let flat = crate::text::text_curves(&text, face, height)?;
+            let created = place_text(&flat, at, plane).into_iter().map(|c| add_curve(doc, c)).collect();
+            Ok(Outcome::Changed { created, deleted: vec![] })
+        }
         Command::AddCurve(curve) => Ok(Outcome::Created(add_curve(doc, curve))),
         Command::Wrap { shapes, circle, depth, as_curve, angle } => {
             ensure!(!shapes.is_empty(), "wrap needs a flat shape");
@@ -1582,6 +1629,66 @@ fn match_sections(sections: &[Curve]) -> anyhow::Result<Vec<Curve>> {
     Ok(loops.into_iter().map(|segs| Curve::PolyCurve { segs }).collect())
 }
 
+/// `text "<words>" [font "<name>"] [height h] [at x,y[,z]] [plane top|front|right]`.
+fn parse_text(rest: &str) -> anyhow::Result<Command> {
+    let usage = r#"text "<words>" [font "<name>"] [height 5] [at x,y[,z]] [plane top|front|right]"#;
+    // Tokens: "quoted strings" stay whole.
+    let mut toks: Vec<String> = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else if c == '"' {
+            chars.next();
+            let mut t = String::new();
+            loop {
+                match chars.next() {
+                    Some('"') => break,
+                    Some(ch) => t.push(ch),
+                    None => bail!("a quote isn't closed: {usage}"),
+                }
+            }
+            toks.push(t);
+        } else {
+            let mut t = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                t.push(ch);
+                chars.next();
+            }
+            toks.push(t);
+        }
+    }
+    let text = toks.first().cloned().filter(|t| !t.trim().is_empty()).ok_or_else(|| anyhow!("{usage}"))?;
+    let (mut font, mut height, mut at, mut plane) = (None, 5.0, DVec3::ZERO, TextPlane::Top);
+    let mut k = 1;
+    while k < toks.len() {
+        let key = toks[k].to_ascii_lowercase();
+        let val = toks.get(k + 1).ok_or_else(|| anyhow!("`{key}` needs a value: {usage}"))?;
+        match key.as_str() {
+            "font" => font = Some(val.clone()),
+            "height" | "size" => {
+                height = crate::expr::eval(val).map_err(|e| anyhow!("`{val}` isn't a height: {e}"))?;
+                ensure!(height > 0.0, "letter height must be positive");
+            }
+            "at" => at = parse_point(val)?,
+            "plane" | "on" => {
+                plane = match val.to_ascii_lowercase().as_str() {
+                    "top" | "perspective" => TextPlane::Top,
+                    "front" => TextPlane::Front,
+                    "right" => TextPlane::Right,
+                    other => bail!("`{other}` isn't a plane (top, front or right)"),
+                }
+            }
+            other => bail!("`{other}`? {usage}"),
+        }
+        k += 2;
+    }
+    Ok(Command::Text { text, font, height, at, plane })
+}
+
 /// A layer by id or by name (case-insensitive).
 fn layer_ref(s: &str, doc: &Document) -> anyhow::Result<crate::doc::LayerId> {
     let s = s.trim();
@@ -2317,6 +2424,37 @@ mod tests {
         run(&mut d, "rect 30,0 40,10").unwrap();
         let rc = d.last_id().unwrap();
         assert!(run(&mut d, &format!("chamfer {rc} 2,1 40,10")).unwrap_err().to_string().contains("solid edges"));
+    }
+
+    #[test]
+    fn text_command() {
+        if crate::text::default_font().is_none() {
+            return;
+        }
+        let mut d = Document::new();
+        run_batch(&mut d, &[r#"text "Ho" height 4 at 10,20"#.to_string()]).unwrap();
+        assert!(d.objects.len() >= 3, "H plus the o's outer and inner contours");
+        let pts: Vec<DVec3> = d.objects.iter().flat_map(|o| match &o.kind { ObjectKind::Curve { curve } => curve.sample(0.05), _ => vec![] }).collect();
+        let miny = pts.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+        let maxy = pts.iter().map(|p| p.y).fold(f64::MIN, f64::max);
+        // The H sits on the baseline and is the cap height; the o's round
+        // bottom dips a hair below it, as round letters do in any font.
+        assert!((maxy - 24.0).abs() < 0.05 && miny < 20.0 && miny > 19.8, "baseline at y 20, cap height 4: {miny}..{maxy}");
+        assert!(pts.iter().all(|p| p.z.abs() < 1e-9));
+        // On the Front plane it stands up: x along, z up, y constant.
+        let mut f = Document::new();
+        run_batch(&mut f, &[r#"text "H" height 2 at 0,5,0 plane front"#.to_string()]).unwrap();
+        let pts: Vec<DVec3> = f.objects.iter().flat_map(|o| match &o.kind { ObjectKind::Curve { curve } => curve.sample(0.05), _ => vec![] }).collect();
+        assert!(pts.iter().all(|p| (p.y - 5.0).abs() < 1e-9));
+        assert!((pts.iter().map(|p| p.z).fold(f64::MIN, f64::max) - 2.0).abs() < 0.05);
+        // The letters extrude, holes and all.
+        let mut e = Document::new();
+        run_batch(&mut e, &[r#"text "o" height 5"#.to_string()]).unwrap();
+        let ids: Vec<String> = e.objects.iter().map(|o| o.id.to_string()).collect();
+        run_batch(&mut e, &[format!("extrude {} 1", ids.join(" "))]).unwrap();
+        assert_eq!(e.objects.iter().filter(|o| matches!(o.kind, ObjectKind::Solid { .. })).count(), 1, "one ring, not a disc plus a disc");
+        assert!(run_batch(&mut e, &[r#"text "x" font "No Such Font""#.to_string()]).is_err());
+        assert!(run_batch(&mut e, &[r#"text "unclosed"#.to_string()]).is_err());
     }
 
     #[test]

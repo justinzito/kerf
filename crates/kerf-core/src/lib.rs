@@ -12,6 +12,7 @@ pub mod offset;
 pub mod wrap;
 pub mod regions;
 pub mod report;
+pub mod text;
 pub mod xform;
 
 pub use command::{Command, Outcome};
