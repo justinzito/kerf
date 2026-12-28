@@ -251,6 +251,11 @@ pub struct KerfApp {
     layer_rename: Option<(kerf_core::LayerId, String)>,
     /// Layers dropdown: the layer whose color swatches are showing.
     layer_palette: Option<kerf_core::LayerId>,
+    /// Layers dropdown open (its own state: the button changes width as the
+    /// current layer's name does, which loses egui's popup state).
+    layers_open: bool,
+    /// The rename field still needs to take the keyboard (once, when renaming starts).
+    layer_rename_focus: bool,
     /// The menu was opened by holding the button: releasing over an item picks it.
     prim_menu_held: bool,
     draft: Draft,
@@ -430,6 +435,8 @@ impl KerfApp {
             select_filter: SelectFilter::All,
             layer_rename: None,
             layer_palette: None,
+            layers_open: false,
+            layer_rename_focus: false,
             prim_menu_held: false,
             draft: Draft::default(),
             draft_redo: Vec::new(),
@@ -2205,6 +2212,11 @@ impl KerfApp {
     // ---- input -----------------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Renaming a layer: its field has the keyboard (Enter saves, Esc
+        // cancels), so no shortcuts and no typing into the command box.
+        if self.layer_rename.is_some() {
+            return;
+        }
         // Only the command box takes keyboard focus. egui's Tab moves focus
         // between widgets (toolbar buttons, tag fields), which would swallow
         // typed values; Tab means something to the tools instead.
@@ -3048,8 +3060,23 @@ impl KerfApp {
         icons::paint(ui.painter(), Rect::from_center_size(rect.right_center() - vec2(11.0, 0.0), vec2(10.0, 10.0)), Icon::Chevron, theme::MUTED, 1.5);
 
         let mut cmds: Vec<C> = Vec::new();
-        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_min_width(260.0);
+        if resp.clicked() {
+            self.layers_open = !self.layers_open;
+            self.layer_palette = None;
+            self.layer_rename = None;
+        }
+        if !self.layers_open {
+            return;
+        }
+        // Right-aligned under the button, kept on screen.
+        const PANEL_W: f32 = 360.0;
+        let screen = ui.ctx().content_rect();
+        let pos = Pos2::new((rect.right() - PANEL_W - 12.0).clamp(screen.left() + 8.0, screen.right() - PANEL_W - 20.0), rect.bottom() + 6.0);
+        let area = egui::Area::new(egui::Id::unique("layers-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+          egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
+            // Dot, name, eye, lock, delete.
+            ui.set_min_width(PANEL_W);
+            ui.set_max_width(PANEL_W);
             ui.spacing_mut().item_spacing.y = 2.0;
             // The selection: move it to a layer.
             if !self.selection.is_empty() {
@@ -3057,7 +3084,7 @@ impl KerfApp {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("{n} item{} selected", if n == 1 { "" } else { "s" })).size(12.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt("move-to-layer").selected_text("Move to…").width(110.0).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt("move-to-layer").selected_text("Move to…").width(150.0).show_ui(ui, |ui| {
                             for l in &self.doc.layers {
                                 if ui.selectable_label(false, &l.name).clicked() {
                                     cmds.push(C::Layer(LayerOp::Move { ids: self.selection.iter().copied().collect(), layer: l.id }));
@@ -3095,12 +3122,32 @@ impl KerfApp {
                 let name_rect = Rect::from_min_max(Pos2::new(x, row.top() + 2.0), Pos2::new(row.right() - right_w - 6.0, row.bottom() - 2.0));
                 match &mut self.layer_rename {
                     Some((id, text)) if *id == l.id => {
-                        let edit = ui.put(name_rect, egui::TextEdit::singleline(text).font(FontId::proportional(12.0)));
-                        edit.request_focus();
-                        if edit.lost_focus() {
-                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !text.trim().is_empty() && text.trim() != l.name {
+                        // No box: the text edits in place, where the name sits.
+                        // A child ui on the name's rect, so the row (already
+                        // allocated at 28) keeps its height: `ui.put` would
+                        // advance the layout and make the rows jump.
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
+                        let edit = child.add(
+                            egui::TextEdit::singleline(text)
+                                .font(FontId::proportional(12.0))
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::ZERO)
+                                .align(Align2::LEFT_CENTER)
+                                .min_size(name_rect.size())
+                                .desired_width(name_rect.width())
+                                .text_color(theme::TEXT),
+                        );
+                        if self.layer_rename_focus {
+                            edit.request_focus();
+                            self.layer_rename_focus = false;
+                        }
+                        let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                        if enter || esc || edit.lost_focus() {
+                            // Enter (or clicking away) saves; Esc keeps the old name.
+                            if !esc && !text.trim().is_empty() && text.trim() != l.name {
                                 cmds.push(C::Layer(LayerOp::Rename { layer: l.id, name: text.trim().to_string() }));
                             }
+                            edit.surrender_focus();
                             self.layer_rename = None;
                         }
                     }
@@ -3111,6 +3158,7 @@ impl KerfApp {
                         let name_resp = ui.interact(name_rect, ui.scope_id().with(("layer-name", l.id)), Sense::click());
                         if name_resp.double_clicked() {
                             self.layer_rename = Some((l.id, l.name.clone()));
+                            self.layer_rename_focus = true;
                         } else if name_resp.clicked() && !is_current {
                             cmds.push(C::Layer(LayerOp::Current { layer: l.id }));
                         }
@@ -3165,7 +3213,15 @@ impl KerfApp {
                 }
                 cmds.push(C::Layer(LayerOp::New { name: format!("Layer {k}") }));
             }
+          });
         });
+        // Closes on a click outside it (not the button, which toggles it) or
+        // Esc (unless that Esc is cancelling a rename).
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if (area.response.clicked_elsewhere() && !resp.clicked()) || (esc && self.layer_rename.is_none()) {
+            self.layers_open = false;
+            self.layer_palette = None;
+        }
         // The name and its row can both report one click.
         cmds.dedup();
         let made_layer = cmds.iter().any(|c| matches!(c, C::Layer(LayerOp::New { .. })));
@@ -3176,6 +3232,7 @@ impl KerfApp {
         if made_layer {
             if let Some(l) = self.doc.layers.last() {
                 self.layer_rename = Some((l.id, l.name.clone()));
+                self.layer_rename_focus = true;
             }
         }
     }
@@ -3352,39 +3409,6 @@ impl KerfApp {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(self.tool.name()).font(FontId::new(11.5, theme::medium())));
-            let fresh = self.message.as_ref().filter(|m| m.at.elapsed() < Duration::from_secs(if m.error { 8 } else { 3 }));
-            match fresh {
-                Some(m) => {
-                    let color = if m.error { theme::ERROR } else { theme::MUTED };
-                    ui.label(egui::RichText::new(&m.text).size(11.5).color(color));
-                    ui.ctx().request_repaint_after(Duration::from_millis(500));
-                }
-                None => {
-                    // Picking solid edges: how many, and what's next.
-                    let prompt = match (&self.edge_pick, self.tool) {
-                        _ if self.pipe_bad().is_some() => {
-                            let (why, _) = self.pipe_bad().unwrap();
-                            why.clone()
-                        }
-                        (Some(_), Tool::Fillet | Tool::Chamfer) if self.edge_preview_bad => {
-                            let what = if self.tool == Tool::Chamfer { "distance" } else { "radius" };
-                            format!("Too big for those edges: type a smaller {what}")
-                        }
-                        (Some((_, e)), Tool::Fillet | Tool::Chamfer) => {
-                            let what = if self.tool == Tool::Chamfer { "distance" } else { "radius" };
-                            format!(
-                                "{} edge{} picked. Click more to add or remove, type a {what}, Enter to apply, Esc to clear",
-                                e.len(),
-                                if e.len() == 1 { "" } else { "s" }
-                            )
-                        }
-                        _ => tools::prompt(self.tool, &self.draft).to_string(),
-                    };
-                    ui.label(egui::RichText::new(prompt).size(11.5).color(theme::MUTED));
-                }
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
                 // Fixed-width slot with padded numbers, so the snap chips beside
@@ -3443,6 +3467,45 @@ impl KerfApp {
                     }
                     if widgets::chip_response(ui, "End", self.snaps.end, true).on_hover_text(tip).clicked() {
                         self.snaps.end = !self.snaps.end;
+                    }
+                });
+                // The tool and its prompt fill what's left, cut short with an
+                // ellipsis before they reach the snap chips.
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(self.tool.name()).font(FontId::new(11.5, theme::medium())));
+                    let fresh = self.message.as_ref().filter(|m| m.at.elapsed() < Duration::from_secs(if m.error { 8 } else { 3 }));
+                    match fresh {
+                        Some(m) => {
+                            let color = if m.error { theme::ERROR } else { theme::MUTED };
+                            ui.add(egui::Label::new(egui::RichText::new(&m.text).size(11.5).color(color)).truncate());
+                            ui.ctx().request_repaint_after(Duration::from_millis(500));
+                        }
+                        None => {
+                            // Picking solid edges: how many, and what's next.
+                            let prompt = match (&self.edge_pick, self.tool) {
+                                _ if self.pipe_bad().is_some() => {
+                                    let (why, _) = self.pipe_bad().unwrap();
+                                    why.clone()
+                                }
+                                (Some(_), Tool::Fillet | Tool::Chamfer) if self.edge_preview_bad => {
+                                    let what = if self.tool == Tool::Chamfer { "distance" } else { "radius" };
+                                    format!("Too big for those edges: type a smaller {what}")
+                                }
+                                (Some((_, e)), Tool::Fillet | Tool::Chamfer) => {
+                                    let what = if self.tool == Tool::Chamfer { "distance" } else { "radius" };
+                                    format!(
+                                        "{} edge{} picked. Click more to add or remove, type a {what}, Enter to apply, Esc to clear",
+                                        e.len(),
+                                        if e.len() == 1 { "" } else { "s" }
+                                    )
+                                }
+                                _ => tools::prompt(self.tool, &self.draft).to_string(),
+                            };
+                            ui.add(egui::Label::new(egui::RichText::new(prompt).size(11.5).color(theme::MUTED)).truncate());
+                        }
                     }
                 });
             });
