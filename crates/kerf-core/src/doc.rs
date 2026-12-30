@@ -72,6 +72,14 @@ fn is_zero(v: &LayerId) -> bool {
     *v == 0
 }
 
+pub fn identity_rows() -> [[f64; 4]; 3] {
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
+}
+
+pub fn is_identity_rows(r: &[[f64; 4]; 3]) -> bool {
+    *r == identity_rows()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObjectKind {
@@ -236,6 +244,15 @@ pub enum SolidRecipe {
         edges: Vec<DVec3>,
         radius: f64,
     },
+    /// A solid brought in from a STEP file (see `import`): its exact B-rep
+    /// as it came in (OCC binary, base64) and the moves, rotations, mirrors
+    /// and scales applied since, as rows of [m | t]. Direct modeling only:
+    /// there's no history to edit, but booleans, fillets and the rest work.
+    Imported {
+        brep: String,
+        #[serde(default = "identity_rows", skip_serializing_if = "is_identity_rows")]
+        xform: [[f64; 4]; 3],
+    },
     /// Cut edges of a solid back, the same distance on both faces.
     Chamfer {
         base: Box<SolidRecipe>,
@@ -372,6 +389,13 @@ impl SolidRecipe {
             },
             SolidRecipe::Array { base, center, axis, count, angle } => {
                 SolidRecipe::Array { base: Box::new(base.translated(d)), center: *center + d, axis: *axis, count: *count, angle: *angle }
+            }
+            SolidRecipe::Imported { brep, xform } => {
+                let mut x = *xform;
+                for (r, v) in [d.x, d.y, d.z].into_iter().enumerate() {
+                    x[r][3] += v;
+                }
+                SolidRecipe::Imported { brep: brep.clone(), xform: x }
             }
             SolidRecipe::Chamfer { base, edges, distance, distance2 } => SolidRecipe::Chamfer {
                 base: Box::new(base.translated(d)),

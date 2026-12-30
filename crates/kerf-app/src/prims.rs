@@ -465,6 +465,8 @@ pub fn wire(recipe: &SolidRecipe) -> Vec<Vec<DVec3>> {
             out.push(circle(*center + n * *minor, n, *major));
             out.push(circle(*center - n * *minor, n, *major));
         }
+        // An imported solid has no recipe to sketch without the kernel.
+        SolidRecipe::Imported { .. } => {}
     }
     out
 }

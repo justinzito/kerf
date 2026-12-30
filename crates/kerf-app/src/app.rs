@@ -2993,6 +2993,11 @@ impl KerfApp {
                     self.save(true);
                 }
                 ui.separator();
+                if ui.button("Import STEP…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("STEP", &["step", "stp", "STEP", "STP"]).pick_file() {
+                        self.import_step(p);
+                    }
+                }
                 if ui.button("Export STEP…").clicked() {
                     self.export("step");
                 }
@@ -3309,6 +3314,17 @@ impl KerfApp {
             self.selection = created.into_iter().collect();
             self.text_place = None;
             self.tool = Tool::Select;
+        }
+    }
+
+    /// Bring every solid in a STEP file into the document (one undo step),
+    /// selected, named after their parts.
+    fn import_step(&mut self, path: std::path::PathBuf) {
+        let cmd = Command::Import { path: path.to_string_lossy().to_string() };
+        if let Some(Outcome::Changed { created, .. }) = self.run(cmd) {
+            let n = created.len();
+            self.selection = created.into_iter().collect();
+            self.say(format!("Imported {n} solid(s) from {}", path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()), false);
         }
     }
 
@@ -6668,6 +6684,7 @@ fn command_entries() -> &'static [CommandEntry] {
             e("delete", "delete objects", "delete <id> …", None),
             e("name", "name objects (parts in a STEP)", "name <id> <name>  |  name <id> … / <name>", None),
             e("text", "a line of text as curves, in any installed font", "text \"words\" [font \"name\"] [height 5] [at x,y]", Some(Tool::Text)),
+            e("import", "every solid in a STEP file, exact, named after its parts", "import part.step", None),
             e("layer", "layers: new, rename, color, show/hide, lock, current, move, delete", "layer new <name> | move <ids> / <layer> | hide <layer> …", None),
             e("annotate", "mark up the views", "", Some(Tool::Annotate)),
             e("measure", "distances, angles, edge lengths and radii", "", Some(Tool::Measure)),

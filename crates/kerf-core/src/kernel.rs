@@ -821,6 +821,14 @@ fn build_uncached(recipe: &SolidRecipe) -> anyhow::Result<Shape> {
                 .filter(|s| s.volume() > 1e-9)
                 .ok_or_else(|| anyhow!("couldn't loft through those sections (do they cross, or twist?)"))
         }
+        SolidRecipe::Imported { brep, xform } => {
+            let shape = brep_from_text(brep)?;
+            if crate::doc::is_identity_rows(xform) {
+                Ok(shape)
+            } else {
+                shape.try_similar_transform(*xform).ok_or_else(|| anyhow!("couldn't place that imported solid"))
+            }
+        }
         SolidRecipe::Torus { center, normal, major, minor } => {
             anyhow::ensure!(*minor > 0.0 && *major > *minor, "torus needs ring radius > tube radius > 0");
             Ok(Shape::torus().at(o(*center)).z_axis(o(normal.normalize())).radius_1(*major).radius_2(*minor).build())
@@ -1514,3 +1522,43 @@ mod tests {
 
 
 
+
+/// A scratch file for OCC's file-based B-rep reader and writer.
+fn scratch_path(tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!("kerf-{}-{}-{tag}.brep", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// A shape's exact B-rep (OCC binary) as base64 text, for a document.
+fn brep_to_text(shape: &Shape) -> anyhow::Result<String> {
+    let path = scratch_path("out");
+    shape.write_brep_bin(&path).map_err(|e| anyhow!("couldn't store the shape: {e:?}"))?;
+    let bytes = std::fs::read(&path).context("couldn't read the stored shape back");
+    let _ = std::fs::remove_file(&path);
+    Ok(crate::b64::encode(&bytes?))
+}
+
+fn brep_from_text(text: &str) -> anyhow::Result<Shape> {
+    let bytes = crate::b64::decode(text).context("the imported solid's data is damaged")?;
+    let path = scratch_path("in");
+    std::fs::write(&path, bytes).context("couldn't write a scratch file")?;
+    let shape = Shape::read_brep_bin(&path).map_err(|e| anyhow!("couldn't read the imported solid: {e:?}"));
+    let _ = std::fs::remove_file(&path);
+    shape
+}
+
+/// The solids in a STEP file, each with its part name (empty if the file
+/// has none), as Imported recipes, in the file's order. Assemblies arrive
+/// placed; open surface models are sewn into solids.
+pub fn import_step(path: &Path) -> anyhow::Result<Vec<(String, SolidRecipe)>> {
+    anyhow::ensure!(path.exists(), "no file at {}", path.display());
+    let parts = Shape::read_step_parts(path).map_err(|_| anyhow!("couldn't read {} as STEP (or it has no solids)", path.display()))?;
+    parts
+        .into_iter()
+        .map(|(shape, name)| {
+            anyhow::ensure!(shape.volume() > 0.0, "{}: a part didn't close into a solid", path.display());
+            Ok((name, SolidRecipe::Imported { brep: brep_to_text(&shape)?, xform: crate::doc::identity_rows() }))
+        })
+        .collect()
+}

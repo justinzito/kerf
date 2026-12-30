@@ -42,5 +42,10 @@ mod inner {
             names: &Vec<String>,
             filename: String,
         ) -> bool;
+
+        /// Kerf: a STEP's solids, in order, as one compound; `names` gets
+        /// each one's part name. Open shells are sewn into solids. An empty
+        /// shape (and no names) on failure.
+        pub fn kerf_read_step_parts(filename: String, names: &mut Vec<String>) -> UniquePtr<TopoDS_Shape>;
     }
 }

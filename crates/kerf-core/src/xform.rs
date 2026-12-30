@@ -58,6 +58,27 @@ impl Xform {
     pub fn vector(&self, v: DVec3) -> DVec3 {
         self.m * v
     }
+
+    /// From rows of [m | t] (an imported solid's placement).
+    pub fn from_rows(r: &[[f64; 4]; 3]) -> Self {
+        let m = DMat3::from_cols(
+            DVec3::new(r[0][0], r[1][0], r[2][0]),
+            DVec3::new(r[0][1], r[1][1], r[2][1]),
+            DVec3::new(r[0][2], r[1][2], r[2][2]),
+        );
+        Self { m, t: DVec3::new(r[0][3], r[1][3], r[2][3]) }
+    }
+
+    /// As rows of [m | t].
+    pub fn rows(&self) -> [[f64; 4]; 3] {
+        let row = |i: usize| [self.m.x_axis[i], self.m.y_axis[i], self.m.z_axis[i], self.t[i]];
+        [row(0), row(1), row(2)]
+    }
+
+    /// This after `first`: p -> self(first(p)).
+    pub fn after(&self, first: &Xform) -> Xform {
+        Xform { m: self.m * first.m, t: self.m * first.t + self.t }
+    }
 }
 
 impl Seg {
@@ -176,6 +197,9 @@ impl SolidRecipe {
                 smooth: *smooth,
             },
             SolidRecipe::Loft { sections } => SolidRecipe::Loft { sections: sections.iter().map(|c| c.transformed(x)).collect() },
+            SolidRecipe::Imported { brep, xform } => {
+                SolidRecipe::Imported { brep: brep.clone(), xform: x.after(&Xform::from_rows(xform)).rows() }
+            }
             SolidRecipe::Chamfer { base, edges, distance, distance2 } => SolidRecipe::Chamfer {
                 base: Box::new(base.transformed(x)),
                 edges: edges.iter().map(|p| x.point(*p)).collect(),

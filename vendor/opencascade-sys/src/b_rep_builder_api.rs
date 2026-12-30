@@ -135,6 +135,10 @@ mod inner {
         pub fn Shape(self: Pin<&mut BRepBuilderAPI_GTransform>) -> &TopoDS_Shape;
         pub fn Build(self: Pin<&mut BRepBuilderAPI_GTransform>, progress: &Message_ProgressRange);
         pub fn IsDone(self: &BRepBuilderAPI_GTransform) -> bool;
+
+        /// Kerf: an exact similarity transform from the rows [m | t] (12
+        /// values, row by row). An empty shape if it isn't one or OCC fails.
+        pub fn kerf_transform_similar(shape: &TopoDS_Shape, rows: &[f64]) -> UniquePtr<TopoDS_Shape>;
     }
 }
 

@@ -142,6 +142,8 @@ pub enum Command {
     /// A line of text as closed curves: cap height `height`, the baseline's
     /// start at `at`, lying on the view plane `plane` (reading as seen there).
     Text { text: String, font: Option<String>, height: f64, at: DVec3, plane: TextPlane },
+    /// Every solid in a STEP file, exact, named after its part (or the file).
+    Import { path: String },
 }
 
 /// Which plane text lies on: Top (z = const), Front (y = const, reading
@@ -197,11 +199,16 @@ pub enum Outcome {
     Modified(Vec<ObjectId>),
 }
 
-pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "sweep", "loft", "offset", "wrap", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete", "name", "layer", "text"];
+pub const COMMAND_NAMES: &[&str] = &["line", "polyline", "rect", "circle", "arc", "bezier", "trim", "join", "explode", "fillet", "chamfer", "move", "copy", "grip", "rotate", "array", "mirror", "revolve", "union", "subtract", "intersect", "split", "scale", "polygon", "ellipse", "ellipsoid", "pipe", "sweep", "loft", "offset", "wrap", "cut", "boss", "hole", "recess", "box", "cylinder", "sphere", "cone", "tcone", "torus", "extrude", "delete", "name", "layer", "text", "import"];
 
 pub fn parse(input: &str, doc: &Document) -> anyhow::Result<Command> {
     if input.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("text ")) {
         return parse_text(input.trim_start()[5..].trim());
+    }
+    if input.trim_start().get(..7).is_some_and(|w| w.eq_ignore_ascii_case("import ")) {
+        let path = input.trim_start()[7..].trim().trim_matches(|c| c == '"' || c == '\'');
+        ensure!(!path.is_empty(), "import needs a STEP file: import part.step");
+        return Ok(Command::Import { path: path.to_string() });
     }
     let mut words = input.split_whitespace();
     let name = words.next().ok_or_else(|| anyhow!("empty command"))?.to_ascii_lowercase();
@@ -909,6 +916,26 @@ fn apply_inner(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
             crate::kernel::build(&recipe).map_err(|e| anyhow!("{e}"))?;
             Ok(Outcome::Created(doc.add("Loft", ObjectKind::Solid { recipe })))
         }
+        Command::Import { path } => {
+            let expanded = match path.strip_prefix("~/") {
+                Some(rest) => std::env::var("HOME").map(|h| format!("{h}/{rest}")).unwrap_or_else(|_| path.clone()),
+                None => path.clone(),
+            };
+            let file = std::path::Path::new(&expanded);
+            let parts = crate::kernel::import_step(file)?;
+            let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Imported".into());
+            let mut created = Vec::new();
+            for (name, recipe) in parts {
+                let id = doc.add("Imported", ObjectKind::Solid { recipe });
+                // OCC's default product name means the file had none.
+                let named = !name.trim().is_empty() && !name.starts_with("Open CASCADE");
+                if let Some(o) = doc.get_mut(id) {
+                    o.name = if named { name.trim().to_string() } else { stem.clone() };
+                }
+                created.push(id);
+            }
+            Ok(Outcome::Changed { created, deleted: vec![] })
+        }
         Command::AddSolid(recipe) => {
             crate::kernel::build(&recipe).map_err(|e| anyhow!("kernel couldn't build it: {e}"))?;
             let prefix = match &recipe {
@@ -930,6 +957,7 @@ fn apply_inner(cmd: Command, doc: &mut Document) -> anyhow::Result<Outcome> {
                 SolidRecipe::Boolean { operation: BoolOp::Union, .. } => "Union",
                 SolidRecipe::Boolean { operation: BoolOp::Intersect, .. } => "Intersection",
                 SolidRecipe::Boolean { .. } | SolidRecipe::Fillet { .. } | SolidRecipe::Chamfer { .. } => "Solid",
+                SolidRecipe::Imported { .. } => "Imported",
             };
             Ok(Outcome::Created(doc.add(prefix, ObjectKind::Solid { recipe })))
         }
@@ -2424,6 +2452,67 @@ mod tests {
         run(&mut d, "rect 30,0 40,10").unwrap();
         let rc = d.last_id().unwrap();
         assert!(run(&mut d, &format!("chamfer {rc} 2,1 40,10")).unwrap_err().to_string().contains("solid edges"));
+    }
+
+    #[test]
+    fn step_import_round_trip() {
+        // A named box with a hole, out to STEP and back in.
+        let dir = std::env::temp_dir().join(format!("kerf-import-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("plate with hole.step");
+        let mut src = Document::new();
+        run(&mut src, "box 0,0 20,10 4").unwrap();
+        run(&mut src, "cylinder 10,5 2 6").unwrap();
+        run(&mut src, "move 2 0,0,-1").unwrap();
+        run(&mut src, "subtract 1 / 2").unwrap();
+        let id = src.last_id().unwrap();
+        run(&mut src, &format!("name {id} Plate")).unwrap();
+        crate::kernel::export(&src, &file).unwrap();
+        let v_src = crate::kernel::build(match &src.get(id).unwrap().kind {
+            ObjectKind::Solid { recipe } => recipe,
+            _ => unreachable!(),
+        })
+        .unwrap()
+        .volume();
+
+        let mut d = Document::new();
+        let out = run(&mut d, &format!("import \"{}\"", file.display())).unwrap();
+        let Outcome::Changed { created, .. } = out else { panic!("{out:?}") };
+        assert_eq!(created.len(), 1);
+        let obj = d.get(created[0]).unwrap();
+        assert_eq!(obj.name, "Plate", "the part's name comes through");
+        let shape = |d: &Document, id| match &d.get(id).unwrap().kind {
+            ObjectKind::Solid { recipe } => crate::kernel::build(recipe).unwrap(),
+            _ => unreachable!(),
+        };
+        let v = shape(&d, created[0]).volume();
+        assert!((v - v_src).abs() < 1e-6 && (v - (800.0 - std::f64::consts::PI * 4.0 * 4.0)).abs() < 1e-3, "{v}");
+
+        // Moves, rotations and mirrors stay exact (the hole stays a cylinder).
+        let pid = created[0];
+        run(&mut d, &format!("rotate {pid} 0,0 90")).unwrap();
+        run(&mut d, &format!("move {pid} 5,5,5")).unwrap();
+        let s = shape(&d, pid);
+        assert!((s.volume() - v).abs() < 1e-6);
+        let ObjectKind::Solid { recipe } = &d.get(pid).unwrap().kind else { unreachable!() };
+        let info = crate::kernel::inspect(recipe).unwrap();
+        let kinds: Vec<String> = info["faces"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect();
+        assert!(kinds.iter().any(|k| k == "cylinder") && kinds.iter().all(|k| k == "plane" || k == "cylinder"), "{kinds:?}");
+
+        // Booleans work on it, and it survives a save and load.
+        run(&mut d, "box -100,-100 100,100 3").unwrap();
+        let cutter = d.last_id().unwrap();
+        run(&mut d, &format!("move {cutter} 0,0,6")).unwrap();
+        run(&mut d, &format!("subtract {pid} / {cutter}")).unwrap();
+        let cut = d.last_id().unwrap();
+        assert!(shape(&d, cut).volume() < v);
+        let json = serde_json::to_string(&d).unwrap();
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert!((shape(&back, cut).volume() - shape(&d, cut).volume()).abs() < 1e-9);
+
+        // Unnamed parts take the file's name; a missing file is an error.
+        assert!(run(&mut d, "import /no/such/file.step").unwrap_err().to_string().contains("no file"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

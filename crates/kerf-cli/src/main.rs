@@ -263,6 +263,7 @@ Moving and copying
   mirror <id> ... x,y x,y [delete] [x|y|z]
   scale <id> ... x,y factor
   array <id> ... x,y count [angle] [x|y|z]   (polar, around the axis through x,y)
+  import <file.step>                  (every solid in it, exact, named after its parts; quote a path with spaces)
   delete <id> ...
   name <id> <name>                    name <id> <id> ... / <name>   (shown in the app; the part
                                        names in a STEP export)

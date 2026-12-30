@@ -660,6 +660,20 @@ impl Shape {
         Ok(Self { inner })
     }
 
+    /// Kerf: a STEP file's solids, each with its part name (empty when the
+    /// file has none), in order. Assemblies come in with their placements;
+    /// open surface models are sewn and closed into solids.
+    pub fn read_step_parts(path: impl AsRef<Path>) -> Result<Vec<(Self, String)>, Error> {
+        let mut names = Vec::new();
+        let inner = ffi::step_control::kerf_read_step_parts(path.as_ref().to_string_lossy().to_string(), &mut names);
+        let all = Self { inner };
+        let solids = all.solids();
+        if solids.is_empty() || solids.len() != names.len() {
+            return Err(Error::StepReadFailed);
+        }
+        Ok(solids.into_iter().zip(names).collect())
+    }
+
     pub fn write_step(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         Self::write_all_step(std::iter::once(self), path)
     }
@@ -922,6 +936,16 @@ impl Shape {
         let mut t = ffi::b_rep_builder_api::BRepBuilderAPI_GTransform_new(&self.inner, &g, true);
         t.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
         t.IsDone().then(|| Self::from_shape(t.pin_mut().Shape()))
+    }
+
+    /// Kerf: an exact similarity transform (rotation, mirror, uniform scale
+    /// and translation), rows of [m | t]. Analytic faces stay analytic.
+    /// None if the matrix isn't a similarity or OCC fails.
+    pub fn try_similar_transform(&self, rows: [[f64; 4]; 3]) -> Option<Self> {
+        let flat: Vec<f64> = rows.iter().flatten().copied().collect();
+        let inner = ffi::b_rep_builder_api::kerf_transform_similar(&self.inner, &flat);
+        let out = Self { inner };
+        (!out.inner.IsNull()).then_some(out)
     }
 
     /// Kerf: the smallest distance to `other` (0 if they touch or overlap),

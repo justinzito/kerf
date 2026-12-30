@@ -23,3 +23,5 @@ Changes:
 - `build.rs`: also `rerun-if-changed=include`, so edits to the C++ helpers rebuild.
 - `step_control`: `kerf_write_step_named` (C++): shapes into an XCAF document (`XCAFDoc_ShapeTool::AddShape`, `TDataStd_Name`) and out through `STEPCAFControl_Writer`, so each part keeps its name; exceptions caught.
   `build.rs` links `TKVCAF`, `TKV3d`, `TKService`, `TKCDF` and `TKHLR` for it (XCAF documents pull them in).
+- `step_control`: `kerf_read_step_parts` (C++): `STEPCAFControl_Reader` into an XCAF document, assemblies walked with their locations, one solid per part with its product (or instance) name; shells not in a solid and loose faces are sewn (`BRepBuilderAPI_Sewing`), closed (`MakeSolid`) and fixed (`ShapeFix_Solid`); exceptions caught.
+- `b_rep_builder_api`: `kerf_transform_similar` (C++): `gp_Trsf::SetValues` + `BRepBuilderAPI_Transform` from 3x4 rows, so imported analytic faces stay analytic under move/rotate/mirror/scale; exceptions caught.
